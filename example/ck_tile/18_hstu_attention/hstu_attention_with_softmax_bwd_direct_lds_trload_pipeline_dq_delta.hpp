@@ -489,7 +489,7 @@ struct HstuAttentionWithSoftmaxBwdDirectLdsTrLoadPipelineQRKSVS_dQ_D
 
         auto seqlen_k_curr = seqlen_k_start;
 
-        auto main_loop_func = [&](auto i_buf) {
+        auto main_loop_func = [&](auto i_buf, auto is_last_tile) {
             // === STAGE 1: Gemm0 (S = Q@K) ===
             // === STAGE 2: Gemm2 (dP = dO@V) ===
             static_for<0, n0_loops, 1>{}([&](auto i_n0) {
@@ -577,10 +577,20 @@ struct HstuAttentionWithSoftmaxBwdDirectLdsTrLoadPipelineQRKSVS_dQ_D
                         const auto row    = q_origin.at(number<0>{}) + tile_idx.at(number<0>{});
                         const auto col    = seqlen_k_curr + tile_idx.at(number<1>{});
                         constexpr auto ij = make_tuple(idx0, idx1);
-                        if(!mask.IsTokenPairInsideMask(row, col) || col >= seqlen_k_end)
-                            pcomp_tile(ij) = type_convert<CompDataType>(0.0f);
+                        if constexpr(is_last_tile)
+                        {
+                            if(!mask.IsTokenPairInsideMask(row, col) || col >= seqlen_k_end)
+                                pcomp_tile(ij) = type_convert<CompDataType>(0.0f);
+                            else
+                                pcomp_tile(ij) = f_exp(pcomp_tile[ij] - lse_val);
+                        }
                         else
-                            pcomp_tile(ij) = f_exp(pcomp_tile[ij] - lse_val);
+                        {
+                            if(!mask.IsTokenPairInsideMask(row, col))
+                                pcomp_tile(ij) = type_convert<CompDataType>(0.0f);
+                            else
+                                pcomp_tile(ij) = f_exp(pcomp_tile[ij] - lse_val);
+                        }
                     });
                 });
             }
@@ -592,18 +602,29 @@ struct HstuAttentionWithSoftmaxBwdDirectLdsTrLoadPipelineQRKSVS_dQ_D
                 sweep_tile_span(p_spans[number<0>{}], [&](auto idx0) {
                     constexpr auto i_idx       = make_tuple(idx0);
                     const CompDataType lse_val = type_convert<CompDataType>(lse_tile[i_idx]);
-                    sweep_tile_span(p_spans[number<1>{}], [&](auto idx1) {
-                        const auto tile_idx = get_x_indices_from_distributed_indices(
-                            pcomp_tile.get_tile_distribution(),
-                            make_tuple(idx0, idx1),
-                            partition_index);
-                        const auto col    = seqlen_k_curr + tile_idx.at(number<1>{});
-                        constexpr auto ij = make_tuple(idx0, idx1);
-                        if(col >= seqlen_k_end)
-                            pcomp_tile(ij) = type_convert<CompDataType>(0.0f);
-                        else
-                            pcomp_tile(ij) = f_exp(pcomp_tile[ij] - lse_val);
-                    });
+
+                    if constexpr(is_last_tile)
+                    {
+                        sweep_tile_span(p_spans[number<1>{}], [&](auto idx1) {
+                            const auto tile_idx = get_x_indices_from_distributed_indices(
+                                pcomp_tile.get_tile_distribution(),
+                                make_tuple(idx0, idx1),
+                                partition_index);
+                            const auto col    = seqlen_k_curr + tile_idx.at(number<1>{});
+                            constexpr auto ij = make_tuple(idx0, idx1);
+                            if(col >= seqlen_k_end)
+                                pcomp_tile(ij) = type_convert<CompDataType>(0.0f);
+                            else
+                                pcomp_tile(ij) = f_exp(pcomp_tile[ij] - lse_val);
+                        });
+                    }
+                    else
+                    {
+                        sweep_tile_span(p_spans[number<1>{}], [&](auto idx1) {
+                            constexpr auto ij = make_tuple(idx0, idx1);
+                            pcomp_tile(ij)    = f_exp(pcomp_tile[ij] - lse_val);
+                        });
+                    }
                 });
             }
 
@@ -654,17 +675,26 @@ struct HstuAttentionWithSoftmaxBwdDirectLdsTrLoadPipelineQRKSVS_dQ_D
             });
         };
 
-        while(seqlen_k_curr + kN0 < seqlen_k_end)
+        while(seqlen_k_curr + kN0 * 2 < seqlen_k_end)
         {
-            main_loop_func(number<0>{});
+            main_loop_func(number<0>{}, bool_constant<false>{});
             seqlen_k_curr += kN0;
 
-            main_loop_func(number<1>{});
+            main_loop_func(number<1>{}, bool_constant<false>{});
             seqlen_k_curr += kN0;
         }
 
-        if(seqlen_k_curr < seqlen_k_end)
-            main_loop_func(number<0>{});
+        if(seqlen_k_curr + kN0 < seqlen_k_end)
+        {
+            main_loop_func(number<0>{}, bool_constant<false>{});
+            seqlen_k_curr += kN0;
+
+            main_loop_func(number<1>{}, bool_constant<true>{});
+        }
+        else
+        {
+            main_loop_func(number<0>{}, bool_constant<true>{});
+        }
 
         // Apply alpha scaling to dQ
         tile_elementwise_inout([&scale_s](auto& x) { x = x * scale_s; }, dq_acc);
