@@ -12,6 +12,12 @@
 
 namespace ck_tile {
 
+// Default prologue_hook of the block gemms below, for callers that have nothing to run there.
+struct NullPrologueHook
+{
+    CK_TILE_DEVICE constexpr void operator()() const {}
+};
+
 // Tdm-only P@V block gemm (gfx1250). Same A/B/C distributions as
 // BlockGemmARegBSmemTrLoadCRegSliceGemmKFullGemmN (it derives from it), but the V ds_load_tr reads
 // run ahead of the WMMAs in groups: the (kIter, nIter) steps are flattened to steps 0 .. kSteps - 1
@@ -29,7 +35,7 @@ namespace ck_tile {
 // within a basic block, and a cross-attention M128 build (ROCm 7.2) was seen to sink the Q@K WMMAs
 // past the mask branch, behind all of the loads.
 template <typename Problem_, typename Policy_, index_t kPrefetchDepth_, index_t kStepsPerGroup_>
-struct BlockGemmARegBSmemTrLoadCRegTdmGroupPrefetchSliceGemmKFullGemmNWithPrologueHook
+struct BlockGemmARegBSmemTrLoadCRegGroupPrefetchSliceGemmKFullGemmNWithPrologueHook
     : public BlockGemmARegBSmemTrLoadCRegSliceGemmKFullGemmN<Problem_, Policy_>
 {
     using Base           = BlockGemmARegBSmemTrLoadCRegSliceGemmKFullGemmN<Problem_, Policy_>;
@@ -56,11 +62,12 @@ struct BlockGemmARegBSmemTrLoadCRegTdmGroupPrefetchSliceGemmKFullGemmNWithProlog
     template <typename CBlockTensor,
               typename ABlockTensorTmp,
               typename BBlockWindowTmp,
-              typename PrologueHook>
+              typename PrologueHook = NullPrologueHook>
+        requires(!std::is_invocable_v<const BBlockWindowTmp&>)
     CK_TILE_DEVICE void operator()(CBlockTensor& c_block_tensor,
                                    const ABlockTensorTmp& a_block_tensor_tmp,
                                    const BBlockWindowTmp& b_block_window_tmp,
-                                   const PrologueHook& prologue_hook) const
+                                   const PrologueHook& prologue_hook = {}) const
     {
         static_assert(
             std::is_same_v<ADataType, remove_cv_t<typename ABlockTensorTmp::DataType>> &&
@@ -272,11 +279,13 @@ struct BlockGemmARegBSmemTrLoadCRegTdmGroupPrefetchSliceGemmKFullGemmNWithProlog
     }
 
     // C = A * B
-    template <typename ABlockTensorTmp, typename BBlockWindowTmp, typename PrologueHook>
+    template <typename ABlockTensorTmp,
+              typename BBlockWindowTmp,
+              typename PrologueHook = NullPrologueHook>
         requires std::is_invocable_v<const PrologueHook&>
     CK_TILE_DEVICE auto operator()(const ABlockTensorTmp& a_block_tensor_tmp,
                                    const BBlockWindowTmp& b_block_window_tmp,
-                                   const PrologueHook& prologue_hook) const
+                                   const PrologueHook& prologue_hook = {}) const
     {
         auto c_block_tensor = MakeCBlockTile();
         operator()(c_block_tensor, a_block_tensor_tmp, b_block_window_tmp, prologue_hook);
@@ -291,7 +300,7 @@ struct BlockGemmARegBSmemTrLoadCRegTdmGroupPrefetchSliceGemmKFullGemmNWithProlog
 // (g + 1) * kStepsPerGroup + kPrefetchDepth) (clipped to kSteps), i.e. of its own steps shifted by
 // kPrefetchDepth, and then runs the WMMAs of its own steps (same limits as the P@V gemm above).
 template <typename Problem_, typename Policy_, index_t kPrefetchDepth_, index_t kStepsPerGroup_>
-struct BlockGemmARegBSmemCRegTdmGroupPrefetchFullGemmKSliceGemmNWithPrologueHook
+struct BlockGemmARegBSmemCRegGroupPrefetchFullGemmKSliceGemmNWithPrologueHook
     : public BlockGemmARegBSmemCRegFullGemmKSliceGemmN<Problem_, Policy_>
 {
     using Base           = BlockGemmARegBSmemCRegFullGemmKSliceGemmN<Problem_, Policy_>;
@@ -318,11 +327,12 @@ struct BlockGemmARegBSmemCRegTdmGroupPrefetchFullGemmKSliceGemmNWithPrologueHook
     template <typename CBlockTensor,
               typename ABlockTensorTmp,
               typename BBlockWindowTmp,
-              typename PrologueHook>
+              typename PrologueHook = NullPrologueHook>
+        requires(!std::is_invocable_v<const BBlockWindowTmp&>)
     CK_TILE_DEVICE void operator()(CBlockTensor& c_block_tensor,
                                    const ABlockTensorTmp& a_block_tensor_tmp,
                                    const BBlockWindowTmp& b_block_window_tmp,
-                                   const PrologueHook& prologue_hook) const
+                                   const PrologueHook& prologue_hook = {}) const
     {
         static_assert(
             std::is_same_v<ADataType, remove_cv_t<typename ABlockTensorTmp::DataType>> &&
@@ -524,11 +534,13 @@ struct BlockGemmARegBSmemCRegTdmGroupPrefetchFullGemmKSliceGemmNWithPrologueHook
     }
 
     // C = A * B
-    template <typename ABlockTensorTmp, typename BBlockWindowTmp, typename PrologueHook>
+    template <typename ABlockTensorTmp,
+              typename BBlockWindowTmp,
+              typename PrologueHook = NullPrologueHook>
         requires std::is_invocable_v<const PrologueHook&>
     CK_TILE_DEVICE auto operator()(const ABlockTensorTmp& a_block_tensor_tmp,
                                    const BBlockWindowTmp& b_block_window_tmp,
-                                   const PrologueHook& prologue_hook) const
+                                   const PrologueHook& prologue_hook = {}) const
     {
         auto c_block_tensor = MakeCBlockTile();
         operator()(c_block_tensor, a_block_tensor_tmp, b_block_window_tmp, prologue_hook);
@@ -548,7 +560,7 @@ struct BlockGemmARegBSmemCRegTdmGroupPrefetchFullGemmKSliceGemmNWithPrologueHook
 // kSteps) back to back, then runs the kStepsPerGroup * NIterPerWarp WMMAs of its own steps (same
 // limits as the P@V gemm above).
 template <typename Problem_, typename Policy_, index_t kPrefetchDepth_, index_t kStepsPerGroup_>
-struct BlockGemmASmemBRegCRegTdmGroupPrefetchFullGemmKSliceGemmMWithPrologueHook
+struct BlockGemmASmemBRegCRegGroupPrefetchFullGemmKSliceGemmMWithPrologueHook
     : public BlockGemmASmemBRegCRegFullGemmKSliceGemmM<Problem_, Policy_>
 {
     using Base           = BlockGemmASmemBRegCRegFullGemmKSliceGemmM<Problem_, Policy_>;
@@ -570,11 +582,12 @@ struct BlockGemmASmemBRegCRegTdmGroupPrefetchFullGemmKSliceGemmMWithPrologueHook
     template <typename CBlockTensor,
               typename ABlockWindowTmp,
               typename BBlockTensorTmp,
-              typename PrologueHook>
+              typename PrologueHook = NullPrologueHook>
+        requires(!std::is_invocable_v<const BBlockTensorTmp&>)
     CK_TILE_DEVICE void operator()(CBlockTensor& c_block_tensor,
                                    const ABlockWindowTmp& a_block_window_tmp,
                                    const BBlockTensorTmp& b_block_tensor_tmp,
-                                   const PrologueHook& prologue_hook) const
+                                   const PrologueHook& prologue_hook = {}) const
     {
         static_assert(
             std::is_same_v<ADataType, remove_cv_t<typename ABlockWindowTmp::DataType>> &&
@@ -745,11 +758,13 @@ struct BlockGemmASmemBRegCRegTdmGroupPrefetchFullGemmKSliceGemmMWithPrologueHook
     }
 
     // C = A * B
-    template <typename ABlockWindowTmp, typename BBlockTensorTmp, typename PrologueHook>
+    template <typename ABlockWindowTmp,
+              typename BBlockTensorTmp,
+              typename PrologueHook = NullPrologueHook>
         requires std::is_invocable_v<const PrologueHook&>
     CK_TILE_DEVICE auto operator()(const ABlockWindowTmp& a_block_window_tmp,
                                    const BBlockTensorTmp& b_block_tensor_tmp,
-                                   const PrologueHook& prologue_hook) const
+                                   const PrologueHook& prologue_hook = {}) const
     {
         auto c_block_tensor = MakeCBlockTile();
         operator()(c_block_tensor, a_block_window_tmp, b_block_tensor_tmp, prologue_hook);

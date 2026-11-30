@@ -15,7 +15,7 @@
 #include "block_gemm_areg_bsmem_trload_creg_slice_gemmk_full_gemmn.hpp"
 #include "block_gemm_asmem_breg_creg_full_gemmk_slice_gemmm.hpp"
 #include "block_gemm_tdm_group_prefetch.hpp"
-#include "block_gemm_tdm_group_prefetch_for_bwd.hpp"
+#include "block_gemm_group_prefetch_prologue_hook.hpp"
 
 #include "hstu_attention_config.hpp"
 #include "hstu_attention_kernel_util.hpp"
@@ -1092,7 +1092,7 @@ struct HstuAttentionBwdKernel2PipelinePolicy
                                                       : MIterPerWarp * KIterPerWarp / 2;
         constexpr index_t kTdmGemmStepsPerGroup = MIterPerWarp;
 
-        return BlockGemmASmemBRegCRegTdmGroupPrefetchFullGemmKSliceGemmMWithPrologueHook<
+        return BlockGemmASmemBRegCRegGroupPrefetchFullGemmKSliceGemmMWithPrologueHook<
             GemmProblem,
             BlockGemmPolicy,
             kTdmGemmPrefetchDepth,
@@ -1241,7 +1241,7 @@ struct HstuAttentionBwdKernel2PipelinePolicy
                                                       : MIterPerWarp * KIterPerWarp / 2;
         constexpr index_t kTdmGemmStepsPerGroup = MIterPerWarp;
 
-        return BlockGemmASmemBRegCRegTdmGroupPrefetchFullGemmKSliceGemmMWithPrologueHook<
+        return BlockGemmASmemBRegCRegGroupPrefetchFullGemmKSliceGemmMWithPrologueHook<
             GemmProblem,
             BlockGemmPolicy,
             kTdmGemmPrefetchDepth,
