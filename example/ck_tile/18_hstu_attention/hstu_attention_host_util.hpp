@@ -55,8 +55,8 @@ struct MfmaPeakSpec
 };
 
 #if defined(__hstu_gfx125__)
-// v_wmma_f32_16x16x32_f16: 16 x 16 x 32 FMAs in 8 cycles, one SIMD32 per CU
-inline constexpr MfmaPeakSpec kMfmaPeakSpec = {1, 16 * 16 * 32, 8};
+// v_wmma_f32_16x16x32_{f16,bf16}: 16 x 16 x 32 FMAs in 8 cycles per SIMD32, 4 SIMDs per CU
+inline constexpr MfmaPeakSpec kMfmaPeakSpec = {4, 16 * 16 * 32, 8};
 #define HSTU_MFMA_PEAK_SPEC_AVAILABLE 1
 #elif defined(__hstu_gfx95__)
 // v_mfma_f32_16x16x32_f16: 16 x 16 x 32 FMAs in 16 cycles
