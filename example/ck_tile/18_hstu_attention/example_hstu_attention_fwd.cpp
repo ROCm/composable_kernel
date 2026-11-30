@@ -10,6 +10,8 @@
 #include <vector>
 #include <random>
 #include <cassert>
+#include <iomanip>
+#include <sstream>
 
 #include <ck_tile/host/host_tensor.hpp>
 #include <ck_tile/host/fill.hpp>
@@ -703,6 +705,8 @@ bool run_no_group_hstu_forward(const ck_tile::ArgParser& arg_parser, bool is_jag
 
     if(measure_perf)
     {
+        bool is_full_attention = !params.use_causal && (params.window_size == 0);
+
         ck_tile::gpu_timer timer{};
 
         timer.start(stream);
@@ -721,9 +725,25 @@ bool run_no_group_hstu_forward(const ck_tile::ArgParser& arg_parser, bool is_jag
 
         auto ms = timer.duration() / 10.f;
 
-        std::cout << "Average execution time of the hstu_attention operation is " << ms
-                  << " milli-seconds, estimated TFLOPS is "
-                  << (static_cast<float>(total_flops) / ms) / 1.0e9 << std::endl;
+        float flops_sec = (static_cast<float>(total_flops) / ms) * 1.0e3;
+
+        if(is_full_attention)
+        {
+            float fma_utilization = flops_sec / get_peak_flops_per_second();
+
+            std::ostringstream util_ss;
+            util_ss << std::fixed << std::setprecision(2) << fma_utilization * 100.0f << "%";
+
+            std::cout << "Average execution time of the hstu_attention operation is " << ms
+                      << " milli-seconds, estimated Tera-flops/sec is " << flops_sec / 1.0e12
+                      << " (utilization: " << util_ss.str() << ")" << std::endl;
+        }
+        else
+        {
+            std::cout << "Average execution time of the hstu_attention operation is " << ms
+                      << " milli-seconds, estimated Tera-flops/sec is " << flops_sec / 1.0e12
+                      << std::endl;
+        }
     }
 
     return res;
@@ -1259,9 +1279,10 @@ bool run_group_hstu_forward(const ck_tile::ArgParser& arg_parser, int num_group)
 
         auto ms = timer.duration() / 10.f;
 
+        float flops_sec = (static_cast<float>(total_flops) / ms) * 1.0e3;
+
         std::cout << "Average execution time of the hstu_attention operation is " << ms
-                  << " milli-seconds, estimated TFLOPS is "
-                  << (static_cast<float>(total_flops) / ms) / 1.0e9 << std::endl;
+                  << " milli-seconds, estimated Flops/sec is " << flops_sec << std::endl;
     }
 
     return res;

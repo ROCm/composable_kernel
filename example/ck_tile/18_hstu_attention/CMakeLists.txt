@@ -1,23 +1,30 @@
 # Compile options common to the libraries and the example executables.
 set(HSTU_ATTENTION_COMMON_COMPILE_OPTIONS -Wno-undefined-func-template -Wno-float-equal -DCK_TILE_FLOAT_TO_BFLOAT16_DEFAULT=3)
 
-# The example executables only need the common options.
-set(EXAMPLE_HSTU_ATTENTION_COMPILE_OPTIONS ${HSTU_ATTENTION_COMMON_COMPILE_OPTIONS})
+# Arch-selection macro: needed by both the libraries and the example executables, since
+# host-side helpers in the headers (eg. get_peak_flops_per_second()) are compiled into the
+# examples and select their behavior via the __hstu_gfx*__ macros.
+if(GPU_TARGETS MATCHES "gfx125")
+    set(HSTU_ATTENTION_ARCH_DEFINE -DBUILD_HSTU_FOR_GFX125)
+elseif(GPU_TARGETS MATCHES "gfx95")
+    set(HSTU_ATTENTION_ARCH_DEFINE -DBUILD_HSTU_FOR_GFX95)
+else()
+    set(HSTU_ATTENTION_ARCH_DEFINE -DBUILD_HSTU_FOR_GFX94)
+endif()
 
-# The fwd/bwd libraries also need the arch-specific options.
-set(HSTU_ATTENTION_FWD_LIB_COMPILE_OPTIONS ${HSTU_ATTENTION_COMMON_COMPILE_OPTIONS})
-set(HSTU_ATTENTION_BWD_LIB_COMPILE_OPTIONS ${HSTU_ATTENTION_COMMON_COMPILE_OPTIONS})
+# The example executables only need the common options and the arch macro.
+set(EXAMPLE_HSTU_ATTENTION_COMPILE_OPTIONS ${HSTU_ATTENTION_COMMON_COMPILE_OPTIONS} ${HSTU_ATTENTION_ARCH_DEFINE})
+
+# The fwd/bwd libraries also need the arch-specific code-gen options.
+set(HSTU_ATTENTION_FWD_LIB_COMPILE_OPTIONS ${HSTU_ATTENTION_COMMON_COMPILE_OPTIONS} ${HSTU_ATTENTION_ARCH_DEFINE})
+set(HSTU_ATTENTION_BWD_LIB_COMPILE_OPTIONS ${HSTU_ATTENTION_COMMON_COMPILE_OPTIONS} ${HSTU_ATTENTION_ARCH_DEFINE})
 
 if(GPU_TARGETS MATCHES "gfx125")
-    list(APPEND HSTU_ATTENTION_FWD_LIB_COMPILE_OPTIONS -DBUILD_HSTU_FOR_GFX125 -fno-slp-vectorize)
-    list(APPEND HSTU_ATTENTION_BWD_LIB_COMPILE_OPTIONS -DBUILD_HSTU_FOR_GFX125)
+    list(APPEND HSTU_ATTENTION_FWD_LIB_COMPILE_OPTIONS -fno-slp-vectorize)
 elseif(GPU_TARGETS MATCHES "gfx95")
     ## disable slp-vectorize improve pipelines performance on gfx950
-    list(APPEND HSTU_ATTENTION_FWD_LIB_COMPILE_OPTIONS -DBUILD_HSTU_FOR_GFX95 -fno-slp-vectorize)
-    list(APPEND HSTU_ATTENTION_BWD_LIB_COMPILE_OPTIONS -DBUILD_HSTU_FOR_GFX95 -fno-slp-vectorize)
-else()
-    list(APPEND HSTU_ATTENTION_FWD_LIB_COMPILE_OPTIONS -DBUILD_HSTU_FOR_GFX94)
-    list(APPEND HSTU_ATTENTION_BWD_LIB_COMPILE_OPTIONS -DBUILD_HSTU_FOR_GFX94)
+    list(APPEND HSTU_ATTENTION_FWD_LIB_COMPILE_OPTIONS -fno-slp-vectorize)
+    list(APPEND HSTU_ATTENTION_BWD_LIB_COMPILE_OPTIONS -fno-slp-vectorize)
 endif()
 
 # Source lists for the forward path
