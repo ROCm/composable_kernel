@@ -59,6 +59,7 @@ set(REGRESSION_TESTS
     test_ck_tile_streamk_gfx1250_wmma
     test_ck_tile_streamk_gfx1250_wmma_legacy
     test_ck_tile_streamk_pc_gfx1250_wmma
+    test_ck_tile_streamk_pc_gfx1250_wmma_smoke
     test_amdgcn_mma_layout_gfx1250
     test_gemm_multiply_multiply_wmma
     test_gemm_multiply_multiply_wp_fp8
