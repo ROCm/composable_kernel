@@ -1909,23 +1909,28 @@ struct FmhaFwdKernel
                                                 ck_tile::index_t seqlen_q_,
                                                 ck_tile::index_t hdim_v_,
                                                 bool has_padded_seqlen_k         = false,
-                                                ck_tile::index_t keys_per_batch_ = 0)
+                                                ck_tile::index_t keys_per_batch_ = 0,
+                                                bool uniform_lengths_            = false)
     {
         if constexpr(detail::is_persistent_v<FmhaPipeline>)
         {
-            // kRounds workgroups a slot (kBlockPerCu a CU), the items split evenly between them
-            // (see run_persistent_): whole rounds, a slot of the last one never idle while
-            // another runs, and a few rounds to balance jagged batches
+            // A workgroup a slot (kBlockPerCu a CU), the batches split evenly between them (see
+            // run_persistent_): a workgroup's start (its arguments, the batch starts, the first
+            // transfers) and end (its last O copy) are waits nothing covers, so the fewer the
+            // better. gfx1250 (256 CUs), 1152 batches x 2 heads x 128 queries, d64, as many keys
+            // a batch: one round against two 2 keys -11%, 53 -5%, 106 -2%, 193 -2%, 386 -1%.
+            // Jagged batches past 128 keys a batch (keys_per_batch_, the average) balance
+            // better over kRounds of them, which the dispatcher hands out as slots free up
+            // (lengths uniform in 1 .. 2x the average, three rounds against one: 193 keys -2%,
+            // 386 -6%, 772 -11%; up to 106 keys one round is 2..9% ahead); uniform_lengths_
+            // (the caller's hint) keeps one.
             ignore = seqlen_q_;
             ignore = hdim_v_;
             ignore = has_padded_seqlen_k;
-            // (a multiple of the heads: workgroups w and w + 1 take the same batches' heads)
-            // Past 128 keys a batch (keys_per_batch_, the average) a round more balances the
-            // slots better (d64, lengths uniform in 1..400 and 1..800: -1.3%, -3.2%); shorter
-            // items keep two (one more round's starts cost what it balances).
             const ck_tile::index_t rounds =
-                FmhaPipeline::kRounds + (keys_per_batch_ > 128 ? 1 : 0);
+                keys_per_batch_ > 128 && !uniform_lengths_ ? FmhaPipeline::kRounds : 1;
             const ck_tile::index_t slots = NumCus() * FmhaPipeline::kBlockPerCu * rounds;
+            // (a multiple of the heads: workgroups w and w + 1 take the same batches' heads)
             return dim3(nhead_ * ck_tile::min(batch_size_, ck_tile::max(slots / nhead_, 1)));
         }
         // has_padded_seqlen_k is determined by checking (seqlen_k_ptr != nullptr)
@@ -2199,7 +2204,7 @@ struct FmhaFwdKernel
                           "the persistent pipeline: group mode, row-major V");
             alignas(256) __shared__ char smem[GetSmemSize()];
             // Workgroup w takes head w % num_head of a run of consecutive batches, the
-            // w / num_head-th (GridSize: kRounds workgroups a slot, the runs about equal). The
+            // w / num_head-th (GridSize: a workgroup a slot or kRounds, the runs equal). The
             // workgroups of a run's heads start together and walk its batches in step, so the
             // K and V rows they read (a key's heads side by side) come from HBM once, where a
             // workgroup taking a batch's heads one after another read each row twice (d64, two
@@ -2209,8 +2214,13 @@ struct FmhaFwdKernel
             const index_t num_runs = static_cast<index_t>(gridDim.x) / num_head;
             const index_t run      = static_cast<index_t>(blockIdx.x) / num_head;
             const index_t i_nhead  = static_cast<index_t>(blockIdx.x) - run * num_head;
-            const index_t per_run  = integer_divide_ceil(kargs.num_batch, num_runs);
-            const index_t run_end  = min(kargs.num_batch, (run + 1) * per_run);
+            // the batches split evenly over the runs, the first num_batch % num_runs of them
+            // one more (a rounded-up share a run left the last runs without batches: 1152
+            // batches over 512 runs, a quarter of the slots idle)
+            const index_t per_run   = kargs.num_batch / num_runs;
+            const index_t more_runs = kargs.num_batch - per_run * num_runs;
+            const index_t run_begin = run * per_run + min(run, more_runs);
+            const index_t run_end   = run_begin + per_run + (run < more_runs ? 1 : 0);
             const bool lse_log2    = [&] {
                 if constexpr(kStoreLSE)
                     return kargs.lse_log2;
@@ -2224,7 +2234,7 @@ struct FmhaFwdKernel
             // transfer to wait for.
             constexpr index_t kPart = get_warp_size() - 1;
             const index_t lane      = static_cast<index_t>(get_lane_id());
-            index_t part            = run * per_run;
+            index_t part            = run_begin;
             index_t lane_q = 0, lane_k = 0;
             // An item's views read the arguments again from the kernel's argument segment (its
             // one argument), the pointer opaque to the compiler: kargs held in SGPRs across the

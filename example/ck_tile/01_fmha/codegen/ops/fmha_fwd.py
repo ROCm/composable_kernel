@@ -2865,12 +2865,15 @@ def _gfx125_qr_tdm_pingpong_tiles(hdim_pair, fp8=False, mx=False):
 # loop, the next one's Q, K and V issued under the current one and its O stored without
 # waiting. For group mode's one-tile batches (max_seqlen_q <= 128), unmasked softmax at d64:
 # gfx1250, TCX's jagged attention (1152 batches x 2 heads of 128 queries, bf16): 1 key
-# 25 -> 21 us, 53 keys 29 -> 24, 193 keys 54 -> 48, 0..300 keys 28 -> 27. Up to 512 keys a
-# batch on average: past them the plain tile's whole grid keeps up (772..1860 keys +2..6%).
+# 25 -> 21 us, 53 keys 29 -> 24, 193 keys 54 -> 48, 0..300 keys 28 -> 27. Up to 960 keys a
+# batch on average (gfx1250, 256 CUs, a round of workgroups, against the plain tile: 772
+# keys -4%, 930 -2%, 1024 even, 1200 +5%, 1860 +10%): its K / V transfers skip the near
+# cache, which long key ranges read ahead in (the plain 128-row tile's 1544 / 1860 keys
+# without it +5 / +7%).
 # Its own occupancy (the trait's) keeps it apart from the plain 128-row tile.
 GFX125_QR_TDM_PINGPONG_PERSISTENT_HDIMS = ((64, 64),)
 GFX125_QR_TDM_PINGPONG_PERSISTENT_OCCUPANCY = 4
-GFX125_QR_TDM_PINGPONG_PERSISTENT_MAX_KEYS = 512
+GFX125_QR_TDM_PINGPONG_PERSISTENT_MAX_KEYS = 960
 def _gfx125_persistent_keys(max_keys):
     """Group mode's one-tile batches of at most max_keys keys on average: the total packed K
     over the batches (fmha_fwd_args::max_seqlen_k is a caller's bound: TCX passes a bucket's,
