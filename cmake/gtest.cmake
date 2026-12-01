@@ -75,6 +75,7 @@ set(GTEST_CXX_FLAGS
      -Wno-lifetime-safety-lifetimebound-invalidation
      -Wno-lifetime-safety-experimental-field-origin-escape
      -Wno-lifetime-safety-experimental-invalidation
+     -Wno-lifetime-safety-experimental-destructor-use
 )
 
 if(WIN32)
@@ -83,7 +84,8 @@ if(WIN32)
             -Wno-suggest-override
             -Wno-nonportable-system-include-path
             -Wno-language-extension-token
-            -Wno-lifetime-safety-invalidation)
+            -Wno-lifetime-safety-invalidation
+            -Wno-lifetime-safety-experimental-destructor-use)
 endif()
 
 target_compile_options(gtest PRIVATE ${GTEST_CXX_FLAGS})
