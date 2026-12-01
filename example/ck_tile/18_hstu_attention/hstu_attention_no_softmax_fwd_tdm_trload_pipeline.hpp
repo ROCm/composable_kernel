@@ -357,7 +357,7 @@ struct HstuAttentionNoSoftmaxFwdPipelineQRKSVSTdmTrLoad
 
             if constexpr(std::is_same_v<CompDataType, float>)
             {
-                x = x * __builtin_amdgcn_rcpf(one + __expf(-x));
+                x = (0.5f * x) * __builtin_amdgcn_tanhf(0.5f * x) + 0.5f * x;
             }
             else
             {
