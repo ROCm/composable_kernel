@@ -352,7 +352,9 @@ std::vector<at::Tensor> mha_varlen_fwd(
     bool return_lse,
     std::string activation,
     bool broadcast_q,
-    bool lse_log2)
+    bool lse_log2,
+    std::optional<bool>
+        uniform_seqlens) // the batches' lengths about equal; unset: from max_seqlen_q/k
 {
     TORCH_CHECK(softcap == 0.0f, "CK Tile FMHA Python bindings do not support softcap");
     TORCH_CHECK(!seqused_k.has_value(), "varlen attention does not support seqused_k");
@@ -688,15 +690,19 @@ std::vector<at::Tensor> mha_varlen_fwd(
             traits.activation  = activation_type;
             args.broadcast_q   = broadcast_q;
             args.seqlen_q      = total_q; // group mode: the rows of out, as without broadcast_q
-            // the XCD-locality hint: the longest query and key lengths within 1/8 of the means,
-            // taken from the rows of q and k (the packed totals the API's shapes promise; a
-            // broadcast Q block is every batch's)
+            // the hint that the batches' lengths are about equal (XCD locality, the persistent
+            // option's one round of workgroups): the caller's, or the longest query and key
+            // lengths within 1/8 of the means, taken from the rows of q and k (the packed totals
+            // the API's shapes promise; a broadcast Q block is every batch's). Callers whose
+            // max_seqlen_k is a loose bound say it themselves.
             const auto near_mean = [&](int64_t max_len, int64_t rows) {
                 return 8 * max_len * batch_size <= 9 * rows;
             };
-            args.uniform_seqlens = near_mean(max_seqlen_k, k.size(0)) &&
-                                   (broadcast_q || near_mean(max_seqlen_q, q.size(0)));
-            args.max_seqlen_k = max_seqlen_k; // (GDPA with K and V resident: short batches)
+            args.uniform_seqlens = uniform_seqlens.has_value()
+                                       ? *uniform_seqlens
+                                       : near_mean(max_seqlen_k, k.size(0)) &&
+                                             (broadcast_q || near_mean(max_seqlen_q, q.size(0)));
+            args.max_seqlen_k    = max_seqlen_k; // (GDPA with K and V resident: short batches)
             if(is_fp8 && qscale_type != quant_scale_enum::no_scale)
             {
                 args.q_descale_ptr = q_descale_.value().data_ptr();

@@ -761,6 +761,82 @@ def fmha_infer(
     return (res, lse) if return_lse else res
 
 
+def fmha_varlen_infer(
+    q,
+    k,
+    v,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    max_seqlen_q,
+    max_seqlen_k,
+    softmax_scale=None,
+    return_lse=False,
+    lse_log2=False,
+    broadcast_q=False,
+    uniform_seqlens=None,
+):
+    """Variable-length (jagged) attention for inference with the least host work per call; the
+    group-mode counterpart of fmha_infer.
+
+    For jagged batches whose kernel takes microseconds, where fmha_varlen_func's layers (the
+    autograd Function, the eager checks over every argument, the custom op's argument list) cost
+    about as much as the kernel: plain CUDA tensors in eager mode go straight to the binding.
+
+    q: [total_q, nheads, d]; k, v: [total_k, nheads_k, d]. cu_seqlens_q/k: GPU int32
+    [batch + 1]. max_seqlen_q/k bound the lengths of the individual sequences. No mask, bias,
+    dropout or paged KV. softmax_scale: default 1 / sqrt(d). return_lse: also return the LSE,
+    float32 [nheads, total_q]; lse_log2 and broadcast_q as in fmha_varlen_func.
+    uniform_seqlens: whether the batches' lengths are about equal (a performance hint: the
+    workgroups' layout). None takes it from max_seqlen_q/k against the mean lengths, which a
+    loose bound misses: callers that know their batches say True or False.
+
+    Returns out, or (out, lse) with return_lse. Forward only: inputs that need a gradient raise.
+    """
+    if softmax_scale is None:
+        softmax_scale = q.shape[-1] ** (-0.5)
+    Tensor = torch.Tensor
+    if (
+        type(q) is Tensor
+        and type(k) is Tensor
+        and type(v) is Tensor
+        and type(cu_seqlens_q) is Tensor
+        and type(cu_seqlens_k) is Tensor
+        and q.is_cuda
+        and k.is_cuda
+        and v.is_cuda
+        and q.shape[-1] % 8 == 0
+        and not _is_compiling()
+        and _no_dispatch_mode()
+        and not (
+            (q.requires_grad or k.requires_grad or v.requires_grad) and torch.is_grad_enabled()
+        )
+    ):
+        # eager: straight to the binding (_fmha_varlen_forward_impl's call)
+        if q.stride(-1) != 1:
+            q = q.contiguous()
+        if k.stride(-1) != 1:
+            k = k.contiguous()
+        if v.stride(-1) != 1:
+            v = v.contiguous()
+        out, lse, _, _ = fmha_gpu.varlen_fwd(
+            q, k, v, None, cu_seqlens_q, cu_seqlens_k, None, None, None, None,
+            max_seqlen_q, max_seqlen_k, 0.0, softmax_scale, False, False, -1, -1, 0.0, False,
+            None, 0, None, None, None, "no_scale", return_lse, "softmax", broadcast_q, lse_log2,
+            uniform_seqlens,
+        )  # fmt: skip
+        return (out, lse) if return_lse else out
+    if torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad):
+        raise NotImplementedError(
+            "fmha_varlen_infer is forward only; use fmha_varlen_func for training"
+        )
+    res = fmha_varlen_func(
+        q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+        softmax_scale=softmax_scale, return_attn_probs=return_lse, broadcast_q=broadcast_q,
+        lse_log2=lse_log2,
+    )  # fmt: skip
+    return (res[0], res[1]) if return_lse else res
+
+
 def fmha_varlen_fp8_func(
     q,
     k,

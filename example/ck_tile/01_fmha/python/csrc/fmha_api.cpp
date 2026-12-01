@@ -79,7 +79,8 @@ std::vector<at::Tensor> mha_varlen_fwd(
     bool return_lse,
     std::string activation,
     bool broadcast_q,
-    bool lse_log2);
+    bool lse_log2,
+    std::optional<bool> uniform_seqlens);
 
 std::vector<at::Tensor>
 mha_bwd(const at::Tensor& dout, // batch_size x seqlen_q x num_heads, x multiple_of(head_size_og, 8)
@@ -229,14 +230,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           pybind11::arg("return_softmax"),
           pybind11::arg("gen"),
           pybind11::arg("num_splits"),
-          pybind11::arg("q_descale")   = pybind11::none(),
-          pybind11::arg("k_descale")   = pybind11::none(),
-          pybind11::arg("v_descale")   = pybind11::none(),
-          pybind11::arg("qscale")      = "no_scale",
-          pybind11::arg("return_lse")  = true,
-          pybind11::arg("activation")  = "softmax",
-          pybind11::arg("broadcast_q") = false,
-          pybind11::arg("lse_log2")    = false);
+          pybind11::arg("q_descale")       = pybind11::none(),
+          pybind11::arg("k_descale")       = pybind11::none(),
+          pybind11::arg("v_descale")       = pybind11::none(),
+          pybind11::arg("qscale")          = "no_scale",
+          pybind11::arg("return_lse")      = true,
+          pybind11::arg("activation")      = "softmax",
+          pybind11::arg("broadcast_q")     = false,
+          pybind11::arg("lse_log2")        = false,
+          pybind11::arg("uniform_seqlens") = pybind11::none());
     m.def("bwd",
           &ck_tile::fmha::torch_api::mha_bwd,
           "Backward pass",
