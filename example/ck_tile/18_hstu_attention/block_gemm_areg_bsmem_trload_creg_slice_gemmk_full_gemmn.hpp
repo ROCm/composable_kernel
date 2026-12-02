@@ -133,7 +133,8 @@ struct BlockGemmARegBSmemTrLoadCRegSliceGemmKFullGemmN
                              {kIter * KPerBlockPerIter, 0 * NPerBlockPerIter});
             b_warp_tensors(I0) = load_tile_transpose(b_warp_windows(I0)(kIter));
 
-            __builtin_amdgcn_sched_barrier(0);
+            __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
+                                           LLVMSchedGroupMask::TRANS);
 
             static_for<0, NIterPerWarp, 1>{}([&](auto nIter) {
                 if constexpr(nIter < NIterPerWarp - 1)
@@ -146,7 +147,8 @@ struct BlockGemmARegBSmemTrLoadCRegSliceGemmKFullGemmN
                         load_tile_transpose(b_warp_windows(number<nIter + 1>{})(kIter));
                 };
 
-                __builtin_amdgcn_sched_barrier(0);
+                __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
+                                               LLVMSchedGroupMask::TRANS);
 
                 static_for<0, MIterPerWarp, 1>{}([&](auto mIter) {
                     // read A warp tensor from A block tensor
