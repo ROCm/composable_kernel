@@ -438,9 +438,12 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ_D
                     constexpr auto next_buf = number<1 - i_buf>{};
 
                     const auto gemm_0_hook = [&]() {
-                        load_tile_tdm(
-                            tdm_config_k, k_lds_windows[next_buf][number<0>{}], k_dram_window);
-                        move_tile_window(k_dram_window, {kN0Sub, 0});
+                        if constexpr(!is_last_tile)
+                        {
+                            load_tile_tdm(
+                                tdm_config_k, k_lds_windows[next_buf][number<0>{}], k_dram_window);
+                            move_tile_window(k_dram_window, {kN0Sub, 0});
+                        }
                     };
                     gemm_0(sacc_tile, q_tile, k_lds_windows[i_buf][i_n0], gemm_0_hook);
 
@@ -451,9 +454,12 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ_D
                                    sequence<kM0, (i_n0 + 1) * kN0Sub>{});
 
                     const auto gemm_2_hook = [&]() {
-                        load_tile_tdm(
-                            tdm_config_v, v_lds_windows[next_buf][number<0>{}], v_dram_window);
-                        move_tile_window(v_dram_window, {kN0Sub, 0});
+                        if constexpr(!is_last_tile)
+                        {
+                            load_tile_tdm(
+                                tdm_config_v, v_lds_windows[next_buf][number<0>{}], v_dram_window);
+                            move_tile_window(v_dram_window, {kN0Sub, 0});
+                        }
 
                         if constexpr(kHasBias)
                         {

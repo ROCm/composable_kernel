@@ -331,7 +331,7 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ
 
         auto seqlen_k_curr = seqlen_k_start;
 
-        auto main_loop_func = [&](auto i_buf) {
+        auto main_loop_func = [&](auto i_buf, auto is_last_tile) {
             // === STAGE 1: Gemm0 (S = Q@K) ===
             // === STAGE 2: Gemm2 (dP = dO@V) ===
             static_for<0, n0_loops, 1>{}([&](auto i_n0) {
@@ -374,9 +374,12 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ
                     constexpr auto next_buf = number<1 - i_buf>{};
 
                     const auto gemm_0_hook = [&]() {
-                        load_tile_tdm(
-                            tdm_config_k, k_lds_windows[next_buf][number<0>{}], k_dram_window);
-                        move_tile_window(k_dram_window, {kN0Sub, 0});
+                        if constexpr(!is_last_tile)
+                        {
+                            load_tile_tdm(
+                                tdm_config_k, k_lds_windows[next_buf][number<0>{}], k_dram_window);
+                            move_tile_window(k_dram_window, {kN0Sub, 0});
+                        }
                     };
 
                     gemm_0(sacc_tile, q_tile, k_lds_windows[i_buf][i_n0], gemm_0_hook);
@@ -388,9 +391,12 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ
                                    sequence<kM0, (i_n0 + 1) * kN0Sub>{});
 
                     const auto gemm_2_hook = [&]() {
-                        load_tile_tdm(
-                            tdm_config_v, v_lds_windows[next_buf][number<0>{}], v_dram_window);
-                        move_tile_window(v_dram_window, {kN0Sub, 0});
+                        if constexpr(!is_last_tile)
+                        {
+                            load_tile_tdm(
+                                tdm_config_v, v_lds_windows[next_buf][number<0>{}], v_dram_window);
+                            move_tile_window(v_dram_window, {kN0Sub, 0});
+                        }
 
                         if constexpr(kHasBias)
                         {
@@ -494,17 +500,26 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ
             });
         };
 
-        while(seqlen_k_curr + kN0 < seqlen_k_end)
+        while(seqlen_k_curr + kN0 * 2 < seqlen_k_end)
         {
-            main_loop_func(number<0>{});
+            main_loop_func(number<0>{}, bool_constant<false>{});
             seqlen_k_curr += kN0;
 
-            main_loop_func(number<1>{});
+            main_loop_func(number<1>{}, bool_constant<false>{});
             seqlen_k_curr += kN0;
         }
 
-        if(seqlen_k_curr < seqlen_k_end)
-            main_loop_func(number<0>{});
+        if(seqlen_k_curr + kN0 < seqlen_k_end)
+        {
+            main_loop_func(number<0>{}, bool_constant<false>{});
+            seqlen_k_curr += kN0;
+
+            main_loop_func(number<1>{}, bool_constant<true>{});
+        }
+        else
+        {
+            main_loop_func(number<0>{}, bool_constant<true>{});
+        }
 
         // Apply alpha scaling to accumulated dQ
         tile_elementwise_inout([&scale_s, &scale_p](auto& x) { x = x * (scale_s * scale_p); },
