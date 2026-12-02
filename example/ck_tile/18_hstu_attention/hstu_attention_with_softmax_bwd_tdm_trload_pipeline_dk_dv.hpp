@@ -391,10 +391,6 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
         LSETileType lse_tile;
         DeltaTileType delta_tile;
 
-        // Raw (un-cast) LSE/delta tiles. They are loaded inside gemm_0's prologue hook (first
-        // m0 sub-iteration) so the buffer_loads fill the gap behind the gemm's prologue ds_loads,
-        // and cast to CompDataType only after the m0 loop, so no wait on the loads lands inside
-        // the gemm.
         using LSERawTileType   = decltype(load_tile(lse_dram_window));
         using DeltaRawTileType = decltype(load_tile(delta_dram_window));
         LSERawTileType lse_raw_tile;
@@ -430,9 +426,6 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
                         load_tile_tdm(
                             tdm_config_q, q_lds_windows[i_buf][number<i_m0 + 1>{}], q_dram_window);
                         move_tile_window(q_dram_window, {kM0Sub, 0});
-                        // LSE and delta for the full kM0 tile, once per outer iteration
-                        if constexpr(i_m0 == 0)
-                            load_lse_delta();
                     };
                     gemm_0(sacc_tile, q_lds_windows[i_buf][i_m0], k_tile, gemm_0_hook);
 
@@ -449,12 +442,10 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
                     constexpr auto next_buf = number<1 - i_buf>{};
 
                     const auto gemm_0_hook = [&]() {
+                        load_lse_delta();
                         load_tile_tdm(
                             tdm_config_q, q_lds_windows[next_buf][number<0>{}], q_dram_window);
                         move_tile_window(q_dram_window, {kM0Sub, 0});
-                        // m0_loops == 1: this is also the first m0 sub-iteration
-                        if constexpr(i_m0 == 0)
-                            load_lse_delta();
                     };
                     gemm_0(sacc_tile, q_lds_windows[i_buf][i_m0], k_tile, gemm_0_hook);
 
