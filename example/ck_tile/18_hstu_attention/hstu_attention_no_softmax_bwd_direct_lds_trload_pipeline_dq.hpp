@@ -436,7 +436,7 @@ struct HstuAttentionNoSoftmaxBwdDirectLdsTrLoadPipelineQRKSVS_dQ
 
         auto seqlen_k_curr = seqlen_k_start;
 
-        auto main_loop_func = [&](auto i_buf) {
+        auto main_loop_func = [&](auto i_buf, auto is_last_tile) {
             // === STAGE 1: Gemm0 (S = Q@K) ===
             // === STAGE 2: Gemm2 (dP = dO@V) ===
             static_for<0, n0_loops, 1>{}([&](auto i_n0) {
@@ -445,16 +445,53 @@ struct HstuAttentionNoSoftmaxBwdDirectLdsTrLoadPipelineQRKSVS_dQ
                 // wait the last Direct-Lds k/v transfering to be done
                 s_waitcnt_barrier<0, waitcnt_arg::kMaxExpCnt>();
 
-                // Gemm0: sacc_tile = Q @ K_sub
-                gemm_0(sacc_tile, q_tile, k_lds_read_windows[i_buf][i_n0]);
-
                 if constexpr(i_n0 < n0_loops - 1)
                 {
+                    // Gemm0: sacc_tile = Q @ K_sub
+                    gemm_0(sacc_tile, q_tile, k_lds_read_windows[i_buf][i_n0]);
+
                     detail::IssueDirectLds(static_cast<QKVDataType*>(smem_ptr),
                                            k_dram_window,
                                            k_issues[i_buf][number<i_n0 + 1>{}],
                                            k_row_offset);
                     k_row_offset += k_row_step;
+
+                    // Gemm2: dpacc_tile = dO @ V_sub
+                    gemm_2(dpacc_tile, do_tile, v_lds_read_windows[i_buf][i_lds_buf_0]);
+
+                    detail::IssueDirectLds(static_cast<QKVDataType*>(smem_ptr),
+                                           v_dram_window,
+                                           v_issues[i_buf][number<i_n0 + 1>{}],
+                                           v_row_offset);
+                    v_row_offset += v_row_step;
+                }
+                else
+                {
+                    constexpr auto next_buf = number<1 - i_buf>{};
+
+                    // Gemm0: sacc_tile = Q @ K_sub
+                    gemm_0(sacc_tile, q_tile, k_lds_read_windows[i_buf][i_n0]);
+
+                    if constexpr(!is_last_tile)
+                    {
+                        detail::IssueDirectLds(static_cast<QKVDataType*>(smem_ptr),
+                                               k_dram_window,
+                                               k_issues[next_buf][number<0>{}],
+                                               k_row_offset);
+                        k_row_offset += k_row_step;
+                    }
+
+                    // Gemm2: dpacc_tile = dO @ V_sub
+                    gemm_2(dpacc_tile, do_tile, v_lds_read_windows[i_buf][i_lds_buf_0]);
+
+                    if constexpr(!is_last_tile)
+                    {
+                        detail::IssueDirectLds(static_cast<QKVDataType*>(smem_ptr),
+                                               v_dram_window,
+                                               v_issues[next_buf][number<0>{}],
+                                               v_row_offset);
+                        v_row_offset += v_row_step;
+                    }
                 }
 
                 auto s_tmp = cast_tile<CompDataType>(sacc_tile);
@@ -462,18 +499,6 @@ struct HstuAttentionNoSoftmaxBwdDirectLdsTrLoadPipelineQRKSVS_dQ
                                s_tmp,
                                sequence<0, i_n0 * kN0Sub>{},
                                sequence<kM0, (i_n0 + 1) * kN0Sub>{});
-
-                // Gemm2: dpacc_tile = dO @ V_sub
-                gemm_2(dpacc_tile, do_tile, v_lds_read_windows[i_buf][i_lds_buf_0]);
-
-                if constexpr(i_n0 < n0_loops - 1)
-                {
-                    detail::IssueDirectLds(static_cast<QKVDataType*>(smem_ptr),
-                                           v_dram_window,
-                                           v_issues[i_buf][number<i_n0 + 1>{}],
-                                           v_row_offset);
-                    v_row_offset += v_row_step;
-                }
 
                 auto dp_tmp = cast_tile<CompDataType>(dpacc_tile);
                 set_slice_tile(dpcomp_tile,
@@ -484,18 +509,6 @@ struct HstuAttentionNoSoftmaxBwdDirectLdsTrLoadPipelineQRKSVS_dQ
 
             __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
                                            LLVMSchedGroupMask::TRANS);
-
-            constexpr auto next_buf = number<1 - i_buf>{};
-            detail::IssueDirectLds(static_cast<QKVDataType*>(smem_ptr),
-                                   k_dram_window,
-                                   k_issues[next_buf][number<0>{}],
-                                   k_row_offset);
-            k_row_offset += k_row_step;
-            detail::IssueDirectLds(static_cast<QKVDataType*>(smem_ptr),
-                                   v_dram_window,
-                                   v_issues[next_buf][number<0>{}],
-                                   v_row_offset);
-            v_row_offset += v_row_step;
 
             // === STAGE 3: scale, optional bias, mask, then compute P and dS ===
 
@@ -590,17 +603,26 @@ struct HstuAttentionNoSoftmaxBwdDirectLdsTrLoadPipelineQRKSVS_dQ
             });
         };
 
-        while(seqlen_k_curr + kN0 < seqlen_k_end)
+        while(seqlen_k_curr + kN0 * 2 < seqlen_k_end)
         {
-            main_loop_func(number<0>{});
+            main_loop_func(number<0>{}, bool_constant<false>{});
             seqlen_k_curr += kN0;
 
-            main_loop_func(number<1>{});
+            main_loop_func(number<1>{}, bool_constant<false>{});
             seqlen_k_curr += kN0;
         }
 
-        if(seqlen_k_curr < seqlen_k_end)
-            main_loop_func(number<0>{});
+        if(seqlen_k_curr + kN0 < seqlen_k_end)
+        {
+            main_loop_func(number<0>{}, bool_constant<false>{});
+            seqlen_k_curr += kN0;
+
+            main_loop_func(number<1>{}, bool_constant<true>{});
+        }
+        else
+        {
+            main_loop_func(number<0>{}, bool_constant<true>{});
+        }
 
         // Apply alpha scaling to accumulated dQ
         tile_elementwise_inout([&scale_s, &scale_p](auto& x) { x = x * (scale_s * scale_p); },

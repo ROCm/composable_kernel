@@ -499,13 +499,41 @@ struct HstuAttentionWithSoftmaxBwdDirectLdsTrLoadPipelineQRKSVS_dQ_D
                 // wait the last Direct-Lds k/v transfering to be done
                 s_waitcnt_barrier<0, waitcnt_arg::kMaxExpCnt>();
 
-                // Gemm0: sacc_tile = Q @ K_sub
-                gemm_0(sacc_tile, q_tile, k_lds_read_windows[i_buf][i_n0]);
-
                 if constexpr(i_n0 < n0_loops - 1)
                 {
+                    // Gemm0: sacc_tile = Q @ K_sub
+                    gemm_0(sacc_tile, q_tile, k_lds_read_windows[i_buf][i_n0]);
+
                     async_load_tile(k_lds_write_windows[i_buf][number<i_n0 + 1>{}], k_dram_window);
                     move_tile_window(k_dram_window, {kN0Sub, 0});
+
+                    // Gemm2: dpacc_tile = dO @ V_sub
+                    gemm_2(dpacc_tile, do_tile, v_lds_read_windows[i_buf][i_lds_buf_0]);
+
+                    async_load_tile(v_lds_write_windows[i_buf][i_lds_buf_1], v_dram_window);
+                    move_tile_window(v_dram_window, {kN0Sub, 0});
+                }
+                else
+                {
+                    constexpr auto next_buf = number<1 - i_buf>{};
+
+                    // Gemm0: sacc_tile = Q @ K_sub
+                    gemm_0(sacc_tile, q_tile, k_lds_read_windows[i_buf][i_n0]);
+
+                    if constexpr(!is_last_tile)
+                    {
+                        async_load_tile(k_lds_write_windows[next_buf][number<0>{}], k_dram_window);
+                        move_tile_window(k_dram_window, {kN0Sub, 0});
+                    }
+
+                    // Gemm2: dpacc_tile = dO @ V_sub
+                    gemm_2(dpacc_tile, do_tile, v_lds_read_windows[i_buf][i_lds_buf_0]);
+
+                    if constexpr(!is_last_tile)
+                    {
+                        async_load_tile(v_lds_write_windows[next_buf][number<0>{}], v_dram_window);
+                        move_tile_window(v_dram_window, {kN0Sub, 0});
+                    }
                 }
 
                 auto s_tmp = cast_tile<CompDataType>(sacc_tile);
@@ -513,15 +541,6 @@ struct HstuAttentionWithSoftmaxBwdDirectLdsTrLoadPipelineQRKSVS_dQ_D
                                s_tmp,
                                sequence<0, i_n0 * kN0Sub>{},
                                sequence<kM0, (i_n0 + 1) * kN0Sub>{});
-
-                // Gemm2: dpacc_tile = dO @ V_sub
-                gemm_2(dpacc_tile, do_tile, v_lds_read_windows[i_buf][i_lds_buf_0]);
-
-                if constexpr(i_n0 < n0_loops - 1)
-                {
-                    async_load_tile(v_lds_write_windows[i_buf][i_lds_buf_1], v_dram_window);
-                    move_tile_window(v_dram_window, {kN0Sub, 0});
-                }
 
                 auto dp_tmp = cast_tile<CompDataType>(dpacc_tile);
                 set_slice_tile(dpcomp_tile,
@@ -532,12 +551,6 @@ struct HstuAttentionWithSoftmaxBwdDirectLdsTrLoadPipelineQRKSVS_dQ_D
 
             __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
                                            LLVMSchedGroupMask::TRANS);
-
-            constexpr auto next_buf = number<1 - i_buf>{};
-            async_load_tile(k_lds_write_windows[next_buf][number<0>{}], k_dram_window);
-            move_tile_window(k_dram_window, {kN0Sub, 0});
-            async_load_tile(v_lds_write_windows[next_buf][number<0>{}], v_dram_window);
-            move_tile_window(v_dram_window, {kN0Sub, 0});
 
             // === STAGE 3: scale, bias, mask, then compute P = exp(S - LSE) ===
 
