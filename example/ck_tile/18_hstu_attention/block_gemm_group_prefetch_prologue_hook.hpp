@@ -226,9 +226,11 @@ struct BlockGemmARegBSmemTrLoadCRegGroupPrefetchSliceGemmKFullGemmNWithPrologueH
         // prologue: the first kPrefetchDepth steps, back to back
         static_for<0, kPrefetchDepth, 1>{}([&](auto i_step) { load_step(i_step); });
 
-        __builtin_amdgcn_sched_barrier(0);
+        __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
+                                       LLVMSchedGroupMask::TRANS);
         prologue_hook();
-        __builtin_amdgcn_sched_barrier(0);
+        __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
+                                       LLVMSchedGroupMask::TRANS);
 
         static_for<0, kSteps / kStepsPerGroup, 1>{}([&](auto i_group) {
             constexpr index_t kFirstLoad = i_group * kStepsPerGroup + kPrefetchDepth;
@@ -274,7 +276,8 @@ struct BlockGemmARegBSmemTrLoadCRegGroupPrefetchSliceGemmKFullGemmNWithPrologueH
                 __builtin_amdgcn_sched_group_barrier(0x100, kNumLoads * kDsPerStep, 0);
             __builtin_amdgcn_sched_group_barrier(0x008, kStepsPerGroup * MIterPerWarp, 0);
 
-            __builtin_amdgcn_sched_barrier(0);
+            __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
+                                           LLVMSchedGroupMask::TRANS);
         });
     }
 
@@ -476,9 +479,11 @@ struct BlockGemmARegBSmemCRegGroupPrefetchFullGemmKSliceGemmNWithPrologueHook
 
         static_for<0, kPrefetchDepth, 1>{}([&](auto i_step) { load_step(i_step); });
 
-        __builtin_amdgcn_sched_barrier(0);
+        __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
+                                       LLVMSchedGroupMask::TRANS);
         prologue_hook();
-        __builtin_amdgcn_sched_barrier(0);
+        __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
+                                       LLVMSchedGroupMask::TRANS);
 
         static_for<0, kSteps / kStepsPerGroup, 1>{}([&](auto i_group) {
             constexpr index_t kFirstLoad = i_group * kStepsPerGroup + kPrefetchDepth;
@@ -529,7 +534,8 @@ struct BlockGemmARegBSmemCRegGroupPrefetchFullGemmKSliceGemmNWithPrologueHook
             __builtin_amdgcn_sched_group_barrier(0x008, kStepsPerGroup * MIterPerWarp, 0);
 
             if constexpr(i_group < kSteps / kStepsPerGroup - 1)
-                __builtin_amdgcn_sched_barrier(0);
+                __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
+                                               LLVMSchedGroupMask::TRANS);
         });
     }
 
@@ -695,9 +701,11 @@ struct BlockGemmASmemBRegCRegGroupPrefetchFullGemmKSliceGemmMWithPrologueHook
         // prologue: the first kPrefetchDepth steps, back to back
         static_for<0, kPrefetchDepth, 1>{}([&](auto i_step) { load_step(i_step); });
 
-        __builtin_amdgcn_sched_barrier(0);
+        __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
+                                       LLVMSchedGroupMask::TRANS);
         prologue_hook();
-        __builtin_amdgcn_sched_barrier(0);
+        __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
+                                       LLVMSchedGroupMask::TRANS);
 
         static_for<0, kSteps / kStepsPerGroup, 1>{}([&](auto i_group) {
             constexpr index_t kFirstLoad = i_group * kStepsPerGroup + kPrefetchDepth;
@@ -753,7 +761,8 @@ struct BlockGemmASmemBRegCRegGroupPrefetchFullGemmKSliceGemmMWithPrologueHook
             __builtin_amdgcn_sched_group_barrier(0x008, kStepsPerGroup * NIterPerWarp, 0);
 
             if constexpr(i_group < kSteps / kStepsPerGroup - 1)
-                __builtin_amdgcn_sched_barrier(0);
+                __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
+                                               LLVMSchedGroupMask::TRANS);
         });
     }
 
