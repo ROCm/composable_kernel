@@ -796,9 +796,10 @@ struct SimplifiedRatioAttentionMask
         {
             // get the tile start/end range assum we loop over along X tile by tile
             index_t x_start = [&]() {
-                index_t tmp = -y_real +
-                              static_cast<index_t>(y_ratio_mdiv.div(static_cast<uint32_t>(i_y))) +
-                              1;
+                index_t tmp =
+                    max(-y_real +
+                            static_cast<index_t>(y_ratio_mdiv.div(static_cast<uint32_t>(i_y))) + 1,
+                        0);
 
                 return (tmp / XTile) * XTile; // round to tile aligned
             }();
