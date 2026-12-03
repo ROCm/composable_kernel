@@ -17,8 +17,14 @@ Documentation for Composable Kernel available at [https://rocm.docs.amd.com/proj
 
 ### Optimized
 
+* Improved FMHA forward performance on gfx1250 for the FP16/BF16 qr_tdm_sched kernels by trying a 128-by-128 Q/K sequence tile for head dimension 64 and forming causal and sliding-window mask bounds once per row. Square top-left/bottom-right sliding windows with right window 0 now use the batch-local workgroup order of qr_tdm and scheduled head dimension 64/128 kernels, the global causal order of qr_tdm_fp8_sched, and the XCD grouping of eligible scheduled BF16 head dimension 128 MHA kernels.
+* Improved FMHA forward performance on gfx1250 for group-mode FP16/BF16 qr_tdm_sched kernels with head dimensions 64 and 128 on small grids, with a 64-by-128 Q/K tile that the dispatcher selects when the 128-row grid leaves CUs idle, or fills each CU once with at least 2048 query rows (for head dimension 128 only without a sliding window).
+* Changed the gfx1250 FMHA forward dispatcher to send eligible group-mode FP16/BF16 head dimension 128 queries of 128 to 639 rows on large grids to qr_tdm_sched instead of qr_tdm_pingpong, which is faster there (measured with BF16); batch mode, group-mode queries shorter than 128 rows, and group-mode calls that qr_tdm_sched does not support (such as bias, sink, unaligned output strides, or padded head dimensions) keep qr_tdm_pingpong.
+* Improved FMHA forward performance of the gfx1250 FP16/BF16 qr_tdm_sched kernels with newer compilers, by forming the row maxima pairwise and keeping the WMMA source registers alive until the next LDS loads may overwrite them.
+
 ### Resolved issues
 
+* Fixed the gfx1250 FMHA forward qr_tdm_sched kernels with head dimension 128 ending a wave before its asynchronous output stores from LDS completed, when built with newer compilers that do not wait for unmarked asynchronous stores.
 * Fixed the CK and CK Tile build for gfx1250-strict with compilers that reject the FP8/BF8 16x16x128 WMMA builtins on that target (`needs target feature wmma-16x16x128fp8-insts`). On gfx1250-strict the FP8/BF8 16x16x128 WMMA wrappers now use the scaled F8F6F4 16x16x128 WMMA instruction with an explicit scale of 1.0; the f16-output forms accumulate in f32 and round once. gfx1250 and gfx1251 keep the native instructions.
 
 ### Known issues
