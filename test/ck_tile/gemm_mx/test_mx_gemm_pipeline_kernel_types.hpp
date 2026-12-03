@@ -162,6 +162,10 @@ using KernelTypesMxGemmCompAsyncRCR = ::testing::Types<
     std::tuple<    Row,     Col,     Row,       F4,        F4,    E8M0,  E8M0,      F32,       F16,       I128,        I512,          I256,       I16,        I16, WeightPreshuffle, I32>,
     std::tuple<    Row,     Col,     Row,       F8,        F8,    E8M0,  E8M0,      F32,       F16,       I128,        I256,          I256,       I16,        I16, WeightPreshuffle, I32, std::true_type>,
     std::tuple<    Row,     Col,     Row,       F4,        F4,    E8M0,  E8M0,      F32,       F16,       I128,        I256,          I256,       I16,        I16, WeightPreshuffle, I32, std::true_type>,
+    // Weight preshuffle with KIterPerWarp > 2 (K tile > 2 x the 128-deep warp tile).
+    std::tuple<    Row,     Col,     Row,       F8,        F8,    E8M0,  E8M0,      F32,       F16,       I128,        I256,          I512,       I16,        I16, WeightPreshuffle, I32>,
+    std::tuple<    Row,     Col,     Row,       F4,        F4,    E8M0,  E8M0,      F32,       F16,       I128,        I512,          I512,       I16,        I16, WeightPreshuffle, I32>,
+    std::tuple<    Row,     Col,     Row,       F4,        F4,    E8M0,  E8M0,      F32,       F16,       I128,        I256,          I512,       I16,        I16, WeightPreshuffle, I32, std::true_type>,
     std::tuple<    Row,     Col,     Row,       F8,        F8,    E8M0,  E8M0,      F32,       F16,       I128,        I128,          I256,       I32,        I32, CompAsync, I32>,
     std::tuple<    Row,     Col,     Row,       F4,        F4,    E8M0,  E8M0,      F32,       F16,       I128,        I128,          I256,       I32,        I32, CompAsync, I32>,
     std::tuple<    Row,     Col,     Row,      BF8,       BF8,    E8M0,  E8M0,      F32,       F16,       I128,        I128,          I256,       I32,        I32, CompAsync, I32>,
