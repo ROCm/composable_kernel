@@ -8,6 +8,7 @@
 
 #include "hstu_attention_bwd_kernel_2_pipeline_policy.hpp"
 #include "hstu_attention_pipeline_helper.hpp"
+#include "hstu_attention_kernel_util.hpp"
 
 namespace ck_tile {
 
@@ -660,6 +661,17 @@ struct HstuAttentionNoSoftmaxBwdDirectLdsTrLoadPipelineKRVRQS_dK_dV
 
                 constexpr auto spans = PcompBlockTileType::get_distributed_spans();
 
+                sweep_tile_span(spans[number<0>{}], [&](auto idx0) {
+                    sweep_tile_span(spans[number<1>{}], [&](auto idx1) {
+                        constexpr auto ij     = make_tuple(idx0, idx1);
+                        const CompDataType s  = pcomp_tile[ij];
+                        const CompDataType dp = dscomp_tile[ij];
+
+                        pcomp_tile(ij)  = f_silu(s);
+                        dscomp_tile(ij) = dp * f_dsilu(s);
+                    });
+                });
+
                 if(need_mask)
                 {
                     sweep_tile_span(spans[number<0>{}], [&](auto idx0) {
@@ -672,32 +684,13 @@ struct HstuAttentionNoSoftmaxBwdDirectLdsTrLoadPipelineKRVRQS_dK_dV
                             const auto col    = i_n0 + tile_idx.at(number<1>{});
                             constexpr auto ij = make_tuple(idx0, idx1);
                             if(!mask.IsTokenPairInsideMask(row, col))
-                                hstu_mask(ij) = type_convert<int8_t>(0);
+                            {
+                                pcomp_tile(ij)  = type_convert<CompDataType>(0.0f);
+                                dscomp_tile(ij) = type_convert<CompDataType>(0.0f);
+                            }
                         });
                     });
                 }
-
-                // ---- Compute P = silu(S) * scale_p and dS = dP * scale_p * dsilu(S) ----
-                // Corrections applied here:
-                //  - masked-out pairs: P is already 0 (silu(0) = 0), but dsilu(0) = 0.5 != 0, so dS
-                //    must be explicitly forced to 0 (reference: locals_dS = 0 for masked-out).
-                //  - padded tail Q rows (row >= seqlen_q_end): Kernel 2 reduces over Q, so these
-                //  rows
-                //    must contribute nothing; force BOTH P (-> dV) and dS (-> dK) to 0. Their S was
-                //    not zeroed above (IsTokenPairInsideMask can clamp and accept padded rows), so
-                //    P would otherwise be silu(garbage) != 0.
-                sweep_tile_span(spans[number<0>{}], [&](auto idx0) {
-                    sweep_tile_span(spans[number<1>{}], [&](auto idx1) {
-                        constexpr auto ij     = make_tuple(idx0, idx1);
-                        const CompDataType s  = pcomp_tile[ij];
-                        const CompDataType dp = dscomp_tile[ij];
-                        CompDataType p        = f_silu(s);
-                        CompDataType ds       = dp * f_dsilu(s);
-
-                        pcomp_tile(ij)  = p * type_convert<CompDataType>(hstu_mask(ij));
-                        dscomp_tile(ij) = ds * type_convert<CompDataType>(hstu_mask(ij));
-                    });
-                });
             }
 
             auto p_gemm_tile = cast_tile<QKVDataType>(pcomp_tile);
@@ -747,10 +740,8 @@ struct HstuAttentionNoSoftmaxBwdDirectLdsTrLoadPipelineKRVRQS_dK_dV
         if(seqlen_q_curr < seqlen_q_end)
             main_loop_func(number<0>{});
 
-        // Apply alpha scaling to accumulated dK
-        tile_elementwise_inout([&scale_s, &scale_p](auto& x) { x = x * (scale_s * scale_p); },
-                               dk_acc);
-        tile_elementwise_inout([&scale_p](auto& x) { x = x * scale_p; }, dv_acc);
+        detail::scale_tile_in_pack(dv_acc, scale_p);
+        detail::scale_tile_in_pack(dk_acc, scale_s * scale_p);
 
         return make_tuple(dk_acc, dv_acc);
     }

@@ -8,6 +8,7 @@
 
 #include "hstu_attention_bwd_kernel_1_pipeline_policy.hpp"
 #include "hstu_attention_pipeline_helper.hpp"
+#include "hstu_attention_kernel_util.hpp"
 
 namespace ck_tile {
 
@@ -625,8 +626,7 @@ struct HstuAttentionNoSoftmaxBwdDirectLdsTrLoadPipelineQRKSVS_dQ
         }
 
         // Apply alpha scaling to accumulated dQ
-        tile_elementwise_inout([&scale_s, &scale_p](auto& x) { x = x * (scale_s * scale_p); },
-                               dq_acc);
+        detail::scale_tile_in_pack(dq_acc, scale_s * scale_p);
 
         return dq_acc;
     }

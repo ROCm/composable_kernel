@@ -7,6 +7,7 @@
 #include <ck_tile/ops/fmha/block/block_dropout.hpp>
 
 #include "hstu_attention_bwd_kernel_1_pipeline_policy.hpp"
+#include "hstu_attention_kernel_util.hpp"
 
 namespace ck_tile {
 
@@ -710,7 +711,7 @@ struct HstuAttentionWithSoftmaxBwdDirectLdsTrLoadPipelineQRKSVS_dQ_D
         }
 
         // Apply alpha scaling to dQ
-        tile_elementwise_inout([&scale_s](auto& x) { x = x * scale_s; }, dq_acc);
+        detail::scale_tile_in_pack(dq_acc, scale_s);
 
         return dq_acc;
     }
