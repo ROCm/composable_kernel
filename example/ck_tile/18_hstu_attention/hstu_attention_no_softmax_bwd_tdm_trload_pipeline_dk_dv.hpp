@@ -386,9 +386,6 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
         auto main_loop_func = [&](auto i_buf) {
             bool need_mask;
 
-            auto mask_tile =
-                make_static_distributed_tensor<int8_t>(pcomp_tile.get_tile_distribution());
-
             // dsilu(S) with the mask / dropout decision folded in, computed together with P in
             // mask_and_calc_func(). pcomp_tile holds P (not S) after that, so dS = dP * scale_p *
             // dsilu_tile must not re-derive anything from pcomp_tile.
@@ -398,11 +395,14 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
                 need_mask =
                     !mask.IsFullTileInsideMask(seqlen_q_curr, i_n0, number<kN0>{}, number<kM0>{});
 
-                tile_elementwise_inout([](auto& x) { x = type_convert<int8_t>(1); }, mask_tile);
-
                 if constexpr(kHasDropout)
                 {
+                    auto mask_tile =
+                        make_static_distributed_tensor<int8_t>(pcomp_tile.get_tile_distribution());
+
                     auto& combined_mask = mask_tile;
+
+                    tile_elementwise_inout([](auto& x) { x = type_convert<int8_t>(1); }, mask_tile);
 
                     // BlockDropoutBwd::Run is M-major and needs no LDS scratch (no transpose).
                     // Signature: Run<BlockGemm, RandValOutputDataType>(start_m0_idx, start_n0_idx,
@@ -459,9 +459,21 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
                 }
                 else
                 {
-                    auto& hstu_mask = mask_tile;
-
                     constexpr auto spans = PcompBlockTileType::get_distributed_spans();
+
+                    sweep_tile_span(spans[number<0>{}], [&](auto idx0) {
+                        sweep_tile_span(spans[number<1>{}], [&](auto idx1) {
+                            constexpr auto ij      = make_tuple(idx0, idx1);
+                            const CompDataType s   = pcomp_tile[ij];
+                            const CompDataType sig = f_sigmoid(s);
+                            CompDataType p         = f_silu(s, sig);
+
+                            // P stored back into pcomp_tile for dV (Gemm1)
+                            pcomp_tile(ij) = p;
+                            // dsilu(S) * mask kept for dS (Gemm3); the mask is 0 or 1
+                            dsilu_tile(ij) = f_dsilu(s, sig);
+                        });
+                    });
 
                     if(need_mask)
                     {
@@ -475,25 +487,13 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
                                 const auto col    = i_n0 + tile_idx.at(number<1>{});
                                 constexpr auto ij = make_tuple(idx0, idx1);
                                 if(!mask.IsTokenPairInsideMask(row, col))
-                                    hstu_mask(ij) = type_convert<int8_t>(0);
+                                {
+                                    pcomp_tile(ij) = type_convert<CompDataType>(0.0f);
+                                    dsilu_tile(ij) = type_convert<CompDataType>(0.0f);
+                                }
                             });
                         });
                     }
-
-                    sweep_tile_span(spans[number<0>{}], [&](auto idx0) {
-                        sweep_tile_span(spans[number<1>{}], [&](auto idx1) {
-                            constexpr auto ij      = make_tuple(idx0, idx1);
-                            const CompDataType s   = pcomp_tile[ij];
-                            const CompDataType sig = f_sigmoid(s);
-                            CompDataType p         = f_silu(s, sig);
-                            const CompDataType m   = type_convert<CompDataType>(hstu_mask[ij]);
-
-                            // P stored back into pcomp_tile for dV (Gemm1)
-                            pcomp_tile(ij) = p * m;
-                            // dsilu(S) * mask kept for dS (Gemm3); the mask is 0 or 1
-                            dsilu_tile(ij) = f_dsilu(s, sig) * m;
-                        });
-                    });
                 }
             };
 
