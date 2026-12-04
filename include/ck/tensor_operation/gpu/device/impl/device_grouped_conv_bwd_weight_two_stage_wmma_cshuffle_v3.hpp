@@ -69,9 +69,15 @@ __launch_bounds__(GridwiseGemm::MaxBlockSize, MinimumOccupancy)
 #if(!defined(__HIP_DEVICE_COMPILE__) || defined(__gfx11__) || defined(__gfx12__) || \
     defined(__gfx117__))
 #if defined(__gfx11__) || defined(__gfx117__)
-    if constexpr(CGlobalMemoryDataOperation != InMemoryDataOperationEnum::AtomicAdd)
-    {
+    // Split-K (AtomicAdd) is rejected on the host for gfx11, do not compile this variant
+    constexpr bool IsSplitKSupported =
+        CGlobalMemoryDataOperation != InMemoryDataOperationEnum::AtomicAdd;
+#else
+    constexpr bool IsSplitKSupported = true;
 #endif
+    if constexpr(IsSplitKSupported &&
+                 GridwiseGemm::template IsValidInstanceDevice<CGlobalMemoryDataOperation>())
+    {
         using SelectedEpilogue = get_epilogue_t<EpilogueType::CShuffle, GridwiseGemm>;
 
         const auto block_2_ctile_map_ = typename GridwiseGemm::Block2CTileMap{karg.M, karg.N, 4};
@@ -110,9 +116,7 @@ __launch_bounds__(GridwiseGemm::MaxBlockSize, MinimumOccupancy)
                 karg,
                 epilogue_args);
         }
-#if defined(__gfx11__) || defined(__gfx117__)
     }
-#endif
 #else
     ignore = karg;
     ignore = a_grid_desc_ak0_m_ak1;
@@ -1180,6 +1184,12 @@ struct DeviceGroupedConvBwdWeightTwoStage_Wmma_CShuffleV3
                           << __FILE__ << ":" << __LINE__ << ", in function: " << __func__
                           << std::endl;
             }
+            return false;
+        }
+
+        // FP32 not supported on gfx11, gfx117, gfx120
+        if(!GridwiseGemm::CheckValidityFP32Inst())
+        {
             return false;
         }
 
