@@ -84,6 +84,74 @@ void preShuffleScaleBuffer_gfx1250(const ScaleType* src,
     }
 }
 
+/// @brief The swizzled E8M0 scale layout of GemmPipelineAgBgCrCompTDMV3 with
+///        Policy::kMxScaleLds or Policy::kMxScaleWide (Pipeline::kMxScaleSwizzled), as one device
+///        buffer for the A or the B scales.
+///
+/// The natural scales, `rows` rows of `ks` bytes (one per 32 K values, row-major, `ks` a multiple
+/// of 4), are laid out per block of `tile` rows and per K tile of `tile_k` K values. With
+/// span = warps * warp_tile and MIter = tile / span, each base row r0 < span of a block holds its
+/// MIter * tile_k / 128 int32 packs (MIter-major) contiguously, so a lane reads them with 128-bit
+/// loads: pack kp of MIter mi in block blk and K tile kt comes from row
+/// blk * tile + mi * span + r0, scale columns (kt * tile_k / 128 + kp) * 4 .. + 3.
+///
+/// A partial last K tile (Policy::kReadAheadAnyK) is padded with scale 1.0 (E8M0 127), applied to
+/// the zeros the pipeline loads past K. With `lds_tail` (Pipeline::kMxScaleLdsActive) the buffer
+/// ends with one more K tile of one block, 0x00 bytes (finite: ScaleType{} is the NaN encoding),
+/// which the last scale fill reads.
+///
+/// @param rows      M (A scales) or N (B scales), padded to a multiple of `tile`
+/// @param tile      the block tile M or N
+/// @param warps     the block's warps along M or N
+/// @param warp_tile the warp tile M or N
+/// @param tile_k    the block tile K, a multiple of 128
+template <typename ScaleType>
+CK_TILE_HOST std::vector<ScaleType> mx_scale_swizzle_comp_tdm_v3(const ScaleType* src,
+                                                                 index_t rows,
+                                                                 index_t ks,
+                                                                 index_t tile,
+                                                                 index_t warps,
+                                                                 index_t warp_tile,
+                                                                 index_t tile_k,
+                                                                 bool lds_tail)
+{
+    static_assert(sizeof(ScaleType) == 1, "8-bit scales only");
+    const index_t span = warps * warp_tile;
+    if(ks <= 0 || ks % 4 != 0 || tile_k <= 0 || tile_k % 128 != 0 || span <= 0 || tile <= 0 ||
+       tile % span != 0 || rows < 0 || rows % tile != 0)
+    {
+        throw std::invalid_argument(
+            "mx_scale_swizzle_comp_tdm_v3: need ks a positive multiple of 4, tile_k of 128, tile "
+            "of warps * warp_tile and rows of tile; got rows " +
+            std::to_string(rows) + ", ks " + std::to_string(ks) + ", tile " + std::to_string(tile) +
+            ", span " + std::to_string(span) + ", tile_k " + std::to_string(tile_k));
+    }
+    const index_t packs   = ks / 4;
+    const index_t kscalek = tile_k / 128;
+    const index_t miter   = tile / span;
+    const index_t kt_n    = integer_divide_ceil(packs, kscalek);
+    const auto one        = bit_cast<ScaleType>(uint8_t{127});
+    const std::size_t body =
+        static_cast<std::size_t>(rows) * static_cast<std::size_t>(kt_n) * kscalek * 4;
+    const std::size_t tail = lds_tail ? static_cast<std::size_t>(tile) * kscalek * 4 : 0;
+    std::vector<ScaleType> dst(body + tail, bit_cast<ScaleType>(uint8_t{0}));
+    std::size_t o = 0;
+    for(index_t blk = 0; blk < rows / tile; ++blk)
+        for(index_t kt = 0; kt < kt_n; ++kt)
+            for(index_t r0 = 0; r0 < span; ++r0)
+                for(index_t mi = 0; mi < miter; ++mi)
+                    for(index_t kp = 0; kp < kscalek; ++kp)
+                    {
+                        const std::size_t row = static_cast<std::size_t>(blk) * tile +
+                                                static_cast<std::size_t>(mi) * span + r0;
+                        const std::size_t col = (static_cast<std::size_t>(kt) * kscalek + kp) * 4;
+                        for(int j = 0; j < 4; ++j)
+                            dst[o++] =
+                                col < static_cast<std::size_t>(ks) ? src[row * ks + col + j] : one;
+                    }
+    return dst;
+}
+
 namespace mx_tdm_scheduled {
 
 /// K values of one K-major scale pack (a K step) and of one E8M0 scale.

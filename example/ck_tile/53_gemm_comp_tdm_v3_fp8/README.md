@@ -57,6 +57,7 @@ Arguments use CK's `-name=value` form. `-?` prints the list.
 | `-tile` | `256x256x256` | `256x256x256` (16 waves); `64x256x256`, `32x256x256`, `32x128x256`, `32x64x256` (warps 2 x 2 x 1); `16x512x256`, `16x256x256`, `16x128x256`, `16x64x256` (warps 1 x 4 x 1) |
 | `-epilogue` | `cshuffle` | `cshuffle` (padded) or `tdm` (one TDM store of C, clipped to M x N) |
 | `-k_batch` | 1 | split K into this many ranges added into C atomically (CShuffle only; C is zeroed before every launch, inside the timed loop) |
+| `-read_ahead` | 0 | 1: instead of `-tile`, the read-ahead K loop demo (`Policy::kReadAhead`): 256 x 256 x 256 with warps 2 x 2 x 1, warp tile 16 x 16 x 128, 4 x 4 workgroup clusters, TDM epilogue, with the settings tuned for large FP8 GEMMs (`ReadAheadPolicy`); needs `-epilogue=tdm` and an even number of 256-deep K tiles |
 | `-mode` | `peak` | `verify-int`, `verify-rand`, `peak`, `sustained` |
 | `-data` | `rand` | input data for `peak` / `sustained`: `rand` or `int` |
 | `-seed` | 12345 | input RNG seed (the same seed gives the same bytes in every mode) |

@@ -45,6 +45,77 @@ struct GemmPipelineAgBgCrCompTDMV3Policy : public GemmPipelineAgBgCrCompTDMDefau
     };
     static constexpr RefillPoint kRefillPoint = RefillPoint::TopOfNextTile;
 
+    /// Split barrier with A read one warp-GEMM row at a time: true issues the LDS reads of row
+    /// r + 1 before the WMMAs of row r (one more A row of registers), so a row's reads overlap the
+    /// previous row's WMMAs instead of being waited on right before its own. The last read of a
+    /// stage then comes one row earlier, and so does the arrive.
+    static constexpr bool kStreamARowPrefetch = false;
+    /// With kStreamARowPrefetch: how many A rows ahead of the WMMAs the LDS reads run (1: the
+    /// next row). Deeper hides more LDS latency per row, at 16 VGPRs (fp8, 16x16x128) per row.
+    static constexpr index_t kStreamARowPrefetchDepth = 1;
+
+    /// MX, split barrier only: stage the A/B scales in LDS. The issuers of each LDS stage also
+    /// async-load (128-bit, VGPR-addressed, no TDM descriptor) the scales of the K tile after the
+    /// one they fill (MPerBlock (NPerBlock) * KPerBlock / 128 contiguous int32 per operand) into a
+    /// two-stage scale ring after the A/B buffers; at the top of each K tile every wave reads the
+    /// next tile's scale words with 128-bit LDS loads into a second register buffer. The scale
+    /// buffers need one K tile of padding at their end (the last fill reads past K). Needs the
+    /// scales in the matching layout (see the comp_tdm_v3 MX example: for each MPerBlock-row block
+    /// and K tile, the MIterPerWarp * KPerBlock / 128 words of each scale-distribution base row
+    /// are contiguous), not preShuffleScaleBuffer_gfx1250.
+    static constexpr bool kMxScaleLds = false;
+
+    /// MX only: load the A/B scales from global memory into registers as now (one K tile
+    /// ahead), but from kMxScaleLds's scale layout with 128-bit loads instead of one 32-bit load
+    /// per word. Ignored where kMxScaleLds applies, and for tiles whose per-thread scale words do
+    /// not fill whole 128-bit loads. Needs the scales in that layout (see kMxScaleLds).
+    static constexpr bool kMxScaleWide = false;
+
+    /// gfx1250 fp8 16x16x128 WMMA with 16-byte per-lane K chunks (WmmaK16PerLaneTag): fragments
+    /// load from LDS with 128-bit reads. Implied by kReadAhead, which needs it; selectable on its
+    /// own for the default K loop. Applies to fp8 x fp8 at warp tile 16x16x128 (not scale16);
+    /// other warp GEMMs keep their default layout.
+    static constexpr bool kWmmaK1PerLane16 = false;
+    /// Read-ahead K loop (opt-in). The next K atom's A and B fragments are read from LDS while
+    /// the current K atom's WMMAs run (A before the first half of the N iterations, all of B
+    /// before the second half), and each K tile has one workgroup barrier, in its last K atom,
+    /// after which the issuers of the stage just read refill it. Needs alternating issuers and,
+    /// with MX, kMxScaleLds: the scale ring then holds tile t's scales in stage t % 2, like the
+    /// data, and each K atom's scale words are read from it with the next K atom's A.
+    static constexpr bool kReadAhead = false;
+    /// kReadAhead: true reads all of the next K atom's B before the second half of the WMMAs;
+    /// false reads its first half there and its second half after the second half's WMMAs.
+    static constexpr bool kReadAheadBlockB = true;
+    /// kReadAhead: read the next K atom's A rows of the first half before the first half of the
+    /// WMMAs and the other rows after the second half (fewer registers at the peak; the second
+    /// half's rows then have less time to land).
+    static constexpr bool kReadAheadSplitA = false;
+    /// kReadAhead, B in halves: in the K atom before a K tile's last, issue the late reads (B's
+    /// second half, and A's with kReadAheadSplitA) this many WMMAs into the second half instead
+    /// of after it, so they land before the drain at the barrier (-1: after it, as elsewhere).
+    static constexpr index_t kReadAheadLateAt = -1;
+    /// kReadAhead: L2 prefetch (global_prefetch) of the K tile this many tiles ahead, split over
+    /// the cluster's waves (0: off); kReadAheadGl2Scales adds its MX scale lines.
+    static constexpr index_t kReadAheadGl2Dist = 0;
+    static constexpr bool kReadAheadGl2Scales  = false;
+    /// kReadAhead, kReadAheadGl2Dist > 0: compute the prefetch's wave-uniform setup once before
+    /// the K loop instead of at every K tile (fewer scalar instructions per tile; its registers
+    /// stay live across the loop, which costs where registers are tight, e.g. MX).
+    static constexpr bool kReadAheadGl2Hoist = false;
+    /// kReadAhead: accept any K tile count, and a partial last K tile. An odd count runs one more
+    /// K tile past the K range, which TDM zero-fills; the L2 prefetch stops at the last K tile
+    /// inside the range and at the end of K. Off: an even count of whole K tiles only (rejected on
+    /// the host otherwise), and the even-count kernels are unchanged.
+    static constexpr bool kReadAheadAnyK = false;
+    /// kReadAhead with a cluster launch: one cluster barrier per K tile before the refill;
+    /// kReadAheadClusterEarly signals it in the K atom before the tile's last, right after the
+    /// stage's last LDS reads are issued, instead of after the workgroup barrier.
+    static constexpr bool kReadAheadCluster = false;
+    /// kReadAhead, MX: two M (N) iterations' scale words per register (lane halves), the
+    /// WMMA selecting its half; half the scale registers.
+    static constexpr bool kReadAheadPackScales   = false;
+    static constexpr bool kReadAheadClusterEarly = false;
+
     /// Workgroups per CU the register budget assumes (the launch's kBlockPerCu).
     static constexpr index_t kBlockPerCu = 1;
 
@@ -110,7 +181,43 @@ struct GemmPipelineAgBgCrCompTDMV3Policy : public GemmPipelineAgBgCrCompTDMDefau
         return acc_vgpr + a_vgpr + b_vgpr;
     }
 
-    template <typename Problem>
+    /// The block GEMM's warp GEMM: CK's dispatcher, or with kK16 the fp8 16x16x128 WMMA with
+    /// 16-byte per-lane K chunks (WmmaK16PerLaneTag).
+    template <typename Problem,
+              bool kK16,
+              WGAttrNumAccessEnum AttrNumAccessA,
+              WGAttrNumAccessEnum AttrNumAccessB>
+    using WarpGemmFor = std::conditional_t<
+        kK16,
+        WarpGemmImpl<
+            WarpGemmAttributeWmma<WarpGemmAttributeWmmaImpl<WmmaTraits<gfx125_t,
+                                                                       typename Problem::ADataType,
+                                                                       typename Problem::BDataType,
+                                                                       typename Problem::CDataType,
+                                                                       16,
+                                                                       16,
+                                                                       128,
+                                                                       WmmaK16PerLaneTag>>,
+                                  Problem::TransposeC,
+                                  AttrNumAccessA,
+                                  AttrNumAccessB>>,
+        WarpGemmDispatcher<typename Problem::ADataType,
+                           typename Problem::BDataType,
+                           typename Problem::CDataType,
+                           Problem::BlockGemmShape::WarpTile::at(number<0>{}),
+                           Problem::BlockGemmShape::WarpTile::at(number<1>{}),
+                           Problem::BlockGemmShape::WarpTile::at(number<2>{}),
+                           Problem::TransposeC,
+                           false,
+                           false,
+                           AttrNumAccessA,
+                           AttrNumAccessB,
+                           (detail::scale_block_size_or_default<Problem>::value == 16)>>;
+
+    /// kK16: the warp GEMM uses WmmaK16PerLaneTag (see kWmmaK1PerLane16). The pipeline passes it
+    /// from its policy (GemmPipelineAgBgCrCompTDMV1::BlockGemm), since a policy's flags are not
+    /// visible here.
+    template <typename Problem, bool kK16 = false>
     CK_TILE_DEVICE static constexpr auto GetBlockGemm()
     {
         using BlockWarps = typename Problem::BlockGemmShape::BlockWarps;
@@ -121,6 +228,13 @@ struct GemmPipelineAgBgCrCompTDMV3Policy : public GemmPipelineAgBgCrCompTDMDefau
         constexpr auto pipeline_tune_params = GetPipelineSubTileNum<Problem>();
         constexpr index_t sub_tile_num      = pipeline_tune_params.value;
         constexpr index_t kScaleBlockSize   = detail::scale_block_size_or_default<Problem>::value;
+        // kK16 applies to the fp8 x fp8 16x16x128 WMMA (not scale16); other warp GEMMs keep
+        // their default layout (the read-ahead loop, which needs it, checks its warp GEMM)
+        constexpr bool kUseK16 = kK16 && std::is_same_v<typename Problem::ADataType, fp8_t> &&
+                                 std::is_same_v<typename Problem::BDataType, fp8_t> &&
+                                 WarpTile::at(DefaultBase::I0) == 16 &&
+                                 WarpTile::at(DefaultBase::I1) == 16 &&
+                                 WarpTile::at(DefaultBase::I2) == 128 && kScaleBlockSize != 16;
 
 #if defined(__gfx125__)
         // Compute WGAttrNumAccess for a single operand (A or B).
@@ -162,18 +276,10 @@ struct GemmPipelineAgBgCrCompTDMV3Policy : public GemmPipelineAgBgCrCompTDMDefau
 
         // Probe the default warp gemm to get instruction K-pack sizes.
         // For scale16, probe the scale16 type directly; otherwise use the standard dispatcher.
-        using WarpGemmProbe      = WarpGemmDispatcher<typename Problem::ADataType,
-                                                      typename Problem::BDataType,
-                                                      typename Problem::CDataType,
-                                                      WarpTile::at(DefaultBase::I0),
-                                                      WarpTile::at(DefaultBase::I1),
-                                                      WarpTile::at(DefaultBase::I2),
-                                                      Problem::TransposeC,
-                                                      false,
-                                                      false,
-                                                      WGAttrNumAccessEnum::Default,
-                                                      WGAttrNumAccessEnum::Default,
-                                                      (kScaleBlockSize == 16)>;
+        using WarpGemmProbe      = WarpGemmFor<Problem,
+                                               kUseK16,
+                                               WGAttrNumAccessEnum::Default,
+                                               WGAttrNumAccessEnum::Default>;
         constexpr index_t k_warp = WarpTile::at(DefaultBase::I2);
 
         constexpr auto a_wg_attr_num_access =
@@ -187,18 +293,7 @@ struct GemmPipelineAgBgCrCompTDMV3Policy : public GemmPipelineAgBgCrCompTDMDefau
         constexpr auto a_wg_attr_num_access = WGAttrNumAccessEnum::Default;
         constexpr auto b_wg_attr_num_access = WGAttrNumAccessEnum::Default;
 #endif
-        using WarpGemm = WarpGemmDispatcher<typename Problem::ADataType,
-                                            typename Problem::BDataType,
-                                            typename Problem::CDataType, // AccDataType
-                                            WarpTile::at(DefaultBase::I0),
-                                            WarpTile::at(DefaultBase::I1),
-                                            WarpTile::at(DefaultBase::I2),
-                                            Problem::TransposeC,
-                                            false,
-                                            false,
-                                            a_wg_attr_num_access,
-                                            b_wg_attr_num_access,
-                                            (kScaleBlockSize == 16)>;
+        using WarpGemm = WarpGemmFor<Problem, kUseK16, a_wg_attr_num_access, b_wg_attr_num_access>;
 
         using BlockGemmPolicy = BlockGemmARegBRegCRegV1CustomPolicy<typename Problem::ADataType,
                                                                     typename Problem::BDataType,

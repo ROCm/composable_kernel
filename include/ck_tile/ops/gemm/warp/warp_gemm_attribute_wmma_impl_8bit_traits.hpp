@@ -1187,6 +1187,22 @@ struct WmmaTraits<gfx125_t, fp8_t, fp8_t, float, 16, 16, 128>
     }
 };
 
+// The same WMMA with 16-byte per-lane K chunks: each lane holds its 64 K bytes as four contiguous
+// 16-byte pieces instead of eight 8-byte ones, so a fragment loads from LDS with 128-bit reads.
+// Any per-lane K order is correct for the instruction as long as A and B use the same one (the K
+// order inside one WMMA is free), and the scale words of the scaled WMMA are per 32-element K
+// block, which a 16-byte chunk never crosses. Selected with WmmaK16PerLaneTag
+// (comp_tdm_v3: Policy::kWmmaK1PerLane16, implied by Policy::kReadAhead).
+template <>
+struct WmmaTraits<gfx125_t, fp8_t, fp8_t, float, 16, 16, 128, WmmaK16PerLaneTag>
+    : WmmaTraits<gfx125_t, fp8_t, fp8_t, float, 16, 16, 128>
+{
+    static constexpr index_t kAK1PerLane = 16;
+    static constexpr index_t kAK0PerLane = kK / (kAK1PerLane * kABKLane);
+    static constexpr index_t kBK1PerLane = 16;
+    static constexpr index_t kBK0PerLane = kK / (kBK1PerLane * kABKLane);
+};
+
 // Strict uses the supported 16x16 f8f6f4 instructions for FP4 as well.
 template <typename AType, typename BType, index_t N>
 struct WmmaTraits<gfx125_t, AType, BType, float, 32, N, 128>

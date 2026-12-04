@@ -24,6 +24,12 @@ struct WmmaScale16Tag
 {
 };
 
+// Tag used to select the gfx1250 fp8 16x16x128 WMMA traits with 16-byte per-lane K chunks
+// (kAK1PerLane = kBK1PerLane = 16), whose fragments load with 128-bit LDS reads.
+struct WmmaK16PerLaneTag
+{
+};
+
 // Generic WMMA implementation using traits
 template <typename Traits>
 struct WarpGemmAttributeWmmaImpl

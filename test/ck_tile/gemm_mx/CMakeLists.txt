@@ -44,6 +44,8 @@ if(GPU_TARGETS MATCHES "gfx125")
     # 32-element scale block, sized for the smoke stage.
     add_gtest_executable(test_ck_tile_mx_gemm_tdm_k_tail test_mx_gemm_tdm_k_tail.cpp)
     add_gtest_executable(test_ck_tile_mx_gemm_tdm_v3 test_mx_gemm_tdm_v3.cpp)
+    # comp_tdm_v3 with the read-ahead K loop and the scales in LDS (swizzled scale layout).
+    add_gtest_executable(test_ck_tile_mx_gemm_tdm_v3_readahead test_mx_gemm_tdm_v3_readahead.cpp)
     # TDM exists only on gfx125. add_gtest_executable drops a source whose name carries a type
     # missing from DTYPES ("_bf16" for the bf16c test), or carries "mx_" (or "wmma") while
     # SUPPORTED_GPU_TARGETS, the requested targets the compiler supports, has no gfx95/gfx125
@@ -53,12 +55,30 @@ if(GPU_TARGETS MATCHES "gfx125")
     foreach(test_target test_ck_tile_mx_gemm_pipeline_tdm_wmma_smoke test_ck_tile_mx_gemm_tdm_bf16c
                         test_ck_tile_mx_gemm_tdm_gates test_ck_tile_mx_gemm_tdm_fp6
                         test_ck_tile_mx_gemm_tdm_fp6_kloop_shapes test_ck_tile_mx_gemm_tdm_k_tail
-                        test_ck_tile_mx_gemm_tdm_v3)
+                        test_ck_tile_mx_gemm_tdm_v3 test_ck_tile_mx_gemm_tdm_v3_readahead)
         if(TARGET ${test_target})
             target_compile_options(${test_target} PRIVATE ${TEST_MX_GEMM_COMPILE_OPTIONS})
             ck_tile_restrict_archs(${test_target} "^gfx125")
         endif()
     endforeach()
+    # Fails if a compiler change makes the read-ahead kernels use scratch (the read-ahead loop
+    # runs close to the VGPR budget; other read orders spill at this tile).
+    if(TARGET test_ck_tile_mx_gemm_tdm_v3_readahead)
+        get_filename_component(_llvm_bin_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        find_program(CK_LLVM_OBJDUMP llvm-objdump HINTS "${_llvm_bin_dir}" NO_DEFAULT_PATH)
+        find_program(CK_LLVM_READELF llvm-readelf HINTS "${_llvm_bin_dir}" NO_DEFAULT_PATH)
+        if(CK_LLVM_OBJDUMP AND CK_LLVM_READELF)
+            add_test(NAME test_ck_tile_mx_gemm_tdm_v3_readahead_resources
+                COMMAND ${CMAKE_COMMAND}
+                    -DTEST_BINARY=$<TARGET_FILE:test_ck_tile_mx_gemm_tdm_v3_readahead>
+                    -DLLVM_OBJDUMP=${CK_LLVM_OBJDUMP}
+                    -DLLVM_READELF=${CK_LLVM_READELF}
+                    -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/mx_tdm_v3_readahead_resources
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/../gemm/check_comp_tdm_v3_resources.cmake)
+            set_tests_properties(test_ck_tile_mx_gemm_tdm_v3_readahead_resources
+                PROPERTIES LABELS "SMOKE_TEST")
+        endif()
+    endif()
     add_subdirectory(tdm_scheduled)
 endif()
 
