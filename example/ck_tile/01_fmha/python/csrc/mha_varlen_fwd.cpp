@@ -369,6 +369,13 @@ std::vector<at::Tensor> mha_varlen_fwd(
     else
         TORCH_CHECK(false, "activation must be softmax or fast_gelu, got ", activation);
     const bool is_gdpa = activation_type != ck_tile::BlockAttentionActivationEnum::SOFTMAX;
+    // GDPA is its own example and package now (example/ck_tile/58_gdpa, ck_tile_gdpa): this
+    // package's kernels are softmax attention only
+    TORCH_CHECK_NOT_IMPLEMENTED(
+        !is_gdpa,
+        "GDPA (activation ",
+        activation,
+        ") is ck_tile_gdpa's: gdpa_func, gdpa_varlen_func, gdpa_infer");
     auto q_dtype       = q.dtype();
     const bool is_fp8  = q.scalar_type() == at::ScalarType::Float8_e4m3fn ||
                         q.scalar_type() == at::ScalarType::Float8_e4m3fnuz;

@@ -168,8 +168,9 @@ CK_TILE_HOST auto make_kernel(KernelImpl /*f*/,
     };
 }
 
-// make_kernel's kernel launched in clusters of cluster_dim workgroups (hipLaunchKernelEx; the
-// grid a whole number of clusters)
+#if CK_TILE_ENABLE_CLUSTER_LAUNCH
+// make_kernel's kernel (with its Attr) launched in clusters of cluster_dim workgroups
+// (hipLaunchKernelEx; the grid a whole number of clusters)
 template <int MinBlockPerCu = CK_TILE_MIN_BLOCK_PER_CU,
           typename Attr     = void,
           typename KernelImpl,
@@ -203,6 +204,7 @@ CK_TILE_HOST auto make_kernel_in_clusters(KernelImpl /*f*/,
         (void)hipLaunchKernelEx(&config, kernel, args...);
     };
 }
+#endif
 
 //
 // overload of make_kernel: Cluster launch version of make_kernel

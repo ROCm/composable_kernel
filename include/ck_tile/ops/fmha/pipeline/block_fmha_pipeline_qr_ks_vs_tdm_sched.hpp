@@ -5,8 +5,6 @@
 
 #include "ck_tile/core.hpp"
 #include "ck_tile/ops/fmha/block/block_fmha_lse.hpp"
-#include "ck_tile/ops/fmha/block/block_attention_activation_enum.hpp"
-#include "ck_tile/ops/fmha/block/block_dropout.hpp"
 #include "ck_tile/ops/fmha/block/block_attention_bias_enum.hpp"
 #include "ck_tile/ops/fmha/block/block_attention_quant_scale_enum.hpp"
 #include "ck_tile/ops/fmha/block/block_masking.hpp"
@@ -44,7 +42,7 @@ struct BlockFmhaPipelineQRKSVSTdmSched
     using ODataType             = remove_cvref_t<typename Problem::ODataType>;
     using AttentionVariant      = remove_cvref_t<typename Problem::AttentionVariant>;
     using FmhaMask              = remove_cvref_t<typename Problem::FmhaMask>;
-    using SplitSoftmax          = FmhaTdmSchedSplitSoftmaxFor<Policy::Geometry::kQkStages>;
+    using SplitSoftmax          = typename Policy::ScoreSoftmax;
     using Schedule              = typename Policy::Schedule;
     using Mode                  = FmhaTdmSchedMode<Problem, Policy>;
     static_assert(Mode::kIsLegal,
@@ -54,7 +52,8 @@ struct BlockFmhaPipelineQRKSVSTdmSched
     using VLayout                    = remove_cvref_t<typename BlockFmhaShape::VLayout>;
     static constexpr bool kQLoadOnce = true; // if q_tile load whole block length (hdim) at once
     static_assert(kQLoadOnce == Policy::QLoadOnce);
-    static constexpr bool kKLoadOnce = BlockFmhaShape::kM0 > 64;
+    // The scheduled pipeline always loads the full K head (the policy requires it), also for M64.
+    static constexpr bool kKLoadOnce = true;
 
     static constexpr index_t kBlockSize = Problem::kBlockSize;
 
@@ -86,18 +85,12 @@ struct BlockFmhaPipelineQRKSVSTdmSched
     static_assert(CK_TILE_FMHA_FWD_FAST_EXP2,
                   "qr_tdm_sched: every softmax site calls exp2, so log2(e) must be folded into "
                   "scale_s");
-    // With a bias or the soft cap, S reaches the softmax already scaled (the reference's
-    // order: scale_s, then the soft cap, then the bias); otherwise scale_s is applied in the
-    // exponent.
-    static constexpr bool kScoresPreScaled = BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS ||
-                                             BiasEnum == BlockAttentionBiasEnum::ALIBI ||
-                                             kHasLogitsSoftCap;
+    static_assert(BiasEnum == BlockAttentionBiasEnum::NO_BIAS,
+                  "qr_tdm_sched does not implement attention bias");
+    static_assert(!kHasLogitsSoftCap, "qr_tdm_sched does not implement logits soft cap");
+    static_assert(!kHasDropout, "qr_tdm_sched does not support dropout");
     static_assert(QScaleEnum == BlockAttentionQuantScaleEnum::NO_SCALE,
                   "qr_tdm_sched does not implement quantized attention yet");
-    static_assert(!kHasLogitsSoftCap || detail::kQrTdmLogitsSoftCapIsTanh,
-                  "qr_tdm_sched: the logits soft cap is implemented only as tanh; "
-                  "CK_TILE_ATTENTION_LOGITS_SOFT_CAP_DEFAULT must be "
-                  "CK_TILE_ATTENTION_LOGITS_SOFT_CAP_TANH");
 
     // last dimension vector length used to create tensor view(and decide buffer_load vector length)
     // ... together with tensor distribution. tensor dist should able to overwrite this
@@ -147,14 +140,10 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                   "gemm_1 dispatched a different physical WMMA shape");
 #endif
 
-    // dropout's randval shuffle (BlockDropout::Run) past the policy's segmented arena
-    static constexpr index_t kRandValOffset = Policy::GetLdsArenaSize();
-    static constexpr index_t kRandValBytes  = detail::qr_tdm_randval_lds_bytes<Problem, Policy>();
-
     CK_TILE_HOST_DEVICE static constexpr index_t GetSmemSize()
     {
         static_assert(Policy::template GetSmemSize<Problem>() == Policy::GetLdsArenaSize());
-        return integer_least_multiple(kRandValOffset + kRandValBytes, 16);
+        return Policy::GetLdsArenaSize();
     }
 
     // Re-pack gemm_0 C into gemm_1 A: C is M-outer (MIter,KIter), A is K-outer.
@@ -184,15 +173,49 @@ struct BlockFmhaPipelineQRKSVSTdmSched
         return p_tile;
     }
 
+    // Per-pixel mask with the bounds of each score row formed once (see ApplyRowRangeMask). Sink
+    // tokens and the generic mask keep the per-element predicate. The row ranges follow
+    // IsOutOfBoundUnsigned for every head dim.
+    static constexpr bool kRowRangeMask =
+        !kHasSink && std::is_same_v<FmhaMask, SimplifiedGenericAttentionMask<true>>;
+
+    // Causal/window mask of one score tile: each row's valid key range is formed once, so every
+    // element costs one add, one unsigned compare and one select.
+    template <typename ScoreTile>
+    CK_TILE_DEVICE static void
+    ApplyRowRangeMask(ScoreTile& s, const FmhaMask& mask, index_t q_row0, index_t k_col0)
+    {
+        using Dstr           = typename ScoreTile::StaticTileDistribution;
+        constexpr auto spans = ScoreTile::get_distributed_spans();
+        using ColSpan        = remove_cvref_t<decltype(spans[I1])>;
+        constexpr auto col0 =
+            detail::make_tile_distributed_index(uniform_sequence_gen_t<ColSpan::Impl::size(), 0>{});
+        sweep_tile_span(spans[I0], [&](auto idx0) {
+            const index_t row =
+                q_row0 +
+                get_x_indices_from_distributed_indices(Dstr{}, make_tuple(idx0, col0)).at(I0);
+            const auto range = mask.GetRowRangeUnsigned(row);
+            uint32_t offset  = uint32_t(k_col0) - uint32_t(range.at(I0));
+            uint32_t width   = range.at(I1);
+            // Keep the row bounds opaque: otherwise the empty-row select is folded into a lane-mask
+            // OR for every element.
+            asm volatile("" : "+v"(offset), "+v"(width));
+            sweep_tile_span(spans[I1], [&](auto idx1) {
+                constexpr auto i_j = make_tuple(idx0, idx1);
+                const auto col     = get_x_indices_from_distributed_indices(Dstr{}, i_j).at(I1);
+                if(offset + uint32_t(col) >= width)
+                    s(i_j) = -numeric<SMPLComputeDataType>::infinity();
+            });
+        });
+    }
+
     // Prefill, double lds
     template <typename QDramBlockWindowTmp,
               typename KDramBlockWindowTmp,
               typename VDramBlockWindowTmp,
               typename BiasDramBlockWindowTmp,
               typename LSEaccDramBlockWindowTmp,
-              typename PositionEncoding,
-              typename RandValDramBlockWindowTmp = std::nullptr_t,
-              typename Dropout                   = NullBlockDropout>
+              typename PositionEncoding>
     CK_TILE_HOST_DEVICE auto
     run(const QDramBlockWindowTmp& __restrict__ q_dram_block_window_tmp,       // M0*K0 tile
         const KDramBlockWindowTmp& __restrict__ k_dram_block_window_tmp,       // N0*K0 tile
@@ -207,14 +230,8 @@ struct BlockFmhaPipelineQRKSVSTdmSched
         void* __restrict__ smem_ptrv0,
         void* __restrict__ smem_ptrv1,
         float sink_v,
-        bool lse_log2,
-        float logits_soft_cap                                   = 0.f,
-        float logits_soft_cap_rcp                               = 0.f,
-        RandValDramBlockWindowTmp randval_dram_block_window_tmp = {},
-        Dropout dropout                                         = {}) const
+        bool lse_log2) const
     {
-        // the exponent's scale: scale_s, or 1 once S is pre-scaled
-        const float softmax_scale = kScoresPreScaled ? 1.f : scale_s;
         static_assert(
             std::is_same_v<QDataType, remove_cvref_t<typename QDramBlockWindowTmp::DataType>> &&
                 std::is_same_v<KDataType, remove_cvref_t<typename KDramBlockWindowTmp::DataType>> &&
@@ -246,7 +263,8 @@ struct BlockFmhaPipelineQRKSVSTdmSched
         using PvBlockGemm   = remove_cvref_t<decltype(gemm_1)>;
         using PvWarpGemm    = typename PvBlockGemm::WarpGemm;
         using PvCWarpTensor = typename PvWarpGemm::CWarpTensor;
-        static_assert(PvBlockGemm::KIterPerWarp == 1 && PvBlockGemm::MIterPerWarp == 2 &&
+        static_assert(PvBlockGemm::KIterPerWarp == 1 &&
+                      PvBlockGemm::MIterPerWarp == Geometry::kPvMIter &&
                       PvBlockGemm::NIterPerWarp == Geometry::kPvNIter);
         static_assert(std::is_same_v<OaccDataType, float>);
         static_assert(std::is_same_v<remove_cvref_t<typename PvCWarpTensor::DataType>, float>);
@@ -257,10 +275,10 @@ struct BlockFmhaPipelineQRKSVSTdmSched
         static_assert(Policy::OutputFragments::kNumN == PvBlockGemm::NIterPerWarp / 2);
         static_assert(OaccBlockTileType::get_thread_buffer_size() ==
                       Policy::OutputFragments::Mapping::kThreadBufferSize);
-        if constexpr(Geometry::kN == 128)
+        if constexpr(Geometry::kN == Geometry::kDv)
             static_assert(std::is_same_v<typename SaccBlockTileType::StaticTileDistribution,
                                          typename OaccBlockTileType::StaticTileDistribution>,
-                          "N128 score/output distributions must preserve the fragment "
+                          "Equal-width score/output distributions must preserve the fragment "
                           "reconstruction map");
 
         auto o_acc = Policy::OutputFragments::MakeZero();
@@ -268,15 +286,21 @@ struct BlockFmhaPipelineQRKSVSTdmSched
         // infer Sacc, S, P, M, L, Oacc type
         using SBlockTileType = decltype(cast_tile<SMPLComputeDataType>(OaccBlockTileType{}));
 
-        using MLBlockTileType = decltype(block_tile_reduce<SMPLComputeDataType>(
+        using MLBlockTileType      = decltype(block_tile_reduce<SMPLComputeDataType>(
             SBlockTileType{}, sequence<1>{}, f_max, SMPLComputeDataType{0}));
+        using ScoreMLBlockTileType = decltype(block_tile_reduce<SMPLComputeDataType>(
+            SaccBlockTileType{}, sequence<1>{}, f_max, SMPLComputeDataType{0}));
+        static_assert(
+            std::is_same_v<typename ScoreMLBlockTileType::StaticTileDistribution,
+                           typename MLBlockTileType::StaticTileDistribution>,
+            "Score and output must retain identical row ownership after column reduction");
 
         // The shared kernel can supply a sink logit independently of kHasSink,
         // which controls sink tokens in the mask. Preserve this runtime input.
         auto m = MLBlockTileType{};
         auto l = MLBlockTileType{};
 
-        if constexpr(!kScoresPreScaled)
+        if constexpr(BiasEnum == BlockAttentionBiasEnum::NO_BIAS)
         {
             // A virtual sink has V=0. Merge it only at normalization so its
             // logit cannot change the BF16 rounding of the real-token P operand.
@@ -285,8 +309,7 @@ struct BlockFmhaPipelineQRKSVSTdmSched
         }
         else if(__builtin_isinf_sign(sink_v) >= 0)
         {
-            // pre-scaled S: the sink logit in the exp2 domain, sink * log2(e)
-            set_tile(m, sink_v * scale_s * C_LOG2E);
+            set_tile(m, sink_v * C_LOG2E);
             set_tile(l, SMPLComputeDataType{1.0f});
         }
         else
@@ -406,12 +429,6 @@ struct BlockFmhaPipelineQRKSVSTdmSched
             Policy::template MakeKLdsBlockDescriptor<Problem, true>().get_lengths(),
             {0, 0});
 
-        auto k_lds_read_window =
-            make_tile_window(k_lds_read_view,
-                             make_tuple(number<kN0>{}, number<kK0>{}),
-                             {0, 0},
-                             Policy::template MakeKRegTileDistribution<Problem>());
-
         // V tile in LDS (sink-aware start)
         auto v_dram_window =
             make_tile_window(v_dram_block_window_tmp,
@@ -442,19 +459,12 @@ struct BlockFmhaPipelineQRKSVSTdmSched
             num_sink_loop;
 
         constexpr bool kUseCountdownLoop = Policy::template UseCountdownLoop<Problem>();
-        bool even_buffer                 = true;
-        // dropout's randval window walks the keys with the loop (BlockDropout::Run moves it)
-        [[maybe_unused]] auto randval_dram_window = [&]() {
-            if constexpr(kHasDropout)
-                return dropout.template MakeRandvalDramWindow<decltype(gemm_0)>(
-                    randval_dram_block_window_tmp, kv_load_start);
-            else
-            {
-                ignore = randval_dram_block_window_tmp;
-                ignore = dropout;
-                return nullptr;
-            }
-        }();
+        // The V TDM issue recomputes its clamped global stride locally (fewer long-lived SGPRs).
+        // Tied to the countdown loop for BF16 N128/V128: D128 with and without a mask. D192 N128
+        // is excluded with the countdown loop; without the countdown loop it was not measured.
+        constexpr bool kRematerializeVStride =
+            kUseCountdownLoop && kN0 == 128 && kN1 == 128 && std::is_same_v<VDataType, bf16_t>;
+        bool even_buffer           = true;
         index_t i_total_loops      = 0;
         index_t remaining_loops    = num_total_loop;
         constexpr index_t k1_loops = kN0 / kK1;
@@ -523,17 +533,17 @@ struct BlockFmhaPipelineQRKSVSTdmSched
             static_cast<KDataType* __restrict__>(smem_ptrk1));
         load_tile_tdm(tdm_config_k, k_lds_write_window, k_dram_window);
 
-        constexpr index_t k_lds_insts = k_lds_read_window.get_num_of_access();
-        constexpr index_t v_lds_insts = v_lds_read_window.get_num_of_access();
-        static_assert(k_lds_insts <= Geometry::kKSuLoadCount &&
-                      v_lds_insts == Geometry::kVStageLoadCount);
-
-        s_wait_tensorcnt_barrier<Policy::kKPrefetchTensorCount>();
         auto initial_k_lds_su_read_window =
             make_tile_window(k_lds_read_view,
                              make_tuple(number<Geometry::kQkSuColumns>{}, number<kQKHeaddim>{}),
                              {0, 0},
                              Policy::template MakeKSuRegTileDistribution<Problem>());
+        constexpr index_t k_lds_insts = initial_k_lds_su_read_window.get_num_of_access();
+        constexpr index_t v_lds_insts = v_lds_read_window.get_num_of_access();
+        static_assert(k_lds_insts <= Geometry::kKSuLoadCount &&
+                      v_lds_insts == Geometry::kVStageLoadCount);
+
+        s_wait_tensorcnt_barrier<Policy::kKPrefetchTensorCount>();
         initial_k_lds_su_read_window.set_bottom_tensor_view_data_ptr(
             static_cast<KDataType* __restrict__>(smem_ptrk0));
         auto k_su0_tile = load_tile(initial_k_lds_su_read_window);
@@ -544,7 +554,7 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                             KDataType* __restrict__ k_lds_read_ptr,
                             KDataType* __restrict__ v_lds_write_ptr,
                             KDataType* __restrict__ v_lds_read_ptr) {
-            FmhaTdmPreparedKRead::Address qk_stage0_base{};
+            typename Policy::PreparedLdsReadContext prepared_lds_reads{};
 
             decltype(load_tile_transpose(v_lds_read_window)) v_tile;
             [[maybe_unused]] float pv_output_scale_m0 = 1.0f;
@@ -577,8 +587,20 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                 Schedule::template RunPvStagePrelude<Mode, decltype(stage)::value>(
                     [&](auto ordinal) { rescale_fragment(ordinal); });
 
+                // V slices of the last Policy::kWmmaSourceKeepDepth WMMAs of this stage (see
+                // Policy::KeepFragmentAlive; pv_keep_b the newest).
+                constexpr index_t kKeepDepth = Policy::kWmmaSourceKeepDepth;
+                [[maybe_unused]] BWarpTensor pv_keep_b;
+                [[maybe_unused]] BWarpTensor pv_keep_b2;
+                [[maybe_unused]] BWarpTensor pv_keep_b3;
                 auto emit_wmma = [&](auto, auto wmma) {
-                    constexpr index_t ordinal     = decltype(wmma)::value;
+                    constexpr index_t ordinal = decltype(wmma)::value;
+                    if constexpr(kKeepDepth >= 1 && ordinal > 0)
+                        Policy::KeepFragmentAlive(pv_keep_b.get_thread_buffer());
+                    if constexpr(kKeepDepth >= 2 && ordinal > 1)
+                        Policy::KeepFragmentAlive(pv_keep_b2.get_thread_buffer());
+                    if constexpr(kKeepDepth >= 3 && ordinal > 2)
+                        Policy::KeepFragmentAlive(pv_keep_b3.get_thread_buffer());
                     constexpr index_t d_msb       = ordinal / Policy::OutputFragments::kNumN;
                     constexpr index_t n           = ordinal % Policy::OutputFragments::kNumN;
                     constexpr index_t m_iter      = d_msb / 2;
@@ -601,6 +623,11 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                     WarpGemm{}(c_warp_tensor, a_warp_tensor, b_warp_tensor);
                     o_acc.at(wmma) =
                         c_warp_tensor.get_thread_buffer().template get_as<fp32x8_t>(number<0>{});
+                    if constexpr(kKeepDepth >= 3 && ordinal > 1)
+                        pv_keep_b3 = pv_keep_b2;
+                    if constexpr(kKeepDepth >= 2 && ordinal > 0)
+                        pv_keep_b2 = pv_keep_b;
+                    pv_keep_b = b_warp_tensor;
                 };
 
                 auto emit_rescale = [&](auto ordinal) {
@@ -608,8 +635,14 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                     rescale_fragment(ordinal);
                 };
 
-                Policy::template RunPvScheduledStageWithWmma<decltype(stage)::value, Mode>(
-                    next_b_block_tensor, b_lds_window, emit_wmma, emit_rescale);
+                Policy::template RunPvScheduledStageWithWmma<decltype(stage)::value, Mode, Problem>(
+                    next_b_block_tensor, b_lds_window, emit_wmma, emit_rescale, prepared_lds_reads);
+                if constexpr(kKeepDepth >= 1)
+                    Policy::KeepFragmentAlive(pv_keep_b.get_thread_buffer());
+                if constexpr(kKeepDepth >= 2 && Schedule::kPvWmmasPerStage > 1)
+                    Policy::KeepFragmentAlive(pv_keep_b2.get_thread_buffer());
+                if constexpr(kKeepDepth >= 3 && Schedule::kPvWmmasPerStage > 2)
+                    Policy::KeepFragmentAlive(pv_keep_b3.get_thread_buffer());
             };
 
             auto run_pv = [&](const auto& p_tile) {
@@ -644,13 +677,11 @@ struct BlockFmhaPipelineQRKSVSTdmSched
 
             auto begin_iteration = [&]() {
                 // Fixed boundary: start the current V TDM transfer.
-                auto next_su_window = make_tile_window(
-                    k_lds_read_view,
-                    make_tuple(number<Geometry::kQkSuColumns>{}, number<kQKHeaddim>{}),
-                    {Geometry::kQkSuColumns, 0},
-                    Policy::template MakeKSuRegTileDistribution<Problem>());
-                next_su_window.set_bottom_tensor_view_data_ptr(k_lds_write_ptr);
-                qk_stage0_base = FmhaTdmPreparedKRead::Prepare<0>(next_su_window);
+                Policy::template PrepareIterationLdsReads<Problem>(prepared_lds_reads,
+                                                                   k_lds_read_view,
+                                                                   k_lds_write_ptr,
+                                                                   v_lds_read_window,
+                                                                   k_lds_read_ptr);
                 __builtin_amdgcn_sched_barrier(0);
 
                 // Reuse the V LDS buffer only after the preceding reads have completed.
@@ -664,8 +695,7 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                 }
                 move_tile_window(v_dram_window, {kN0, 0});
                 v_lds_write_window.set_bottom_tensor_view_data_ptr(v_lds_write_ptr);
-                if constexpr(kUseCountdownLoop && kN0 == 128 && kN1 == 128 &&
-                             std::is_same_v<VDataType, bf16_t>)
+                if constexpr(kRematerializeVStride)
                 {
                     v_dram_window.tdm_load_to_lds(
                         tdm_config_v,
@@ -700,21 +730,28 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                         move_tile_window(k_lds_su_read_window, {Geometry::kQkSuColumns, 0});
                         decltype(k_su_tile) k_su_tile_next;
 
-                        Policy::template RunQkScheduledStage<decltype(i_su)::value, Mode>(
+                        Policy::template RunQkScheduledStage<decltype(i_su)::value, Mode, Problem>(
                             gemm_0_su,
                             s_acc_su,
                             q_tile,
                             k_su_tile,
                             k_su_tile_next,
                             k_lds_su_read_window,
-                            &qk_stage0_base);
+                            prepared_lds_reads);
 
                         k_su_tile = k_su_tile_next;
                     }
                     else
                     {
-                        Policy::template RunQkScheduledStage<Geometry::kQkStages - 1, Mode>(
-                            gemm_0_su, s_acc_su, q_tile, k_su_tile, v_tile, v_lds_read_window);
+                        Policy::template RunQkScheduledStage<Geometry::kQkStages - 1,
+                                                             Mode,
+                                                             Problem>(gemm_0_su,
+                                                                      s_acc_su,
+                                                                      q_tile,
+                                                                      k_su_tile,
+                                                                      v_tile,
+                                                                      v_lds_read_window,
+                                                                      prepared_lds_reads);
                     }
                     set_slice_tile(
                         s_acc,
@@ -726,21 +763,10 @@ struct BlockFmhaPipelineQRKSVSTdmSched
 
             auto process_score = [&]() {
                 // QK scores are ready for bias, masking, and softmax.
-                // STAGE 2: scale_s, then the soft cap, then the bias.
-                if constexpr(kHasLogitsSoftCap)
-                {
-                    detail::qr_tdm_apply_logits_soft_cap(
-                        s_acc, scale_s, logits_soft_cap, logits_soft_cap_rcp);
-                }
-                else
-                {
-                    ignore = logits_soft_cap;
-                    ignore = logits_soft_cap_rcp;
-                }
+                // STAGE 2: scale_s, add bias (prefill path, mirrors baseline)
                 if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS)
                 {
-                    if constexpr(!kHasLogitsSoftCap)
-                        tile_elementwise_inout([&scale_s](auto& x) { x = x * scale_s; }, s_acc);
+                    tile_elementwise_inout([&scale_s](auto& x) { x = x * scale_s; }, s_acc);
                     // No per-element OOB branch: padded scores are masked to -inf, padded rows are
                     // not stored, and the buffer range check returns 0 past the end.
                     const auto bias_tile =
@@ -770,8 +796,7 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                             const auto row = q_origin.at(number<0>{}) + tile_idx.at(number<0>{});
                             const auto col = current_k_origin.at(I0) + tile_idx.at(number<1>{});
                             constexpr auto i_j_idx = make_tuple(idx0, idx1);
-                            if constexpr(!kHasLogitsSoftCap)
-                                s_acc(i_j_idx) *= scale_s;
+                            s_acc(i_j_idx) *= scale_s;
                             position_encoding.update(s_acc(i_j_idx), row, col);
                         });
                     });
@@ -805,13 +830,44 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                         need_split_check = remaining_loops == 1 && needs_tail_predicate;
                     }
                     bool need_mask_check = false;
-                    if constexpr(kPadSeqLenK)
+                    if constexpr(kPadSeqLenK || FmhaMask::IsMasking)
                     {
-                        need_mask_check = mask.IsEdgeTile(
+                        need_mask_check = mask.IsEdgeTileForValidRows(
                             q_origin.at(I0), k_origin.at(I0), number<kM0>{}, number<kN0>{});
                     }
 
-                    if(__builtin_expect(need_split_check || need_mask_check, false))
+                    if constexpr(FmhaMask::IsMasking)
+                    {
+                        // Under masking the edge test also covers the KV tail (the tile range is
+                        // rounded up to a tile), so only the mask predicate can fire; the two
+                        // predicates stay separate to keep each one cheap.
+                        if(__builtin_expect(need_split_check, false))
+                        {
+                            set_tile_if(s_acc,
+                                        -numeric<SMPLComputeDataType>::infinity(),
+                                        [&](auto tile_idx) {
+                                            const auto col = k_origin.at(I0) + tile_idx.at(I1);
+                                            return physical_seqlen_k_end <= col;
+                                        });
+                        }
+                        if constexpr(kRowRangeMask)
+                        {
+                            if(__builtin_expect(need_mask_check, false))
+                                ApplyRowRangeMask(s_acc, mask, q_origin.at(I0), k_origin.at(I0));
+                        }
+                        else if(__builtin_expect(need_mask_check, false))
+                        {
+                            // Generic mask (the countdown loop excludes sinks).
+                            set_tile_if(s_acc,
+                                        -numeric<SMPLComputeDataType>::infinity(),
+                                        [&](auto tile_idx) {
+                                            const auto row = q_origin.at(I0) + tile_idx.at(I0);
+                                            const auto col = k_origin.at(I0) + tile_idx.at(I1);
+                                            return mask.IsOutOfBound(row, col);
+                                        });
+                        }
+                    }
+                    else if(__builtin_expect(need_split_check || need_mask_check, false))
                     {
                         set_tile_if(
                             s_acc, -numeric<SMPLComputeDataType>::infinity(), [&](auto tile_idx) {
@@ -848,26 +904,29 @@ struct BlockFmhaPipelineQRKSVSTdmSched
 
                     if constexpr(kPadSeqLenK || FmhaMask::IsMasking)
                     {
-                        bool need_perpixel_check = mask.IsEdgeTile(
+                        // Rows past seqlen_q are never stored (the kernel's O and LSE views are
+                        // bounded by seqlen_q), so they do not force the per-pixel check on every
+                        // key tile of a partial last query tile.
+                        bool need_perpixel_check = mask.IsEdgeTileForValidRows(
                             q_origin.at(I0), k_origin.at(I0), number<kM0>{}, number<kN0>{});
-                        if(need_perpixel_check)
+                        if constexpr(kRowRangeMask)
                         {
-                            set_tile_if(
-                                s_acc,
-                                -numeric<SMPLComputeDataType>::infinity(),
-                                [&](auto tile_idx) {
-                                    const auto row = q_origin.at(I0) + tile_idx.at(I0);
-                                    const auto col = k_origin.at(I0) + tile_idx.at(I1);
-                                    if constexpr(kHasSink)
-                                        return mask.IsOutOfSinkBound(row, col);
-                                    else if constexpr(Policy::kUseUnsignedCausalMask &&
-                                                      std::is_same_v<
-                                                          FmhaMask,
-                                                          SimplifiedGenericAttentionMask<true>>)
-                                        return mask.IsOutOfBoundUnsigned(row, col);
-                                    else
-                                        return mask.IsOutOfBound(row, col);
-                                });
+                            if(need_perpixel_check)
+                                ApplyRowRangeMask(s_acc, mask, q_origin.at(I0), k_origin.at(I0));
+                        }
+                        else if(need_perpixel_check)
+                        {
+                            // Sink tokens or the generic mask.
+                            set_tile_if(s_acc,
+                                        -numeric<SMPLComputeDataType>::infinity(),
+                                        [&](auto tile_idx) {
+                                            const auto row = q_origin.at(I0) + tile_idx.at(I0);
+                                            const auto col = k_origin.at(I0) + tile_idx.at(I1);
+                                            if constexpr(kHasSink)
+                                                return mask.IsOutOfSinkBound(row, col);
+                                            else
+                                                return mask.IsOutOfBound(row, col);
+                                        });
                         }
                     }
                 }
@@ -899,7 +958,7 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                     Schedule::template RunSplitSoftmax<Mode>(
                         [&]() {
                             Policy::template RunSplitSoftmaxPart01<Problem>(
-                                s_new, m, softmax_scale, delta_m0, delta_m1);
+                                s_new, m, scale_s, delta_m0, delta_m1);
                         },
                         [&]() { s_wait_tensorcnt_barrier<Policy::kVPrefetchTensorCount>(); },
                         [&](auto ordinal) {
@@ -917,41 +976,12 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                                 s_new,
                                 m,
                                 l,
-                                softmax_scale,
+                                scale_s,
                                 delta_m0,
                                 delta_m1,
                                 pv_output_scale_m0,
                                 pv_output_scale_m1);
                         });
-                    if constexpr(kHasDropout)
-                    {
-                        // l above sums the undropped P; dropout scales the kept P by 1/(1-p)
-                        const bool in_sink = num_sink_loop > i_total_loops;
-                        const index_t kv_tile_start =
-                            in_sink
-                                ? kN0 * i_total_loops + kv_load_start
-                                : kN0 * (i_total_loops - num_sink_loop) + physical_seqlen_k_start;
-                        if constexpr(kHasSink)
-                        {
-                            // past the sink tiles the keys jump to physical_seqlen_k_start
-                            if(num_sink_loop > 0 && i_total_loops == num_sink_loop)
-                                move_tile_window(randval_dram_window,
-                                                 {0, physical_seqlen_k_start - sink_seq_end});
-                        }
-                        // the randval shuffle's LDS, past the segmented arena (whose K0
-                        // segment smem_ptrk0 points at)
-                        static_assert(
-                            BlockDropout::MakeRandValLdsBlockDescriptor<decltype(gemm_0)>()
-                                .get_element_space_size() <= kRandValBytes);
-                        dropout.template Run<decltype(gemm_0),
-                                             SMPLComputeDataType,
-                                             RandValOutputDataType>(static_cast<char*>(smem_ptrk0) -
-                                                                        Policy::GetLdsOffsetK0() +
-                                                                        kRandValOffset,
-                                                                    kv_tile_start,
-                                                                    s_new,
-                                                                    randval_dram_window);
-                    }
                     return MakePForGemm1<decltype(gemm_1)>(s_new);
                 }();
                 return p_tile;
@@ -1025,7 +1055,8 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                 constexpr auto lse_acc_spans = decltype(lse_acc)::get_distributed_spans();
                 sweep_tile_span(lse_acc_spans[I0], [&, m_ = m, l_ = l](auto idx0) {
                     constexpr auto i_idx = make_tuple(idx0);
-                    if constexpr(kScoresPreScaled)
+                    if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS ||
+                                 BiasEnum == BlockAttentionBiasEnum::ALIBI)
                     {
                         lse_acc(i_idx) = fmha_lse(m_[i_idx], l_[i_idx], lse_log2);
                     }
@@ -1056,7 +1087,7 @@ struct BlockFmhaPipelineQRKSVSTdmSched
             });
         };
 
-        if constexpr(kEnableVirtualSink && !kScoresPreScaled)
+        if constexpr(kEnableVirtualSink && BiasEnum == BlockAttentionBiasEnum::NO_BIAS)
         {
             if(__builtin_isinf_sign(sink_v) != -1)
             {
@@ -1128,28 +1159,21 @@ struct BlockFmhaPipelineQRKSVSTdmSched
               typename VDramBlockWindowTmp,
               typename BiasDramBlockWindowTmp,
               typename LSEaccDramBlockWindowTmp,
-              typename PositionEncoding,
-              typename RandValDramBlockWindowTmp = std::nullptr_t,
-              typename Dropout                   = NullBlockDropout>
-    CK_TILE_HOST_DEVICE auto
-    operator()(const QDramBlockWindowTmp& q_dram_block_window_tmp,
-               const KDramBlockWindowTmp& k_dram_block_window_tmp,
-               const VDramBlockWindowTmp& v_dram_block_window_tmp,
-               const BiasDramBlockWindowTmp& bias_dram_block_window_tmp,
-               LSEaccDramBlockWindowTmp& lse_acc_dram_window_tmp,
-               FmhaMask mask,
-               PositionEncoding position_encoding,
-               float scale_s,
-               float sink_v,
-               void* smem_ptrk0,
-               void* smem_ptrk1,
-               void* smem_ptrv0,
-               void* smem_ptrv1,
-               bool lse_log2                                           = false,
-               float logits_soft_cap                                   = 0.f,
-               float logits_soft_cap_rcp                               = 0.f,
-               RandValDramBlockWindowTmp randval_dram_block_window_tmp = {},
-               Dropout dropout                                         = {}) const
+              typename PositionEncoding>
+    CK_TILE_HOST_DEVICE auto operator()(const QDramBlockWindowTmp& q_dram_block_window_tmp,
+                                        const KDramBlockWindowTmp& k_dram_block_window_tmp,
+                                        const VDramBlockWindowTmp& v_dram_block_window_tmp,
+                                        const BiasDramBlockWindowTmp& bias_dram_block_window_tmp,
+                                        LSEaccDramBlockWindowTmp& lse_acc_dram_window_tmp,
+                                        FmhaMask mask,
+                                        PositionEncoding position_encoding,
+                                        float scale_s,
+                                        float sink_v,
+                                        void* smem_ptrk0,
+                                        void* smem_ptrk1,
+                                        void* smem_ptrv0,
+                                        void* smem_ptrv1,
+                                        bool lse_log2 = false) const
     {
         return run(q_dram_block_window_tmp,
                    k_dram_block_window_tmp,
@@ -1164,11 +1188,7 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                    smem_ptrv0,
                    smem_ptrv1,
                    sink_v,
-                   lse_log2,
-                   logits_soft_cap,
-                   logits_soft_cap_rcp,
-                   randval_dram_block_window_tmp,
-                   dropout);
+                   lse_log2);
     }
 };
 

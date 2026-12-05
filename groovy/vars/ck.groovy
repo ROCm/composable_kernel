@@ -683,6 +683,15 @@ def buildDockerFmhaPython(install_prefix){
     env.CK_FMHA_PYTHON_IMAGE = buildAndPushDockerImage(install_prefix, image_name, dockerExtraArgs, true)
 }
 
+def buildDockerGdpaPython(install_prefix){
+    def image_name = "${env.CK_DOCKERHUB_PRIVATE}:ck_gdpa_python_${env.GIT_COMMIT.take(12)}_${env.BUILD_NUMBER}"
+    def dockerExtraArgs = " -f projects/composablekernel/Dockerfile.gdpa_python"
+    dockerExtraArgs += " --build-arg BASE_DOCKER='${params.fmha_python_base_docker}'"
+    dockerExtraArgs += " --build-arg GPU_ARCHS='gfx1250'"
+    dockerExtraArgs += " --build-arg MAX_JOBS='${nthreads()}' . "
+    env.CK_GDPA_PYTHON_IMAGE = buildAndPushDockerImage(install_prefix, image_name, dockerExtraArgs, true)
+}
+
 def buildDocker(install_prefix){
     buildDockerBase(install_prefix)
     if (params.RUN_PYTORCH_TESTS.toBoolean()) {
@@ -697,6 +706,9 @@ def buildDocker(install_prefix){
     if (env.SHOULD_RUN_FMHA_PYTHON_TESTS.toBoolean()) {
         buildDockerFmhaPython(install_prefix)
     }
+    if (env.SHOULD_RUN_GDPA_PYTHON_TESTS?.toBoolean()) {
+        buildDockerGdpaPython(install_prefix)
+    }
 }
 
 def get_docker_options(){
@@ -706,19 +718,10 @@ def get_docker_options(){
     // collide when several jobs share a node. Bridge networking gives each job its own
     // loopback, and everything we talk to (redis/sccache, registries, github) is outbound.
     if ( params.BUILD_INSTANCES_ONLY ){
-        dockerOpts = "--group-add video --group-add render --cap-add=SYS_PTRACE --security-opt seccomp=unconfined"
+        dockerOpts = "--group-add video --group-add render --cap-add=SYS_PTRACE --security-opt seccomp=unconfined --env HIP_PLATFORM=amd "
     }
     else{ //only add kfd and dri paths if you actually going to run somthing on GPUs
         dockerOpts = "--device=/dev/kfd --device=/dev/dri --group-add video --group-add render --cap-add=SYS_PTRACE --security-opt seccomp=unconfined"
-    }
-    // Dockerfile.compiler builds /llvm-project only for develop/amd-staging. Every other image,
-    // including TheRock and a COMPILER_COMMIT on another version, keeps the installed ROCm clang.
-    def sourceCompiler = params.COMPILER_VERSION == "develop" || params.COMPILER_VERSION == "amd-staging"
-    if (sourceCompiler || params.COMPILER_VERSION == "therock" || params.COMPILER_COMMIT != ""){
-        def hipClangPath = sourceCompiler ? "/llvm-project/build/bin" : "/opt/rocm/llvm/bin"
-    // the  --env COMPRESSED_BUNDLE_FORMAT_VERSION=2 env variable is required when building code with offload-compress flag with
-    // newer clang22 compilers and running with older hip runtima libraries
-        dockerOpts = dockerOpts + " --env HIP_CLANG_PATH='${hipClangPath}' --env COMPRESSED_BUNDLE_FORMAT_VERSION=2 --env HIP_PLATFORM=amd "
     }
     // on some machines the group ids for video and render groups may not be the same as in the docker image!
     def video_id = sh(returnStdout: true, script: 'getent group video | cut -d: -f3')
@@ -746,6 +749,19 @@ def build_and_run_fmha(String arch){
                 ninja -j128 tile_example_fmha_fwd tile_example_fmha_bwd && \
                 cd ../ &&
                 example/ck_tile/01_fmha/script/run_full_test.sh "CI_${params.COMPILER_VERSION}" "${env.BRANCH_NAME}" "${NODE_NAME}" "${arch}" """
+    return cmd
+}
+
+// The example's smoke test, then test_ck_tile_gdpa_fwd (the same instances, built once): the
+// gtest is a regression test, which no other stage runs on gfx1250.
+def build_and_run_gdpa(String arch){
+    def cmd = """ cmake -G Ninja -DCMAKE_PREFIX_PATH="${env.WORKSPACE}/projects/composablekernel/install;/opt/rocm" \
+                -DGPU_TARGETS="${arch}" \
+                -DCMAKE_CXX_COMPILER="${params.BUILD_COMPILER}" \
+                -DCMAKE_HIP_COMPILER="${params.BUILD_COMPILER}" .. && \
+                ninja -j128 tile_example_gdpa_fwd test_ck_tile_gdpa_fwd && \
+                cd ../ &&
+                example/ck_tile/58_gdpa/script/run_full_test.sh "CI_${params.COMPILER_VERSION}" "${env.BRANCH_NAME}" "${NODE_NAME}" "${arch}" """
     return cmd
 }
 
@@ -1395,6 +1411,29 @@ def runFmhaPythonTests(String arch) {
                 """#!/bin/bash
 set -euo pipefail
 python3 -u -m pytest /opt/ck/example/ck_tile/01_fmha/python/tests \
+    -q --tb=short -o cache_dir="\$PWD/${resultDir}/.pytest_cache" --junitxml=${resultDir}/pytest.xml 2>&1 | tee ${resultDir}/pytest.log
+"""
+            ])
+    } finally {
+        archiveArtifacts artifacts: "${resultDir}/*", allowEmptyArchive: true
+        if (fileExists("${resultDir}/pytest.xml")) {
+            junit testResults: "${resultDir}/pytest.xml"
+        }
+    }
+}
+
+def runGdpaPythonTests(String arch) {
+    def resultDir = "gdpa-python-results-${arch}"
+    deleteDir()
+    try {
+        run_downstream_tests(
+            image: "${env.CK_GDPA_PYTHON_IMAGE}",
+            timeoutHours: 2,
+            execute_cmds: [
+                "mkdir -p ${resultDir}",
+                """#!/bin/bash
+set -euo pipefail
+python3 -u -m pytest /opt/ck/example/ck_tile/58_gdpa/python/tests \
     -q --tb=short -o cache_dir="\$PWD/${resultDir}/.pytest_cache" --junitxml=${resultDir}/pytest.xml 2>&1 | tee ${resultDir}/pytest.log
 """
             ])

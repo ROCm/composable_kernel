@@ -32,6 +32,7 @@ from codegen.ops.fmha_fwd import (
     CppConstraint,
     FmhaFwdTileSize,
     GFX125_QR_TDM_PINGPONG_HDIMS,
+    gfx125_qr_tdm_pingpong_hdims,
     _gfx125_qr_tdm_pingpong_block_scales,
     qr_tdm_pingpong_lds_read_schedule,
     _gfx125_qr_tdm_pingpong_tiles,
@@ -243,7 +244,8 @@ using fmha_trait = ck_tile::TileFmhaFwdSplitKVTraits<{F_spad},
                                                      kHasUnevenSplits,
                                                      kMergeNumHeadGroupsSeqLenQ,
                                                      {F_occupancy},
-                                                     {F_sink}>;
+                                                     {F_sink},
+                                                     {F_page_shorter_than_tile}>;
 
 using fmha_pipeline_problem = ck_tile::BlockFmhaFwdSplitKVPipelineProblem<
     typename FmhaFwdTypeConfig<fmha_dtype_{F_idx}>::QDataType,
@@ -452,6 +454,9 @@ float fmha_fwd_splitkv_(const ck_tile::stream_config& s, fmha_fwd_splitkv_args a
 
 float fmha_fwd_splitkv(fmha_fwd_splitkv_traits t, fmha_fwd_splitkv_args a, const ck_tile::stream_config& s) {{
     float r = -1;
+    // MX scales on FP8 inputs select the MX instances with the same output type (as fmha_fwd)
+    if (t.qscale_type == quant_scale_enum::mx && (t.data_type == "fp8" || t.data_type == "fp8bf16"))
+        t.data_type = "mx" + t.data_type;
 
     [[maybe_unused]] const std::string device_name = ck_tile::get_device_name();
 
@@ -461,7 +466,7 @@ float fmha_fwd_splitkv(fmha_fwd_splitkv_traits t, fmha_fwd_splitkv_args a, const
 """
 
 FMHA_FWD_SPLITKV_API_INNER_DISPATCH = """{F_if}((t.is_group_mode == {F_mode}) && (t.is_v_rowmajor == {F_vlayout}) && (t.has_logits_soft_cap == {F_logits}) && ({F_mask_check}) && (t.bias_type == {F_bias_check}) && (t.do_fp8_static_quant == {F_squant}) && (t.qscale_type == {F_qscale_check}) &&
-        ((a.block_table_ptr != nullptr) == {F_pagedkv}) && ({F_sink_check}) && ({F_scheck}) && ({F_seqtune}) && ({F_skcheck}) && ({F_dcheck}) && ({F_dvcheck}) && ({F_constraint})) {{
+        ((a.block_table_ptr != nullptr) == {F_pagedkv}) && ({F_pagecheck}) && ({F_sink_check}) && ({F_scheck}) && ({F_seqtune}) && ({F_skcheck}) && ({F_dcheck}) && ({F_dvcheck}) && ({F_constraint})) {{
     using traits_ = fmha_fwd_splitkv_traits_<{F_hdim}, {F_dtype}, {F_mode}, {F_bm0}, {F_bn0}, {F_bk0}, {F_bn1}, {F_bk1}, {F_bk0max}, {F_vlayout}, {F_pipeline_enum}, {F_logits}, {F_mask}, {F_bias}, true, {F_squant}, {F_pagedkv},{F_sink}, {F_spad}, {F_skpad}, {F_dpad}, {F_dvpad}, {F_occupancy}, {F_qscale_enum}>;
 
     // get combine kernel tile sizes
@@ -516,10 +521,25 @@ class FmhaFwdSplitKVApiTrait:
     # the head-dim bucket dispatching the instance, where it is not its own (an alias of
     # another bucket's instance, GFX125_SPLITKV_FALLBACK_BUCKETS)
     bucket: Optional[int] = None
+    page_shorter_than_tile: bool = False  # tile compiles the cross-page merge
     # Metadata-only hint (occupancy of the splitkv kernel), see
     # fmha_fwd_traits_::kOccupancy for rationale.
     occupancy: int = -1
     constraint: CppConstraint = field(default_factory=lambda: CppConstraint())
+
+    @property
+    def pagecheck(self) -> str:
+        # A tile that compiles the cross-page merge reaches one page ahead, so it
+        # covers pages down to half its own length when page boundaries are aligned
+        # to half a tile. Every other tile needs page-aligned tile origins.
+        if self.pagedkv != "t":
+            return "true"
+        if self.page_shorter_than_tile:
+            return (
+                f"{self.bn0} <= 2 * a.page_block_size && "
+                f"a.page_block_size % {self.bn0 // 2} == 0"
+            )
+        return f"{self.bn0} <= a.page_block_size && a.page_block_size % {self.bn0} == 0"
 
     @property
     def name(self) -> str:
@@ -562,6 +582,9 @@ class FmhaFwdSplitKVApiTrait:
     @property
     def skcheck(self) -> str:
         if self.mode == "group":
+            if self.pipeline_tag == "qr_tdm_pingpong" and self.qscale == "blockscale":
+                # fp8 block scales of whole 32-key chunks (as the forward instances)
+                return _gfx125_qr_tdm_pingpong_block_scales()
             return "true/*group mode skpad always true*/"  # group mode only generate spad/skpad == true
         if self.pipeline_tag == "qr_async":
             if self.skpad == "t":
@@ -597,8 +620,11 @@ class FmhaFwdSplitKVApiTrait:
                 return "a.hdim_q % 8 == 0"
             return f"a.hdim_q % {TDM_K0_MAX_SUBMAX_MAP[self.bk0max]} == 0"
         elif self.pipeline_tag == "qr_tdm_pingpong":
-            # padded: any head dim of the bucket; unpadded: exactly the instance's
-            return "true" if self.dpad == "t" else f"a.hdim_q == {self.hdim}"
+            # padded: any head dim of the bucket for fp16/bf16, whole 8-element rows otherwise
+            # (as the forward instances); unpadded: exactly the instance's
+            if self.dpad == "t":
+                return "true" if self.dtype in ("fp16", "bf16") else "a.hdim_q % 8 == 0"
+            return f"a.hdim_q == {self.hdim}"
         elif self.pipeline_tag in SPLITKV_PIPELINES_TAG:
             bk0submax = K0_MAX_SUBMAX_MAP[self.bk0max]
             if self.dpad == "t":
@@ -621,12 +647,13 @@ class FmhaFwdSplitKVApiTrait:
                 return "a.hdim_v % 8 == 0"
             return f"a.hdim_v % {TDM_K0_MAX_SUBMAX_MAP[self.bk0max]} == 0"
         elif self.pipeline_tag == "qr_tdm_pingpong":
-            # the tile's V columns (bn1): (192, 128) takes no wider hdim_v of its bucket
-            return (
-                f"a.hdim_v <= {self.bn1}"
-                if self.dvpad == "t"
-                else f"a.hdim_v == {self.bn1}"
-            )
+            # the tile's V columns (bn1): (192, 128) takes no wider hdim_v of its bucket;
+            # whole 8-element rows but for fp16/bf16 (as the forward instances)
+            if self.dvpad != "t":
+                return f"a.hdim_v == {self.bn1}"
+            if self.dtype in ("fp16", "bf16"):
+                return f"a.hdim_v <= {self.bn1}"
+            return f"a.hdim_v <= {self.bn1} && a.hdim_v % 8 == 0"
         elif self.pipeline_tag in SPLITKV_PIPELINES_TAG:
             bk0submax = K0_MAX_SUBMAX_MAP[self.bk0max]
             if self.dvpad == "t":
@@ -806,6 +833,7 @@ class FmhaFwdSplitKVApiPool:
                             F_qscale_check=QSCALE_CHECK_MAP[trait.qscale],
                             F_qscale_enum=QSCALE_MAP[trait.qscale],
                             F_pagedkv=BOOL_MAP[trait.pagedkv],
+                            F_pagecheck=trait.pagecheck,
                             F_sink=BOOL_MAP[trait.sink],
                             F_sink_check=f"t.has_sink == {BOOL_MAP[trait.sink]}",
                             F_scheck=trait.scheck,
@@ -959,6 +987,14 @@ class FmhaFwdSplitKVKernel:
             F_pagedkv=BOOL_MAP[self.F_pipeline.F_pagedkv],
             F_occupancy=self.F_tile.F_occupancy,
             F_sink=BOOL_MAP[self.F_pipeline.F_sink],
+            F_page_shorter_than_tile=BOOL_MAP[
+                "t"
+                if (
+                    self.F_pipeline.F_pagedkv == "t"
+                    and self.F_tile.F_page_shorter_than_tile
+                )
+                else "f"
+            ],
             F_pipeline_enum=PIPELINE_ENUM_MAP[self.F_pipeline.tag],
             F_mask=get_mask_map(self.mask_impl)[self.F_pipeline.F_mask],
             F_mode=MODE_MAP[self.F_mode],
@@ -1138,7 +1174,15 @@ class KernelComponentFactoryGfx11(KernelComponentFactoryBase):
                 "64" : [FmhaFwdTileSize( 16,  64,  32,  64,  32,   64,  1, 4, 1,  1, 4, 1,  16, 16, 16,  16, 16, 16,  -1),
                         FmhaFwdTileSize( 64,  64,  32,  64,  32,   64,  4, 1, 1,  4, 1, 1,  16, 16, 16,  16, 16, 16,  -1)],
                 "128": [FmhaFwdTileSize( 16,  64,  32, 128,  32,  128,  1, 4, 1,  1, 4, 1,  16, 16, 16,  16, 16, 16,  -1),
-                        FmhaFwdTileSize( 64,  64,  32, 128,  32,  128,  4, 1, 1,  4, 1, 1,  16, 16, 16,  16, 16, 16,  -1)],
+                        FmhaFwdTileSize( 64,  64,  32, 128,  32,  128,  4, 1, 1,  4, 1, 1,  16, 16, 16,  16, 16, 16,  -1),
+                        # bn0=32 serves page_block_size=16 (the vLLM KV block size): the
+                        # pipeline merges a tile straddling one page, which admits pages
+                        # with bn0 <= 2*page and page % (bn0/2) == 0. Generated for paged
+                        # KV only. Listed last so a page the bn0=64 tile can serve keeps
+                        # selecting it; bn0=32 is reached only when that tile's page
+                        # check fails. Restricted to gfx1100, the only target it is
+                        # tuned and validated on.
+                        FmhaFwdTileSize( 64,  32,  32, 128,  32,  128,  4, 1, 1,  4, 1, 1,  16, 16, 16,  16, 16, 16,  -1, CppConstraint('device_name.compare(0, 7, "gfx1100") == 0'), F_page_shorter_than_tile=True)],
                 "256": [FmhaFwdTileSize( 16,  64,  32, 256,  32,  256,  1, 4, 1,  1, 4, 1,  16, 16, 16,  16, 16, 16,  -1),
                         FmhaFwdTileSize( 64,  64,  32, 256,  32,  256,  4, 1, 1,  4, 1, 1,  16, 16, 16,  16, 16, 16,  -1)],
             }  # fmt: skip
@@ -1178,7 +1222,10 @@ class KernelComponentFactoryGfx117(KernelComponentFactoryGfx12):
 
 
 # qr_tdm_pingpong's split-KV head dims (hdim, hdim_v): the forward kernel's
-GFX125_QR_TDM_PINGPONG_SPLITKV_HDIMS = GFX125_QR_TDM_PINGPONG_HDIMS
+# (not d512: the split-KV combine pipeline, untouched here, has no occupancy for it)
+GFX125_QR_TDM_PINGPONG_SPLITKV_HDIMS = tuple(
+    h for h in GFX125_QR_TDM_PINGPONG_HDIMS if h != (512, 512)
+)
 
 
 # Split-KV buckets that only qr_tdm_pingpong's instances were made for: the calls it refuses
@@ -1206,7 +1253,7 @@ def qr_tdm_pingpong_splitkv_decode_rows(dtype, hdim):
 def _gfx125_qr_tdm_pingpong_splitkv_tiles(hdim_pair, fp8=False, mx=False):
     """qr_tdm_pingpong's split-KV tiles: the 16-row decode tile with the longest trips (a
     split's keys are long), then the 64-row one for longer queries (small-query prefill)."""
-    tiles = _gfx125_qr_tdm_pingpong_tiles(hdim_pair, fp8=fp8, mx=mx)
+    tiles = _gfx125_qr_tdm_pingpong_tiles(hdim_pair, fp8=fp8, mx=mx, idle_grid=False)
     return [tiles[0], next(t for t in tiles if t.F_bm0 == 64)]
 
 
@@ -1313,8 +1360,11 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
             *GFX125_QR_TDM_PINGPONG_SPLITKV_QSCALES,
         ]:
             # the head dims qr_tdm_pingpong splits
-            for h, _ in GFX125_QR_TDM_PINGPONG_SPLITKV_HDIMS:
-                d.setdefault(str(h), FmhaFwdSplitKVCombineTileSize(32, -1))
+            # (the head dims of its split-KV kernels: the combine pipeline has no occupancy
+            # for d512)
+            for h, h_v in gfx125_qr_tdm_pingpong_hdims(dtype):
+                if (h, h_v) in GFX125_QR_TDM_PINGPONG_SPLITKV_HDIMS:
+                    d.setdefault(str(h), FmhaFwdSplitKVCombineTileSize(32, -1))
         return d
 
     @staticmethod
@@ -1325,7 +1375,7 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
         if dtype in ["fp16", "bf16"]:
             squant = "f"
             # qr_tdm_pingpong's decode tile first (its seqtune takes up to 16 query rows); what
-            # it does not take (paged KV, KV cache, soft cap or sinks with a bias) is qr_tdm's
+            # it does not take (paged KV, KV cache, K lengths a batch) is qr_tdm's
             pipelines += _qr_tdm_pingpong_splitkv_pipelines(mask_impl, squant, "no")
             # Entries with an unpadded seqlen go first: spad/skpad == t predicates
             # always hold, so the fully padded (t, t) entries must come last.
@@ -1367,7 +1417,7 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
             mx = dtype.startswith("mx")
             return {
                 str(h): _gfx125_qr_tdm_pingpong_splitkv_tiles((h, h_v), fp8=True, mx=mx)
-                for h, h_v in GFX125_QR_TDM_PINGPONG_SPLITKV_HDIMS
+                for h, h_v in gfx125_qr_tdm_pingpong_hdims(dtype)
             }
         if dtype in ["fp16", "bf16"]:
             tiles = {
@@ -1446,6 +1496,10 @@ def get_fwd_splitkv_blobs(
                     pipeline.tag == "qr_nwarp_sshuffle"
                 ):
                     continue
+                # A cross-page tile only serves paged KV: non-paged dispatch
+                # always reaches the bn0=64 tile listed before it.
+                if tile.F_page_shorter_than_tile and pipeline.F_pagedkv != "t":
+                    continue
                 # qr_tdm's unpadded head-dim check reads the TDM length map. Where
                 # that exceeds the head dim this bucket dispatches on, the
                 # predicate can never hold and the instance is unreachable.
@@ -1511,6 +1565,9 @@ def get_fwd_splitkv_blobs(
                     cond &= pipeline.F_logits == "f"
                     cond &= pipeline.F_squant == "f"
                     cond &= pipeline.F_sink == "f"
+                    # (its KV-cache path always passes per-batch K lengths and its varlen
+                    # path splits paged KV only: neither reaches qr_tdm_pingpong)
+                    cond &= pipeline.tag != "qr_tdm_pingpong"
                     if not cond:
                         continue
                 # Aiter(mha_varlen_fwd) integration
@@ -1617,6 +1674,46 @@ def write_fwd_splitkv_api(api_pool: FmhaFwdSplitKVApiPool, autogen_dir: Path) ->
     update_file(autogen_dir / FMHA_FWD_SPLITKV_API_FILENAME, api_pool.api)
 
 
+# The dispatch entry of one split-KV kernel; bn1comb is the tile of its combine.
+def get_fwd_splitkv_api_trait(
+    kernel: FmhaFwdSplitKVKernel, bn1comb: int
+) -> FmhaFwdSplitKVApiTrait:
+    return FmhaFwdSplitKVApiTrait(
+        arch=kernel.F_arch,
+        pipeline_tag=kernel.F_pipeline.tag,
+        hdim=kernel.F_hdim,
+        dtype=kernel.F_dtype,
+        mode=kernel.F_mode,
+        bm0=kernel.F_tile.F_bm0,
+        bn0=kernel.F_tile.F_bn0,
+        bk0=kernel.F_tile.F_bk0,
+        bn1=kernel.F_tile.F_bn1,
+        bk1=kernel.F_tile.F_bk1,
+        bk0max=kernel.F_tile.F_bk0max,
+        vlayout=kernel.F_pipeline.F_vlayout,
+        logits=kernel.F_pipeline.F_logits,
+        mask=kernel.F_pipeline.F_mask,
+        bias=kernel.F_pipeline.F_bias,
+        lse=kernel.F_pipeline.F_lse,
+        squant=kernel.F_pipeline.F_squant,
+        pagedkv=kernel.F_pipeline.F_pagedkv,
+        sink=kernel.F_pipeline.F_sink,
+        spad=kernel.F_pipeline.F_spad,
+        skpad=kernel.F_pipeline.F_skpad,
+        dpad=kernel.F_pipeline.F_dpad,
+        dvpad=kernel.F_pipeline.F_dvpad,
+        bn1comb=bn1comb,
+        page_shorter_than_tile=kernel.F_tile.F_page_shorter_than_tile,
+        occupancy=int(kernel.F_tile.F_occupancy),
+        qscale=kernel.F_pipeline.F_qscale,
+        # qr_tdm_pingpong's split tiles come from the forward tile table: its
+        # constraints are the forward dispatch's (seqtune/skcheck decide here)
+        constraint=CppConstraint()
+        if kernel.F_pipeline.tag == "qr_tdm_pingpong"
+        else kernel.F_tile.F_constraint,
+    )
+
+
 def write_blobs(
     targets: List[str],
     output_dir: Path,
@@ -1658,39 +1755,7 @@ def write_blobs(
         )
         combine_kernel = combine_ks[0]
         api_pool.register_traits(
-            FmhaFwdSplitKVApiTrait(
-                arch=kernel.F_arch,
-                pipeline_tag=kernel.F_pipeline.tag,
-                hdim=kernel.F_hdim,
-                dtype=kernel.F_dtype,
-                mode=kernel.F_mode,
-                bm0=kernel.F_tile.F_bm0,
-                bn0=kernel.F_tile.F_bn0,
-                bk0=kernel.F_tile.F_bk0,
-                bn1=kernel.F_tile.F_bn1,
-                bk1=kernel.F_tile.F_bk1,
-                bk0max=kernel.F_tile.F_bk0max,
-                vlayout=kernel.F_pipeline.F_vlayout,
-                logits=kernel.F_pipeline.F_logits,
-                mask=kernel.F_pipeline.F_mask,
-                bias=kernel.F_pipeline.F_bias,
-                lse=kernel.F_pipeline.F_lse,
-                squant=kernel.F_pipeline.F_squant,
-                pagedkv=kernel.F_pipeline.F_pagedkv,
-                sink=kernel.F_pipeline.F_sink,
-                spad=kernel.F_pipeline.F_spad,
-                skpad=kernel.F_pipeline.F_skpad,
-                dpad=kernel.F_pipeline.F_dpad,
-                dvpad=kernel.F_pipeline.F_dvpad,
-                bn1comb=combine_kernel.F_tile.F_bn1,
-                occupancy=int(kernel.F_tile.F_occupancy),
-                qscale=kernel.F_pipeline.F_qscale,
-                # qr_tdm_pingpong's split tiles come from the forward tile table: its
-                # constraints are the forward dispatch's (seqtune/skcheck decide here)
-                constraint=CppConstraint()
-                if kernel.F_pipeline.tag == "qr_tdm_pingpong"
-                else kernel.F_tile.F_constraint,
-            )
+            get_fwd_splitkv_api_trait(kernel, combine_kernel.F_tile.F_bn1)
         )
     # behind pingpong's in its own buckets, the next bucket up's padded instances
     # (GFX125_SPLITKV_FALLBACK_BUCKETS): dispatched there, not compiled again. qr_tdm's take

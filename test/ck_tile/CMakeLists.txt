@@ -18,6 +18,7 @@
 #    - ninja ck_tile_grouped_gemm_quant_tests    - All grouped GEMM quantization tests
 #    - ninja ck_tile_reduce_tests                - All reduce operation tests
 #    - ninja ck_tile_fmha_tests                  - All FMHA (Flash Attention) tests
+#    - ninja ck_tile_gdpa_tests                  - All GDPA (generalized dot-product attention) tests
 #
 # 3. Individual test executables:
 #    - ninja test_<test_name>                    - Build specific test executable
@@ -79,6 +80,9 @@ add_subdirectory(epilogue)
 add_subdirectory(atomic_add_op)
 if(BUILD_CK_TILE_FMHA_TESTS)
     add_subdirectory(fmha)
+endif()
+if(BUILD_CK_TILE_GDPA_TESTS)
+    add_subdirectory(gdpa)
 endif()
 if(BUILD_CK_TILE_ENGINE_TESTS)
     add_subdirectory(pooling_tile_engine)

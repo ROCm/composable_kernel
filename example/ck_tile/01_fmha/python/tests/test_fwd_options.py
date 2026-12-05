@@ -46,8 +46,10 @@ def test_broadcast_q(lq, k_lens, d, dtype):
     )  # fmt: skip
     assert out.shape == (batch * lq, nheads, d)
     assert lse.shape == (nheads, batch * lq)
-    torch.testing.assert_close(out, out_copy, rtol=0, atol=0)
-    torch.testing.assert_close(lse, lse_copy, rtol=0, atol=0)
+    # (the two calls may run different pipelines, the block's query tiles in one cluster against
+    # the copies on their own: equal to within the rounding of the output type)
+    assert rel_l2(out, out_copy) < (5e-3 if dtype == torch.bfloat16 else 1e-3)
+    torch.testing.assert_close(lse, lse_copy, rtol=0, atol=1e-5)
     # and against an fp32 softmax reference on a batch with keys
     i = next(i for i, lk in enumerate(k_lens) if lk)
     ks = sum(k_lens[:i])

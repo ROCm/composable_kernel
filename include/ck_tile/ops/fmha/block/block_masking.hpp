@@ -320,6 +320,18 @@ struct GenericAttentionMask
         }
     }
 
+    // Same contract as SimplifiedGenericAttentionMask::IsEdgeTileForValidRows. This mask keeps the
+    // conservative IsEdgeTile answer: without a local window it never tests the bottom edge, and
+    // the local-window form is not narrowed to the valid rows.
+    template <index_t TileHeight, index_t TileWidth>
+    CK_TILE_HOST_DEVICE constexpr auto IsEdgeTileForValidRows(index_t i_tile_top,
+                                                              index_t i_tile_left,
+                                                              number<TileHeight> h,
+                                                              number<TileWidth> w) const
+    {
+        return IsEdgeTile(i_tile_top, i_tile_left, h, w);
+    }
+
     // the key sequence length, i.e. one past the last valid X index
     CK_TILE_HOST_DEVICE constexpr index_t GetXTotal() const { return x_total; }
     // in-window elements satisfy -y < i_x - i_y < x (the left bound only where IsLocal)
@@ -564,6 +576,19 @@ struct SimplifiedGenericAttentionMask
         }
     }
 
+    // The valid key columns of row i_y as (x_start, width): IsOutOfBoundUnsigned(i_y, i_x) is
+    // uint32_t(i_x - x_start) >= width. Lets a caller form the row's bounds once for all its
+    // columns.
+    CK_TILE_HOST_DEVICE constexpr auto GetRowRangeUnsigned(index_t i_y) const
+    {
+        static_assert(IsMasking);
+        const index_t x_start = -y + i_y + 1;
+        const index_t x_end   = min(i_y + x, x_total);
+        const uint32_t width =
+            i_y < y_total && x_start < x_end ? uint32_t(x_end) - uint32_t(x_start) : 0u;
+        return ck_tile::make_tuple(x_start, width);
+    }
+
     CK_TILE_HOST_DEVICE constexpr auto IsOutOfSinkBound(index_t i_y, index_t i_x) const
     {
         if constexpr(!IsMasking)
@@ -616,25 +641,32 @@ struct SimplifiedGenericAttentionMask
     }
 
     // IsEdgeTile, but rows at or past y_total are ignored when deciding whether the tile needs
-    // the per-pixel mask. The caller must never store those rows.
+    // the per-pixel mask. The caller must never store those rows. Without masking this is
+    // IsEdgeTile: the scheduled TDM pipelines also call it for padded key lengths.
     template <index_t TileHeight, index_t TileWidth>
-    CK_TILE_HOST_DEVICE constexpr auto
-    IsEdgeTileForValidRows(index_t i_y, index_t i_x, number<TileHeight>, number<TileWidth>) const
+    CK_TILE_HOST_DEVICE constexpr auto IsEdgeTileForValidRows(index_t i_y,
+                                                              index_t i_x,
+                                                              number<TileHeight> h,
+                                                              number<TileWidth> w) const
     {
-        static_assert(IsMasking, "use IsEdgeTile without masking");
+        if constexpr(!IsMasking)
+        {
+            return IsEdgeTile(i_y, i_x, h, w);
+        }
+        else
+        {
+            index_t i_x_end = i_x + TileWidth;
+            index_t i_y_end = min(i_y + TileHeight, y_total);
 
-        index_t i_x_end = i_x + TileWidth;
-        index_t i_y_end = min(i_y + TileHeight, y_total);
+            bool top_right_edge   = i_x_end > min(i_y + x, x_total);
+            bool bottom_left_edge = i_y_end > i_x + y;
 
-        bool top_right_edge   = i_x_end > min(i_y + x, x_total);
-        bool bottom_left_edge = i_y_end > i_x + y;
-
-        return top_right_edge || bottom_left_edge;
+            return top_right_edge || bottom_left_edge;
+        }
     }
 
     // the key sequence length, i.e. one past the last valid X index
     CK_TILE_HOST_DEVICE constexpr index_t GetXTotal() const { return x_total; }
-    // the query sequence length, i.e. one past the last valid Y index
     CK_TILE_HOST_DEVICE constexpr index_t GetYTotal() const { return y_total; }
     // in-window elements satisfy -y < i_x - i_y < x
     CK_TILE_HOST_DEVICE constexpr index_t GetWindowY() const { return y; }
@@ -658,6 +690,62 @@ struct SimplifiedGenericAttentionMask
 
     index_t y, x, sink;
     index_t y_total, x_total;
+};
+
+// A SimplifiedGenericAttentionMask seen by one split of the split-KV kernel: the tile range
+// along X is the split's share of the mask range. With kMergedRows, the rows are the q heads of
+// one kv head at query position 0 (seqlen_q == 1), so every row takes the mask of row 0.
+template <typename Mask_, bool kMergedRows_>
+struct SplitKVAttentionMask
+{
+    using Mask = remove_cvref_t<Mask_>;
+
+    static constexpr bool IsMasking   = Mask::IsMasking;
+    static constexpr bool kMergedRows = kMergedRows_;
+
+    static constexpr const char* name = Mask::name;
+
+    CK_TILE_HOST_DEVICE
+    SplitKVAttentionMask(const Mask& mask_, index_t num_splits_, index_t i_split_)
+        : mask(mask_), num_splits(num_splits_), i_split(i_split_)
+    {
+    }
+
+    template <index_t YTile, index_t XTile>
+    CK_TILE_HOST_DEVICE constexpr auto
+    GetTileRangeAlongX(index_t i_y, number<YTile>, number<XTile>) const
+    {
+        if constexpr(kMergedRows)
+            return mask.GetSplitTileRangeAlongX(
+                0, number<1>{}, number<XTile>{}, num_splits, i_split);
+        else
+            return mask.GetSplitTileRangeAlongX(
+                i_y, number<YTile>{}, number<XTile>{}, num_splits, i_split);
+    }
+
+    CK_TILE_HOST_DEVICE constexpr auto IsOutOfBound(index_t i_y, index_t i_x) const
+    {
+        return mask.IsOutOfBound(kMergedRows ? 0 : i_y, i_x);
+    }
+
+    template <index_t TileHeight, index_t TileWidth>
+    CK_TILE_HOST_DEVICE constexpr auto
+    IsEdgeTile(index_t i_y, index_t i_x, number<TileHeight>, number<TileWidth>) const
+    {
+        if constexpr(kMergedRows)
+            return mask.IsEdgeTile(0, i_x, number<1>{}, number<TileWidth>{});
+        else if constexpr(IsMasking)
+            return mask.IsEdgeTileForValidRows(i_y, i_x, number<TileHeight>{}, number<TileWidth>{});
+        else
+            return mask.IsEdgeTile(i_y, i_x, number<TileHeight>{}, number<TileWidth>{});
+    }
+
+    CK_TILE_HOST_DEVICE constexpr index_t GetXTotal() const { return mask.GetXTotal(); }
+
+    private:
+    Mask mask;
+    index_t num_splits;
+    index_t i_split;
 };
 
 // clang-format off
@@ -744,9 +832,10 @@ struct SimplifiedRatioAttentionMask
         {
             // get the tile start/end range assum we loop over along X tile by tile
             index_t x_start = [&]() {
-                index_t tmp = -y_real +
-                              static_cast<index_t>(y_ratio_mdiv.div(static_cast<uint32_t>(i_y))) +
-                              1;
+                index_t tmp =
+                    max(-y_real +
+                            static_cast<index_t>(y_ratio_mdiv.div(static_cast<uint32_t>(i_y))) + 1,
+                        0);
 
                 return (tmp / XTile) * XTile; // round to tile aligned
             }();

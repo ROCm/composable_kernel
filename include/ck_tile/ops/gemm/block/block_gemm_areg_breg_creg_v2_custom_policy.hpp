@@ -19,7 +19,8 @@ template <typename AType_,
           typename BlockWarps_,
           typename WarpGemm_,
           GemmLoopOrder BlockGemmLoopOrder_ = GemmLoopOrder::KMN,
-          bool NWarpMajor_                  = false>
+          bool NWarpMajor_                  = false,
+          index_t KeepBFragments_           = 0>
 struct BlockGemmARegBRegCRegV2CustomPolicy
 {
     using AType = remove_cvref_t<AType_>;
@@ -36,6 +37,10 @@ struct BlockGemmARegBRegCRegV2CustomPolicy
     // warps on N outermost: warp w takes the contiguous columns [w, w + 1) * N / NWarp,
     // instead of every NWarp-th warp tile
     static constexpr bool kNWarpMajor = NWarpMajor_;
+    // the B fragments of this many WMMAs back stay alive until the next WMMA (KMN order): a B
+    // read issued after a WMMA then takes other registers than the ones that WMMA has just
+    // read, which it would have to wait for (0: off)
+    static constexpr index_t kKeepBFragments = KeepBFragments_;
 
     using WarpGemm = remove_cvref_t<WarpGemm_>;
 

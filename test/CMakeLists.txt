@@ -35,6 +35,12 @@ set(REGRESSION_TESTS
     test_grouped_convnd_bwd_weight
     test_softmax_rank3
     test_softmax_rank4
+    test_ck_tile_fmha_qr_tdm_sched_fwd_bf16
+    test_ck_tile_fmha_qr_tdm_sched_fwd_fp16
+    test_ck_tile_fmha_qr_tdm_sched_generic_fwd_bf16
+    test_ck_tile_fmha_qr_tdm_sched_generic_fwd_fp16
+    test_ck_tile_fmha_qr_tdm_sched_generic_m64_fwd_bf16
+    test_ck_tile_fmha_qr_tdm_sched_generic_m64_fwd_fp16
     test_batchnorm_fwd_rank_4
     test_batchnorm_bwd_rank_4
     test_grouped_convnd_bwd_data_xdl
@@ -55,10 +61,12 @@ set(REGRESSION_TESTS
     test_ck_tile_fmha_fwd_mxfp8
     test_ck_tile_fmha_fwd_mxfp8bf16
     test_ck_tile_fmha_fwd_mxfp4
+    test_ck_tile_gdpa_fwd
     test_ck_tile_streamk_extended
     test_ck_tile_streamk_gfx1250_wmma
     test_ck_tile_streamk_gfx1250_wmma_legacy
     test_ck_tile_streamk_pc_gfx1250_wmma
+    test_ck_tile_streamk_pc_gfx1250_wmma_smoke
     test_amdgcn_mma_layout_gfx1250
     test_gemm_multiply_multiply_wmma
     test_gemm_multiply_multiply_wp_fp8
@@ -411,6 +419,8 @@ add_subdirectory(device_memory)
 if(SUPPORTED_GPU_TARGETS MATCHES "gfx11|gfx12")
     add_subdirectory(wmma_op)
 endif()
+# Ungated: compile-only, it picks its own gfx125 targets.
+add_subdirectory(wmma_f8_16x16x128_gfx125)
 if(SUPPORTED_GPU_TARGETS MATCHES "gfx942|gfx950") # smfmac needs ROCm6.2
     add_subdirectory(smfmac_op)
 endif()

@@ -48,6 +48,19 @@ def runFmhaPythonBuildCheck(String arch) {
         }
     }
 }
+// The same for the GDPA Python bindings (example/ck_tile/58_gdpa).
+def runGdpaPythonBuildCheck(String arch) {
+    ck.checkoutComposableKernel()
+    def image = docker.image(params.fmha_python_base_docker)
+    withDockerRegistry([credentialsId: "ck_docker_cred", url: ""]) {
+        image.pull()
+    }
+    image.inside() {
+        timeout(time: 2, unit: 'HOURS') {
+            sh "GPU_ARCHS=${arch} projects/composablekernel/example/ck_tile/58_gdpa/script/check_python_build.sh"
+        }
+    }
+}
 def showCompilerInfo(boolean deferBinaryInfo = false, String dockerImage = "") {
     def image = dockerImage ?: ck.getDockerImageName()
     def requestedVersion = params.COMPILER_VERSION ?: "ROCm ${params.ROCMVERSION} release"
@@ -104,10 +117,10 @@ def showCompilerInfo(boolean deferBinaryInfo = false, String dockerImage = "") {
 
 
 //launch develop branch daily jobs
-CRON_SETTINGS = BRANCH_NAME == "develop" ? '''0 23 * * * % RUN_FULL_QA=true;RUN_CK_TILE_FMHA_TESTS=true;RUN_PERFORMANCE_TESTS=true;FORCE_CI=true
+CRON_SETTINGS = BRANCH_NAME == "develop" ? '''0 23 * * * % RUN_FULL_QA=true;RUN_CK_TILE_FMHA_TESTS=true;RUN_CK_TILE_GDPA_TESTS=true;RUN_PERFORMANCE_TESTS=true;FORCE_CI=true
                                               0 21 * * * % RUN_GROUPED_CONV_LARGE_CASES_TESTS=true;hipTensor_test=true;BUILD_GFX101=false;BUILD_GFX908=false;BUILD_GFX942=true;BUILD_GFX950=true;RUN_PERFORMANCE_TESTS=true;RUN_ALL_UNIT_TESTS=true;FORCE_CI=true;BUILD_PACKAGES=true
                                               0 17 * * * % BUILD_DOCKER=true;COMPILER_VERSION=therock;USE_SCCACHE=false;NINJA_BUILD_TRACE=true;RUN_ALL_UNIT_TESTS=true;FORCE_CI=true
-                                              0 15 * * * % RUN_FULL_QA=true;RUN_CK_TILE_FMHA_TESTS=true;RUN_PERFORMANCE_TESTS=true;BUILD_DOCKER=true;COMPILER_VERSION=amd-staging;BUILD_COMPILER=/llvm-project/build/bin/clang++;USE_SCCACHE=false;NINJA_BUILD_TRACE=true;RUN_ALL_UNIT_TESTS=true;FORCE_CI=true
+                                              0 15 * * * % RUN_FULL_QA=true;RUN_CK_TILE_FMHA_TESTS=true;RUN_CK_TILE_GDPA_TESTS=true;RUN_PERFORMANCE_TESTS=true;BUILD_DOCKER=true;COMPILER_VERSION=amd-staging;USE_SCCACHE=false;NINJA_BUILD_TRACE=true;RUN_ALL_UNIT_TESTS=true;FORCE_CI=true
                                               0 13 * * * % BUILD_INSTANCES_ONLY=true;USE_SCCACHE=false;NINJA_BUILD_TRACE=true;FORCE_CI=true
                                               0 11 * * * % RUN_FULL_CONV_TILE_TESTS=true;RUN_AITER_TESTS=true;RUN_FA_TESTS=false;USE_SCCACHE=false;RUN_PERFORMANCE_TESTS=false;FORCE_CI=true
                                               0 22 * * * % RUN_FULL_QA=true;DISABLE_DL_KERNELS=true;RUN_DISPATCHER_PERF_TESTS=true;RUN_DISPATCHER_CORRECTNESS_TESTS=true;RUN_PERFORMANCE_TESTS=true;RUN_ALL_UNIT_TESTS=true;FORCE_CI=true''' : ""
@@ -194,6 +207,10 @@ pipeline {
             name: "RUN_CK_TILE_FMHA_TESTS",
             defaultValue: false,
             description: "Run the ck_tile FMHA tests (default: OFF)")
+        booleanParam(
+            name: "RUN_CK_TILE_GDPA_TESTS",
+            defaultValue: false,
+            description: "Run the ck_tile GDPA tests on gfx1250 (default: OFF)")
         booleanParam(
             name: "BUILD_INSTANCES_ONLY",
             defaultValue: false,
@@ -310,10 +327,18 @@ pipeline {
             name: "BUILD_FMHA_PYTHON",
             defaultValue: true,
             description: "Compile the FMHA Python bindings with a few kernels, without a GPU (default: ON)")
+        booleanParam(
+            name: "RUN_GDPA_PYTHON_TESTS",
+            defaultValue: false,
+            description: "Manually run GDPA Python tests on a physical gfx1250 GPU (default: OFF)")
+        booleanParam(
+            name: "BUILD_GDPA_PYTHON",
+            defaultValue: true,
+            description: "Compile the GDPA Python bindings with one kernel, without a GPU (default: ON)")
         string(
             name: 'fmha_python_base_docker',
             defaultValue: 'rocm/pytorch:rocm10.1.0_ubuntu24.04_py3.12_pytorch_release_2.14.0',
-            description: 'Specify which ROCm PyTorch image to use for FMHA Python builds and tests')
+            description: 'Specify which ROCm PyTorch image to use for FMHA and GDPA Python builds and tests')
         booleanParam(
             name: "RUN_DISPATCHER_CORRECTNESS_TESTS",
             defaultValue: false,
@@ -355,10 +380,12 @@ pipeline {
                         // a docs- or Markdown-only change skips CI but can still
                         // add a path that breaks the Windows checkout.
                         ck.runPathLengthCheck()
-                        env.SHOULD_RUN_CI = String.valueOf(params.FORCE_CI.toBoolean() || params.RUN_FMHA_PYTHON_TESTS.toBoolean() || ck.shouldRunCICheck())
+                        env.SHOULD_RUN_CI = String.valueOf(params.FORCE_CI.toBoolean() || params.RUN_FMHA_PYTHON_TESTS.toBoolean() || params.RUN_GDPA_PYTHON_TESTS.toBoolean() || ck.shouldRunCICheck())
                         echo "SHOULD_RUN_CI: ${env.SHOULD_RUN_CI}"
                         env.SHOULD_RUN_FMHA_PYTHON_TESTS = String.valueOf(params.RUN_FMHA_PYTHON_TESTS.toBoolean())
                         echo "SHOULD_RUN_FMHA_PYTHON_TESTS: ${env.SHOULD_RUN_FMHA_PYTHON_TESTS}"
+                        env.SHOULD_RUN_GDPA_PYTHON_TESTS = String.valueOf(params.RUN_GDPA_PYTHON_TESTS.toBoolean())
+                        echo "SHOULD_RUN_GDPA_PYTHON_TESTS: ${env.SHOULD_RUN_GDPA_PYTHON_TESTS}"
                         env.BUILD_GFX103 = String.valueOf(env.BRANCH_NAME == 'develop' || params.BUILD_GFX103.toBoolean())
                         echo "BUILD_GFX103: ${env.BUILD_GFX103}"
                         env.BUILD_GFX908 = String.valueOf(env.BRANCH_NAME == 'develop' || params.BUILD_GFX908.toBoolean())
@@ -515,6 +542,23 @@ pipeline {
                     loadCk()
                     ck.runOnHealthyNode(rocmnode("gfx1250")) {
                         ck.runFmhaPythonTests("gfx1250")
+                        cleanWs()
+                    }
+                }
+            }
+        }
+        stage("Run GDPA Python Tests on gfx1250")
+        {
+            when {
+                beforeAgent true
+                expression { env.SHOULD_RUN_GDPA_PYTHON_TESTS.toBoolean() }
+            }
+            agent none
+            steps{
+                script {
+                    loadCk()
+                    ck.runOnHealthyNode(rocmnode("gfx1250")) {
+                        ck.runGdpaPythonTests("gfx1250")
                         cleanWs()
                     }
                 }
@@ -717,6 +761,34 @@ pipeline {
                             ck.runOnHealthyNode(rocmnode("gfx1201")) {
                                 deleteDir()
                                 ck.buildAndTest(setup_args: "NO_CK_BUILD", build_type: 'Release', execute_cmd: ck.build_and_run_fmha("gfx1201"))
+                                cleanWs()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        stage("Run CK_TILE_GDPA Tests")
+        {
+            when {
+                beforeAgent true
+                expression { env.SHOULD_RUN_CI.toBoolean() }
+            }
+            parallel
+            {
+                stage("Run CK_TILE_GDPA Tests on gfx1250")
+                {
+                    when {
+                        beforeAgent true
+                        expression { params.RUN_CK_TILE_GDPA_TESTS.toBoolean() }
+                    }
+                    agent none
+                    steps{
+                        script {
+                            loadCk()
+                            ck.runOnHealthyNode(rocmnode("gfx1250")) {
+                                deleteDir()
+                                ck.buildAndTest(setup_args: "NO_CK_BUILD", build_type: 'Release', execute_cmd: ck.build_and_run_gdpa("gfx1250"))
                                 cleanWs()
                             }
                         }
@@ -928,6 +1000,24 @@ pipeline {
                             ck.runOnHealthyNode(rocmnode("nogpu")) {
                                 deleteDir()
                                 runFmhaPythonBuildCheck("gfx1250")
+                                cleanWs()
+                            }
+                        }
+                    }
+                }
+                stage("Build GDPA Python API for gfx1250")
+                {
+                    when {
+                        beforeAgent true
+                        expression { params.BUILD_GDPA_PYTHON.toBoolean() && !params.BUILD_INSTANCES_ONLY.toBoolean() }
+                    }
+                    agent none
+                    steps{
+                        script {
+                            loadCk()
+                            ck.runOnHealthyNode(rocmnode("nogpu")) {
+                                deleteDir()
+                                runGdpaPythonBuildCheck("gfx1250")
                                 cleanWs()
                             }
                         }

@@ -4,7 +4,7 @@
 #pragma once
 
 #include "ck_tile/core.hpp"
-#include "ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_policy.hpp"
+#include "ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_pingpong_base_policy.hpp"
 
 namespace ck_tile {
 
@@ -166,9 +166,9 @@ struct QrTdmPingPongLdsArenaLayout
         sizeof(typename Problem::VDataType);
 
     static constexpr index_t kSBytes =
-        BlockFmhaPipelineQRKSVSTdmDefaultPolicy::template GetSmemSizeS<Problem>();
+        BlockFmhaPipelineQRKSVSTdmPingPongBasePolicy::template GetSmemSizeS<Problem>();
     static constexpr index_t kSAlignment =
-        BlockFmhaPipelineQRKSVSTdmDefaultPolicy::template GetSmemNPackS<Problem>() *
+        BlockFmhaPipelineQRKSVSTdmPingPongBasePolicy::template GetSmemNPackS<Problem>() *
         sizeof(typename Problem::SaccDataType);
 
     // K1 starts on a whole padding interval, so the TDM writer's padding phase is the
@@ -186,7 +186,7 @@ struct QrTdmPingPongLdsArenaLayout
     static constexpr index_t kV0Offset =
         integer_least_multiple(kSOffset + kSBytes, kRegionAlignment);
     static constexpr index_t kRandValBytes =
-        qr_tdm_randval_lds_bytes<Problem, BlockFmhaPipelineQRKSVSTdmDefaultPolicy>();
+        qr_tdm_randval_lds_bytes<Problem, BlockFmhaPipelineQRKSVSTdmPingPongBasePolicy>();
     // at least two resident blocks per WGP: the main loop relies on another block's
     // gemms to cover its softmax
     static constexpr index_t kArenaBudget = 160 * 1024;
@@ -259,10 +259,12 @@ struct QrTdmPingPongPersistentLdsArenaLayout
 // qr_tdm_pingpong: the qr_tdm policy with whole-tile K staged in two buffers (one on the
 // short-query tiles), one or two V buffers (is_qr_tdm_pingpong_double_v_v), and Q aliasing
 // V: from the last V buffer on, or from V0 where kQOnBothV (see QrTdmPingPongLdsArenaLayout).
-struct BlockFmhaPipelineQRKSVSTdmPingPongPolicy : BlockFmhaPipelineQRKSVSTdmDefaultPolicy
+struct BlockFmhaPipelineQRKSVSTdmPingPongPolicy : BlockFmhaPipelineQRKSVSTdmPingPongBasePolicy
 {
-    // an fp8 P takes a fixed scale (kPExp2Offset), no scaled gemm1
-    static constexpr bool kQuantizesPItself = true;
+    // the persistent option (BlockFmhaPipelineQRKSVSTdmPingPongPersistentPolicy) and its
+    // rounds of workgroups a slot: off
+    static constexpr bool kPersistent = false;
+    static constexpr index_t kRounds  = 1;
 
     template <typename Problem>
     using LdsPaddingConfigQ = typename detail::QrTdmPingPongPadding<Problem>::Q;
@@ -369,6 +371,18 @@ struct BlockFmhaPipelineQRKSVSTdmPingPongPolicy : BlockFmhaPipelineQRKSVSTdmDefa
 struct BlockFmhaPipelineQRKSVSTdmPingPongClusterPolicy : BlockFmhaPipelineQRKSVSTdmPingPongPolicy
 {
     static constexpr index_t kQTileCluster = 4;
+};
+
+// GQA's query heads of a KV head launched in clusters of kHeadCluster along grid x (the heads):
+// a cluster's workgroups take the same query tile of heads that share a KV head, so they walk
+// the same key tiles under any mask, and each K / V transfer goes to all of them at once (TDM
+// workgroup_mask, up to 16 workgroups): the keys are read once for the cluster. nhead_q /
+// nhead_k is a multiple of kHeadCluster (FmhaFwdKernel::IsSupportedArgument).
+template <index_t kHeadCluster_>
+struct BlockFmhaPipelineQRKSVSTdmPingPongHeadClusterPolicy
+    : BlockFmhaPipelineQRKSVSTdmPingPongPolicy
+{
+    static constexpr index_t kHeadCluster = kHeadCluster_;
 };
 
 // qr_tdm_pingpong, persistent: FmhaFwdKernel runs a workgroup's items (a batch's query tile of up

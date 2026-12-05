@@ -14,6 +14,7 @@
 #include "quant.hpp"
 #include "rotary.hpp"
 
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -372,6 +373,10 @@ struct fmha_fwd_args
     // kernel with K and V resident is the fast one for batches of up to its LDS's keys; a longer
     // batch it stages a chunk at a time, so a wrong hint costs time only).
     ck_tile::index_t max_seqlen_k = 0;
+    // Optional fp32 per-row max logits: the max of scale_s * q.k over the unmasked keys, excluding
+    // the sink; -inf for fully masked rows. Same layout and strides as lse_ptr. Setting it selects
+    // the instances that store them (kStoreMaxLogits); fmha_fwd returns -1 if none matches.
+    void* max_logits_ptr = nullptr;
 };
 
 struct fmha_fwd_pagedkv_args
@@ -913,19 +918,35 @@ auto fmha_fwd_create_kargs_and_grids(fmha_fwd_args args)
                                              args.head_start);
         }
     }();
+    if constexpr(FmhaKernel::kStoreMaxLogits)
+    {
+        kargs.max_logits_ptr = args.max_logits_ptr;
+    }
+    else if(args.max_logits_ptr != nullptr)
+    {
+        throw std::runtime_error(
+            "fmha_fwd: max_logits_ptr is not supported by this kernel instance");
+    }
 
     if constexpr(FmhaKernel::kStoreLSE)
         kargs.lse_log2 = args.lse_log2;
     if constexpr(FmhaKernel::kIsGroupMode)
     {
-        kargs.broadcast_q     = args.broadcast_q;
-        kargs.uniform_seqlens = args.uniform_seqlens;
-        kargs.num_batch       = args.batch;
+        kargs.broadcast_q = args.broadcast_q;
+        if constexpr(FmhaKernel::kHasPingPongGroupKargs)
+        {
+            kargs.uniform_seqlens = args.uniform_seqlens;
+            kargs.num_batch       = args.batch;
+        }
         if(args.broadcast_q)
             kargs.seqlen_q = args.max_seqlen_q; // the Q block's rows
-        dim3 grids = FmhaKernel::GridSize(
-            args.batch, args.nhead_q, args.max_seqlen_q, args.hdim_v, args.seqlen_k_ptr != nullptr,
-            args.seqlen_k / ck_tile::max(args.batch, 1), args.uniform_seqlens);
+        dim3 grids = FmhaKernel::GridSize(args.batch,
+                                          args.nhead_q,
+                                          args.max_seqlen_q,
+                                          args.hdim_v,
+                                          args.seqlen_k_ptr != nullptr,
+                                          args.seqlen_k / ck_tile::max(args.batch, 1),
+                                          args.uniform_seqlens);
         return ck_tile::make_tuple(kargs, grids);
     }
     else if constexpr(FmhaKernel::kMergeNumHeadGroupsSeqLenQ)
@@ -986,6 +1007,10 @@ inline bool fmha_fwd_can_merge_head_groups(const fmha_fwd_args& a,
 template <typename FmhaKernel>
 auto fmha_fwd_v3_create_kargs_and_grids(fmha_fwd_args args)
 {
+    if(args.max_logits_ptr != nullptr)
+    {
+        throw std::runtime_error("fmha_fwd: the v3 pipeline does not support max logits");
+    }
     /// NOTICE: This was borrowed from Aiter. Make sure the selected remap_opt setting truly
     /// maximizes the kernel's performance.
     int remap_opt = 2;
@@ -1376,10 +1401,23 @@ auto fmha_fwd_splitkv_pingpong_create_kargs_and_grids(fmha_fwd_splitkv_args args
     f.batch_stride_v_descale     = args.batch_stride_v_descale;
     f.block_scale_size_q         = args.block_scale_size_q;
     f.block_scale_size_kv        = args.block_scale_size_kv;
-    auto [kargs, grids]          = fmha_fwd_create_kargs_and_grids<Kernel>(f);
-    kargs.num_splits             = args.num_splits;
-    kargs.split_stride_o         = args.split_stride_o_acc;
-    kargs.split_stride_lse       = args.split_stride_lse_acc;
+    // A no-mask call on qr_tdm_pingpong's masking kernel (its padded instances take every
+    // mask, qr_tdm_pingpong_any_mask): an unbounded window from the bottom right, whatever
+    // window the call left, which ALiBi then takes from the bottom right as the no-mask
+    // kernels do (no mask itself would read as AlibiMode::VERTICAL)
+    if constexpr(Kernel::FmhaMask::IsMasking)
+    {
+        if(args.mask_type == static_cast<ck_tile::index_t>(mask_enum::no_mask))
+        {
+            f.window_size_left  = -1;
+            f.window_size_right = -1;
+            f.mask_type         = static_cast<ck_tile::index_t>(mask_enum::mask_bottom_right);
+        }
+    }
+    auto [kargs, grids]    = fmha_fwd_create_kargs_and_grids<Kernel>(f);
+    kargs.num_splits       = args.num_splits;
+    kargs.split_stride_o   = args.split_stride_o_acc;
+    kargs.split_stride_lse = args.split_stride_lse_acc;
     grids.x *= args.num_splits;
     return ck_tile::make_tuple(kargs, grids);
 }
@@ -1645,9 +1683,8 @@ template <ck_tile::index_t HDim_,
           bool kSkipMinSeqlenQ_ = false,
           bool kHasSink_        = false,
           int kOccupancy_       = -1,
-          ck_tile::BlockAttentionActivationEnum Activation_ =
-              ck_tile::BlockAttentionActivationEnum::SOFTMAX,
-          bool kPackGqa_ = false>
+          bool kStoreMaxLogits_ = false,
+          bool kPackGqa_        = false>
 struct fmha_fwd_traits_
 {
     static constexpr ck_tile::index_t HDim           = HDim_;
@@ -1674,13 +1711,13 @@ struct fmha_fwd_traits_
     static constexpr bool kUseTrLoad                 = kUseTrLoad_;
     static constexpr bool kSkipMinSeqlenQ            = kSkipMinSeqlenQ_;
     static constexpr bool kHasSink                   = kHasSink_;
+    static constexpr bool kStoreMaxLogits            = kStoreMaxLogits_;
     // Purely a policy hint (currently maps to make_kernel<kBlockPerCu>). Kept
     // as a non-defaulted-away metadata field so tiles sharing all other
     // traits but different occupancy still produce DISTINCT instantiations of
     // `fmha_fwd_<traits, arch>`, avoiding `ld: multiple definition` when
     // multiple such tiles are linked into a single shared object.
     static constexpr int kOccupancy  = kOccupancy_;
-    static constexpr auto Activation = Activation_;
     // Query heads sharing a KV head are packed into the tile's query rows.
     static constexpr bool kPackGqa = kPackGqa_;
 };

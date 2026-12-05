@@ -784,7 +784,7 @@ constexpr bool validate_pingpong_layout()
 }
 
 // The 16-row short-query tile spends its warps on N, so S goes through LDS: a region
-// between K1 and V, with the same row padding and K buffers.
+// between K and V, with the same row padding. It holds one K buffer (kSingleK).
 template <typename DataType>
 constexpr bool validate_short_query_pingpong_layout()
 {
@@ -797,12 +797,14 @@ constexpr bool validate_short_query_pingpong_layout()
     static_assert(std::is_same_v<Policy::LdsPaddingConfigK<Problem>, QKPad>);
     static_assert(std::is_same_v<Policy::LdsPaddingConfigV<Problem>, VPad>);
     static_assert(Layout::kSBytes > 0);
-    static_assert(Layout::kK0Offset == 0 && Layout::kK1Offset == 17408);
-    static_assert(Layout::kSOffset == 34800);
-    static_assert(Layout::kV0Offset == 39168 && Layout::kQOffset == Layout::kV0Offset);
-    static_assert(Layout::kArenaBytes == 57600);
-    // the short-query tile spends its gemm_1 warps on N, so it keeps the per-tile row max
-    static_assert(!Pipeline::kGemm1WarpsOnM && !Pipeline::kRowMaxBySum);
+    static_assert(Layout::kSingleK);
+    static_assert(Layout::kK0Offset == 0 && Layout::kK1Offset == Layout::kK0Offset);
+    static_assert(Layout::kSOffset == 17392);
+    static_assert(Layout::kV0Offset == 21760 && Layout::kQOffset == Layout::kV0Offset);
+    static_assert(Layout::kArenaBytes == 40192);
+    // the short-query tile spends its warps on N: S goes through LDS (kExchangeS), and it
+    // keeps the per-tile row max
+    static_assert(Pipeline::kExchangeS && !Pipeline::kRowMaxBySum);
     static_assert(Pipeline::GetSmemSize() == Layout::kArenaBytes);
     return true;
 }

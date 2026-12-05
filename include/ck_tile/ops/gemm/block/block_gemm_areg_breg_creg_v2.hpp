@@ -9,6 +9,19 @@
 namespace ck_tile {
 
 namespace detail {
+// A block gemm policy's kKeepBFragments (0 where it has none).
+template <typename Policy, typename = void>
+struct block_gemm_keep_b_fragments : std::integral_constant<index_t, 0>
+{
+};
+template <typename Policy>
+struct block_gemm_keep_b_fragments<Policy, std::void_t<decltype(Policy::kKeepBFragments)>>
+    : std::integral_constant<index_t, Policy::kKeepBFragments>
+{
+};
+template <typename Policy>
+inline constexpr index_t block_gemm_keep_b_fragments_v = block_gemm_keep_b_fragments<Policy>::value;
+
 // optional policy layouts of BlockGemmARegBRegCRegV2 (BlockGemmARegBRegCRegV2CustomPolicy)
 template <typename Policy, typename = void>
 struct block_gemm_v2_k_warps
@@ -65,10 +78,16 @@ struct BlockGemmARegBRegCRegV2
         static constexpr index_t MIterPerWarp = MPerBlock / (MWarp * WarpGemm::kM);
         static constexpr index_t NIterPerWarp = NPerBlock / (NWarp * WarpGemm::kN);
         static constexpr index_t KIterPerWarp = KPerBlock / (KWarp * WarpGemm::kK);
-        // the block's warps past MWarp * NWarp * KWarp repeat the gemm (replicas, outermost)
-        static constexpr index_t RWarp = kBlockSize / get_warp_size() / (MWarp * NWarp * KWarp);
+        // the block's warps past MWarp * NWarp * KWarp repeat the gemm (replicas, outermost).
+        // A device translation unit's host pass takes the host's warp size, which need not
+        // give the block as many warps (wave32 targets): it has no replicas, and only the
+        // device pass checks the count.
+        static constexpr index_t RWarp =
+            max(index_t{1}, kBlockSize / get_warp_size() / (MWarp * NWarp * KWarp));
+#if defined(__HIP_DEVICE_COMPILE__)
         static_assert(RWarp * MWarp * NWarp * KWarp * get_warp_size() == kBlockSize,
                       "the block's warps are whole replicas of the gemm's");
+#endif
 
         static constexpr auto BlockGemmLoopOrder = Policy::BlockGemmLoopOrder;
 
@@ -355,6 +374,26 @@ struct BlockGemmARegBRegCRegV2
         // hot loop:
         if constexpr(BlockGemmLoopOrder == GemmLoopOrder::KMN)
         {
+            // Policy::kKeepBFragments: the B fragments of the last WMMAs, kept alive by an
+            // empty use of their registers ahead of the next WMMA (one 32-bit operand a dword)
+            constexpr index_t kKeepB = detail::block_gemm_keep_b_fragments_v<Policy>;
+            [[maybe_unused]] BWarpTensor keep_b[kKeepB > 0 ? kKeepB : 1];
+            [[maybe_unused]] const auto keep_alive = [](const BWarpTensor& t) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                const auto& buffer        = t.get_thread_buffer();
+                constexpr index_t kDwords = sizeof(buffer) / 4;
+                using Dwords              = ext_vector_t<float, kDwords>;
+                const Dwords dwords       = bit_cast<Dwords>(buffer);
+#pragma unroll
+                for(index_t i = 0; i < kDwords; ++i)
+                {
+                    const float dword = dwords[i];
+                    asm volatile("" : : "v"(dword));
+                }
+#else
+                ignore = t;
+#endif
+            };
             static_ford<sequence<KIterPerWarp, MIterPerWarp>>{}([&](auto km) {
                 constexpr auto kIter = number<km[number<0>{}]>{};
                 constexpr auto mIter = number<km[number<1>{}]>{};
@@ -376,6 +415,13 @@ struct BlockGemmARegBRegCRegV2
                         merge_sequences(sequence<mIter, nIter>{}, c_warp_y_index_zeros),
                         merge_sequences(sequence<1, 1>{}, c_warp_y_lengths));
 
+                    if constexpr(kKeepB > 0)
+                    {
+                        constexpr index_t w = (kIter * MIterPerWarp + mIter) * NIterPerWarp + nIter;
+                        static_for<0, (w < kKeepB ? w : kKeepB), 1>{}(
+                            [&](auto i) { keep_alive(keep_b[i]); });
+                    }
+
                     // warp GEMM
                     if constexpr(kScaled)
                     {
@@ -388,6 +434,17 @@ struct BlockGemmARegBRegCRegV2
                     else
                     {
                         WarpGemm{}(c_warp_tensor, a_warp_tensor, b_warp_tensor);
+                    }
+
+                    if constexpr(kKeepB > 0)
+                    {
+                        constexpr index_t w = (kIter * MIterPerWarp + mIter) * NIterPerWarp + nIter;
+                        constexpr index_t kOlder = w < kKeepB - 1 ? w : kKeepB - 1;
+                        static_for<0, kOlder, 1>{}([&](auto i) {
+                            constexpr index_t j = kOlder - i;
+                            keep_b[j]           = keep_b[j - 1];
+                        });
+                        keep_b[0] = b_warp_tensor;
                     }
 
                     // write C warp tensor into C block tensor

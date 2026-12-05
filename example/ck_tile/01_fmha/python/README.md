@@ -38,8 +38,8 @@ Keep `python/build/` to reuse compiled objects, or set `CK_TILE_FMHA_BUILD_DIR`
 to relocate the cache. Editable installs pick up Python edits immediately;
 restart Python after rebuilding a loaded native extension.
 
-An inference-only build compiles the forward kernels without dropout and no backward ones (`fmha_infer`,
-GDPA and the forward of `fmha_func`/`fmha_varlen_func` without dropout; the rest raise
+An inference-only build compiles the forward kernels without dropout and no backward ones (`fmha_infer`
+and the forward of `fmha_func`/`fmha_varlen_func` without dropout; the rest raise
 `NotImplementedError`):
 
 ```bash
@@ -138,26 +138,6 @@ torch.cuda.synchronize()
   `b * q.shape[0]` onward of `batch_size * q.shape[0]`. `cu_seqlens_q` only gives the batch
   size; its values are not read.
 
-## Generalized dot-product attention
-
-`gdpa_func`, `gdpa_varlen_func` and `gdpa_infer` are the GDPA counterparts of `fmha_func`,
-`fmha_varlen_func` and `fmha_infer`: `out = act(scale * q @ k.T) @ v` per batch and head, with no
-softmax, no normalization and no LSE (gfx1250, forward only):
-
-```python
-from ck_tile_fmha import gdpa_func, gdpa_infer, gdpa_varlen_func
-
-out = gdpa_varlen_func(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k)  # jagged
-out = gdpa_func(q, k, v)  # [batch, seqlen, nheads, d]
-out = gdpa_infer(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k)  # either layout
-```
-
-`act` is `fast_gelu`, GELU with the tanh approximation; `P` is rounded to `q`'s dtype before the
-second GEMM. `scale` defaults to 1.0, not `1 / sqrt(d)`. The kernels are specialized to TCX's
-calls: head dim 128, FP16/BF16, group mode (`gdpa_func` runs the batch as equal-length groups);
-no mask, ALiBi, dropout, paged KV or FP8. They run on `qr_tdm_gdpa_qloop`, several query tiles per
-workgroup. `fmha_varlen_gdpa_func` is the earlier name of `gdpa_varlen_func`.
-
 ## Unsupported arguments
 
 Valid arguments that no kernel of the build serves on the GPU at hand (a dtype, head dim, mask,
@@ -234,7 +214,6 @@ must be positive powers of two** (E8M0); Q/K descales may be general FP32 values
 | `tests/test_kvcache.py` | Cache updates, decode, rotary embeddings, cache indexing |
 | `tests/test_interface.py` | Validation, native compatibility, fake tensors, `torch.compile` |
 | `tests/test_infer.py` | `fmha_infer`: layouts, masks, bias, LSE, shared KV, validation, `torch.compile` |
-| `tests/test_gdpa.py` | GDPA (`gdpa_func`, `gdpa_varlen_func`, `gdpa_infer`, gfx1250) |
 | `tests/test_fwd_options.py` | `broadcast_q` and `lse_log2` |
 
 FP8 tests compare against `fmha_func` using dequantized inputs cast to BF16;
