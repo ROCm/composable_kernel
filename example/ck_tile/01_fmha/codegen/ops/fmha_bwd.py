@@ -1273,6 +1273,9 @@ def get_bwd_blobs(
                 cond &= bias in ["no", "alibi"]
                 cond &= dropout in ["no", "dropout_wg32", "dropout_wg16"]
                 cond &= dpad == dvpad
+                # FlashAttention requires head_size % 8 == 0, so the dpad == 8
+                # instances always dispatch ahead of the dpad == 1 fallback.
+                cond &= dpad != 1
                 if not cond:
                     continue
             elif receipt == 3:

@@ -1126,6 +1126,12 @@ def get_fwd_splitkv_blobs(
                     cond &= pipeline.F_logits == "f"
                     cond &= pipeline.F_squant == "f"
                     cond &= pipeline.F_sink == "f"
+                    # mha_varlen_fwd only takes the splitkv path for paged KV;
+                    # non-paged varlen goes through fmha_fwd instead.
+                    cond &= not (mode == "group" and pipeline.F_pagedkv == "f")
+                    # mha_fwd_kvcache always passes seqlen_k_ptr, and the
+                    # skpad == "f" instances only dispatch when it is null.
+                    cond &= not (mode == "batch" and pipeline.F_skpad == "f")
                     if not cond:
                         continue
                 # PyTorch integration
@@ -1213,8 +1219,15 @@ def get_fwd_splitkv_combine_blobs(
                 if optdim_list != [-1]:
                     if hdim not in optdim_list:
                         continue
+                # Flash attention integration
+                if receipt == 2:
+                    # The dispatcher reuses the main kernel's spad/dvpad for the
+                    # combine kernel, and no main kernel has spad == "f" with
+                    # dvpad == "t", so that combine variant is never referenced.
+                    if pipeline.F_spad == "f" and pipeline.F_dvpad == "t":
+                        continue
                 # CK Tile Python API. The shared dispatcher references both LSE variants.
-                if receipt == 5:
+                elif receipt == 5:
                     cond = dtype in ["fp16", "bf16"] and hdim <= 256
                     cond &= pipeline.F_squant == "f"
                     if not cond:
