@@ -226,6 +226,11 @@ struct BlockGemmARegBSmemTrLoadCRegGroupPrefetchSliceGemmKFullGemmNWithPrologueH
         // prologue: the first kPrefetchDepth steps, back to back
         static_for<0, kPrefetchDepth, 1>{}([&](auto i_step) { load_step(i_step); });
 
+        // Give the prologue loads their own DS sched group. sched_barrier does not split the
+        // scheduling region, so without this the prologue loads fill group 0's DS slot and every
+        // group's loads end up right before their own WMMAs (no effective prefetch).
+        __builtin_amdgcn_sched_group_barrier(0x100, kPrefetchDepth * kDsPerStep, 0);
+
         __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
                                        LLVMSchedGroupMask::TRANS);
         prologue_hook();
@@ -479,6 +484,11 @@ struct BlockGemmARegBSmemCRegGroupPrefetchFullGemmKSliceGemmNWithPrologueHook
 
         static_for<0, kPrefetchDepth, 1>{}([&](auto i_step) { load_step(i_step); });
 
+        // Give the prologue loads their own DS sched group. sched_barrier does not split the
+        // scheduling region, so without this the prologue loads fill group 0's DS slot and every
+        // group's loads end up right before their own WMMAs (no effective prefetch).
+        __builtin_amdgcn_sched_group_barrier(0x100, kPrefetchDepth * kDsPerStep, 0);
+
         __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
                                        LLVMSchedGroupMask::TRANS);
         prologue_hook();
@@ -700,6 +710,11 @@ struct BlockGemmASmemBRegCRegGroupPrefetchFullGemmKSliceGemmMWithPrologueHook
 
         // prologue: the first kPrefetchDepth steps, back to back
         static_for<0, kPrefetchDepth, 1>{}([&](auto i_step) { load_step(i_step); });
+
+        // Give the prologue loads their own DS sched group. sched_barrier does not split the
+        // scheduling region, so without this the prologue loads fill group 0's DS slot and every
+        // group's loads end up right before their own WMMAs (no effective prefetch).
+        __builtin_amdgcn_sched_group_barrier(0x100, kPrefetchDepth * kDsPerStep, 0);
 
         __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
                                        LLVMSchedGroupMask::TRANS);
