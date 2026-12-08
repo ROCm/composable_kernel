@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "example/ck_tile/01_fmha/fmha_fwd.hpp"
+#include "example/ck_tile/01_fmha/fmha_fwd_head_grouping.hpp"
 #include "example/ck_tile/01_fmha/fmha_fwd_runner.hpp"
 
 #include "gtest/gtest.h"
@@ -3503,6 +3504,32 @@ TEST_P(Alibi, DataTypeConfig)
                                                COMMON_ARGS);
     CHECK_RESULT(result);
 }
+
+#if CK_TILE_FMHA_ENABLE_HEAD_GROUPING
+TEST(TestCkTileFmhaFwd, AlibiHeadGroupOffset)
+{
+    constexpr int nhead = 8;
+    std::array<float, nhead> slopes{};
+    fmha_fwd_traits traits{};
+    traits.bias_type = bias_enum::alibi;
+    fmha_fwd_args args{};
+    args.bias_ptr          = slopes.data();
+    args.nhead_stride_bias = 0; // ALiBi still has one FP32 slope per head.
+
+    std::vector<const void*> seen;
+    const auto record_bias = [&](const auto&, const auto& group_args, const auto&) {
+        seen.push_back(group_args.bias_ptr);
+        return 0.0f;
+    };
+    using ck_tile::bf16_t;
+    fmha_fwd_head_grouping::
+        run_fwd_head_grouped<bf16_t, bf16_t, bf16_t, bf16_t, bf16_t, float, uint8_t>(
+            stream_config, traits, args, nhead, nhead, /*group_size_q=*/2, false, record_bias);
+
+    const std::vector<const void*> expected{&slopes[0], &slopes[2], &slopes[4], &slopes[6]};
+    EXPECT_EQ(seen, expected);
+}
+#endif
 
 class Dropout : public TestWithParam<std::tuple<std::tuple<int, int>,
                                                 mode_enum,
