@@ -6,10 +6,16 @@ Dispatcher bridge.
 
 Same three phases as gemm_full_benchmark.py, whose multi-GPU Phase 3 runner it
 reuses:
-  Phase 1: Expand the Tile Engine MX sweep JSON and compile every kernel to a
-           .so (parallel, no GPU)
-  Phase 2: Load problems (M, N, K shapes)
+  Phase 1: Expand the Tile Engine MX sweep JSON, with --shape-specialize fit the
+           configs whose pipeline has shape traits to each problem's shape, and
+           compile every kernel to a .so (parallel, no GPU)
+  Phase 2: Load problems (M, N, K shapes; read in Phase 1 when fitting)
   Phase 3: Benchmark via subprocess isolation across all visible GPUs
+
+A sweep JSON's "tuning_config" (comp_tdm_scheduled's knobs and shape traits) is
+built as configured, and every kernel runs on every problem. A
+"pipeline_tuning_config" ({pipeline: section}, no shape traits) is fitted per
+problem and needs --shape-specialize, which a tuning_config sweep cannot take.
 
 The sweep JSON is the one the Old-TE mx_gemm CMake build reads
 (mx_gemm/configs/, tile_config/trait_config schema). The kernel list comes from
@@ -40,6 +46,12 @@ _CONFIG_DIR = _THIS_DIR / "mx_gemm" / "configs"
 
 import gemm_full_benchmark as gfb  # noqa: E402  (also sets up sys.path)
 from dispatcher_common import normalize_arch  # noqa: E402
+from mx_gemm_shape_fit import (  # noqa: E402
+    has_shape_traits,
+    specialize_configs,
+    sweep_shape_keys,
+    sweep_tuning_format,
+)
 from mx_gemm_utils import (  # noqa: E402
     _get_arch,
     expand_mx_sweep,
@@ -56,6 +68,43 @@ def resolve_configs(configs, arch):
         names = (f"bridge_ci_config_{arch}.json", "default_ci_config.json")
         return [next(_CONFIG_DIR / n for n in names if (_CONFIG_DIR / n).exists())]
     return [Path(c) if Path(c).exists() else _CONFIG_DIR / c for c in configs]
+
+
+def specialize_sweep(configs, problems):
+    """Fit the configs whose pipeline has shape traits to each problem (--shape-specialize).
+
+    Returns (build_configs, config_pairs, dropped, unrunnable): build_configs are the other
+    configs and then the fitted ones; config_pairs[i] lists the build_configs indexes that run
+    problems[i]; dropped[i] counts the configs fitting dropped for problems[i]; unrunnable
+    lists the problem indexes no config can run.
+    """
+    other = [c for c in configs if not has_shape_traits(c)]
+    fitted, shaped_pairs, dropped = specialize_configs(
+        [c for c in configs if has_shape_traits(c)], problems
+    )
+    build_configs = other + fitted
+    config_pairs = [
+        list(range(len(other))) + [len(other) + i for i in indices]
+        for indices in shaped_pairs
+    ]
+    unrunnable = [i for i, indices in enumerate(config_pairs) if not indices]
+    return build_configs, config_pairs, dropped, unrunnable
+
+
+def keep_first_kernels(build_configs, config_pairs, n):
+    """specialize_sweep's build_configs and config_pairs with only the first n kernels."""
+    return build_configs[:n], [[i for i in idx if i < n] for idx in config_pairs]
+
+
+def built_kernel_indices(configs, lib_paths, built_kernels):
+    """The built_kernels index of each config's kernel (None for a failed build)."""
+    index = {
+        gfb.built_kernel_key(cfg, lib): i for i, (cfg, lib) in enumerate(built_kernels)
+    }
+    return [
+        None if lib is None else index[gfb.built_kernel_key(cfg, lib)]
+        for cfg, lib in zip(configs, lib_paths)
+    ]
 
 
 def main():
@@ -103,14 +152,19 @@ def main():
         "--kernel-timeout", type=int, default=60, help="Per-kernel timeout (s)"
     )
     parser.add_argument(
-        "--max-kernels", type=int, default=0, help="Limit to first N kernels (0=all)"
+        "--max-kernels",
+        type=int,
+        default=0,
+        help="Limit to first N kernels (0=all); with --shape-specialize, the first N "
+        "kernels after fitting",
     )
     parser.add_argument(
         "--max-instances",
         type=int,
         default=None,
         help="Sample at most N kernels per config, like the Old-TE "
-        "MX_GEMM_MAX_INSTANCES CMake option (same Sobol/LHS sampler)",
+        "MX_GEMM_MAX_INSTANCES CMake option (same Sobol/LHS sampler); with "
+        "--shape-specialize, sampled before fitting, which can then build more or fewer",
     )
     parser.add_argument(
         "--seed", type=int, default=None, help="Sampling seed for --max-instances"
@@ -138,12 +192,42 @@ def main():
     parser.add_argument(
         "--compile-only",
         action="store_true",
-        help="Run Phase 1 only (compile all kernels, skip benchmarking)",
+        help="Run Phase 1 only (compile all kernels, skip benchmarking); with "
+        "--shape-specialize, only the kernels fitted to --problems",
+    )
+    parser.add_argument(
+        "--shape-specialize",
+        action="store_true",
+        help="Fit the shape traits of each config whose pipeline has them to each "
+        "problem, and skip the configs that cannot run it. Needs the sweep's tuning "
+        "in pipeline_tuning_config (default: run every kernel on every problem as "
+        "configured)",
     )
     args = parser.parse_args()
 
     arch = normalize_arch(args.arch) if args.arch else _get_arch()
     config_paths = resolve_configs(args.configs, arch)
+    for cfg_path in config_paths:
+        try:
+            tuning_format = sweep_tuning_format(cfg_path)
+        except ValueError as e:
+            parser.error(str(e))
+        if args.shape_specialize and tuning_format == "tuning_config":
+            parser.error(
+                f"{cfg_path}: --shape-specialize fits pipeline_tuning_config sections; "
+                "this file uses tuning_config, so convert it or drop --shape-specialize"
+            )
+        if not args.shape_specialize and tuning_format == "pipeline_tuning_config":
+            parser.error(
+                f"{cfg_path}: pipeline_tuning_config is fitted per problem; "
+                "pass --shape-specialize (or use tuning_config)"
+            )
+        keys = sweep_shape_keys(cfg_path)
+        if keys:
+            parser.error(
+                f"{cfg_path}: {', '.join(keys)} are set per problem by fitting; "
+                "remove them"
+            )
     devices = gfb.resolve_devices(args.devices)
     if not args.compile_only and not devices:
         parser.error("No GPUs detected; set --devices explicitly or use --compile-only")
@@ -168,28 +252,65 @@ def main():
                 seed=args.seed,
             )
         )
-    if args.max_kernels > 0:
+    specialize = args.shape_specialize and any(map(has_shape_traits, all_configs))
+    if args.max_kernels > 0 and not specialize:
         all_configs = all_configs[: args.max_kernels]
 
     print(f"  Expanded configs: {len(all_configs)}")
     if not all_configs:
         print(f"  ERROR: 0 configs expanded for {args.dtype} on {arch}")
         return 1
+
+    problems = None
+    build_configs = all_configs
+    dropped = []
+    if specialize:
+        problems = gfb.load_problems(args.problems, gfb.DEFAULT_VARIANT)
+        build_configs, config_pairs, dropped, unrunnable = specialize_sweep(
+            all_configs, problems
+        )
+        n_pairs = len(all_configs) * len(problems)
+        print(
+            f"  Shape-specialized: {len(all_configs)} configs x {len(problems)} problems "
+            f"= {n_pairs} (config, problem) pairs, {n_pairs - sum(dropped)} run, "
+            f"{sum(dropped)} dropped"
+        )
+        print(
+            f"  Kernels to build: {len(build_configs)} (pairs that need the same shape "
+            "traits share a kernel)"
+        )
+        if 0 < args.max_kernels < len(build_configs):
+            print(
+                f"  --max-kernels {args.max_kernels}: building the first "
+                f"{args.max_kernels} of {len(build_configs)} kernels"
+            )
+            build_configs, config_pairs = keep_first_kernels(
+                build_configs, config_pairs, args.max_kernels
+            )
+        for i in unrunnable:
+            p = problems[i]
+            print(
+                f"  SKIPPED {p['M']}x{p['N']}x{p['K']}: no kernel can run it "
+                f"({dropped[i]} configs dropped by fitting)"
+            )
+        if not build_configs:
+            print("  No kernel to build for these problems")
+            return 0
     print(f"  Build workers: {args.workers}")
 
     t0 = time.perf_counter()
     lib_paths = setup_multiple_mx_gemm_dispatchers(
-        all_configs,
+        build_configs,
         output_dir=args.output_dir,
         gfx_arch=arch,
         max_workers=args.workers,
     )
     build_time = time.perf_counter() - t0
-    built_kernels, duplicate_count = gfb.unique_built_kernels(all_configs, lib_paths)
+    built_kernels, duplicate_count = gfb.unique_built_kernels(build_configs, lib_paths)
     n_build_fail = sum(lib is None for lib in lib_paths)
 
     print(
-        f"\n  Built {len(all_configs)} configs -> {len(built_kernels)} unique kernels "
+        f"\n  Built {len(build_configs)} configs -> {len(built_kernels)} unique kernels "
         f"({duplicate_count} duplicates filtered, {n_build_fail} build failures) "
         f"in {build_time:.0f}s"
     )
@@ -207,12 +328,25 @@ def main():
     print("Phase 2: Load test problems")
     print(f"{'=' * 80}")
 
-    problems = gfb.load_problems(args.problems, gfb.DEFAULT_VARIANT)
+    if problems is None:
+        problems = gfb.load_problems(args.problems, gfb.DEFAULT_VARIANT)
     print(f"  Problems: {len(problems)}  Init: {args.init}")
-    print(
-        f"  Total measurements: {len(built_kernels)} x {len(problems)} = "
-        f"{len(built_kernels) * len(problems)}"
-    )
+    if specialize:
+        kernel_of = built_kernel_indices(build_configs, lib_paths, built_kernels)
+        pairs = []
+        for indices in config_pairs:
+            kernels = []
+            for i in indices:
+                if kernel_of[i] is not None and kernel_of[i] not in kernels:
+                    kernels.append(kernel_of[i])
+            pairs.append(kernels)
+        print(f"  Total measurements: {sum(map(len, pairs))}")
+    else:
+        pairs = [range(len(built_kernels))] * len(problems)
+        print(
+            f"  Total measurements: {len(built_kernels)} x {len(problems)} = "
+            f"{len(built_kernels) * len(problems)}"
+        )
 
     base_env = os.environ.copy()
     base_env["GEMM_PYPATH"] = os.pathsep.join(
@@ -221,7 +355,7 @@ def main():
     csv_path = Path(args.csv)
     stats = gfb.benchmark_on_devices(
         problems,
-        [range(len(built_kernels))] * len(problems),
+        pairs,
         built_kernels,
         devices,
         args,
@@ -230,6 +364,8 @@ def main():
         csv_path,
         extra={"dtype": args.dtype, "arch": arch, "init": args.init},
     )
+    # A pair fitting dropped is the SKIPPED (unsupported problem) a kernel reports at run time.
+    stats["skipped"] += sum(dropped)
     gfb.print_summary(build_time, stats, devices, csv_path)
     if n_build_fail:
         print(f"  Build failures: {n_build_fail}")

@@ -72,6 +72,24 @@ def _mx_codegen():
     return module
 
 
+@functools.lru_cache(maxsize=1)
+def _mx_pipeline_extensions():
+    """tile_engine's mx_pipeline_extensions module (the codegen's)."""
+    return _mx_codegen().load_mx_pipeline_extensions()
+
+
+def mx_pipeline_extension(pipeline: Optional[str]):
+    """The MxPipelineExtension of a pipeline (its tuning, rules, name suffix, flags and
+    problem fitting), or None if the shared configs describe it."""
+    return _mx_pipeline_extensions().extension(pipeline)
+
+
+@functools.lru_cache(maxsize=None)
+def _default_epilogue(pipeline: str) -> str:
+    """The codegen's mx_default_epilogue (gemm_validation_utils)."""
+    return _mx_codegen().mx_default_epilogue(pipeline)
+
+
 def _get_arch() -> str:
     """Detect GPU arch via rocminfo and validate; raise on failure. Never defaults."""
     import subprocess
@@ -279,8 +297,8 @@ class MxGemmKernelConfig:
 
     k_block_per_cu: int = 1
 
-    # comp_tdm_scheduled only: the tuning knobs and the instance's shape traits (keys of
-    # mx_tdm_scheduled.TUNING_DEFAULTS / SHAPE_DEFAULTS; missing keys take the defaults).
+    # The tuning of a pipeline with an extension (mx_pipeline_extension(pipeline).tuning_keys;
+    # missing keys take the defaults). Other pipelines take none.
     tuning: Optional[Dict[str, Any]] = None
 
     # cached name so we do not re-shell the codegen repeatedly.
@@ -289,23 +307,18 @@ class MxGemmKernelConfig:
     def to_codegen_config(self) -> dict:
         arch = normalize_arch(self.gpu_target or _get_arch())
         pipeline = self.pipeline or ("comp_tdm" if arch == "gfx1250" else "comp_async")
-        epilogue = self.epilogue or (
-            "tdm"
-            if pipeline in ("comp_tdm", "comp_tdm_v2", "comp_tdm_scheduled")
-            else "cshuffle"
-        )
+        epilogue = self.epilogue or _default_epilogue(pipeline)
         # Normalized here: the codegen picks only the keys it knows, so a misspelled key
         # would otherwise build the default tuning under the requested name.
-        tuning = (
-            {
+        tuning = {}
+        if self.tuning:
+            extension = mx_pipeline_extension(pipeline)
+            if extension is None:
+                raise ValueError(f"{pipeline} takes no tuning")
+            tuning = {
                 k: list(v) if isinstance(v, tuple) else v
-                for k, v in _mx_codegen()
-                .mx_tdm_scheduled.normalize_tuning(self.tuning)
-                .items()
+                for k, v in extension.normalize_tuning(self.tuning).items()
             }
-            if self.tuning
-            else {}
-        )
         return {
             **tuning,
             "datatype": self.datatype,
@@ -379,7 +392,7 @@ class MxGemmKernelConfig:
           mx_gemm_{dtype}_{layout}_comp_async_cshuffle_intrawave_
           {PadM}_{PadN}_{PadK}[_{Persistent}]_
           {tileM}x{tileN}x{tileK}_{warpM}x{warpN}x{warpK}_{wtM}x{wtN}x{wtK}
-          [comp_tdm_scheduled: the tuning suffix]
+          [a pipeline with an extension: its tuning suffix]
         Used when the codegen script is absent, fails or times out. The name keys the
         .so cache and the dedup, so different tunings must never share one.
         """
@@ -407,39 +420,30 @@ class MxGemmKernelConfig:
         parts.append(f"{self.warp_m}x{self.warp_n}x{self.warp_k}")
         parts.append(f"{self.warp_tile_m}x{self.warp_tile_n}x{self.warp_tile_k}")
         name = "_".join(parts)
-        if pipeline == "comp_tdm_scheduled":
-            name += self._fallback_tuning_suffix()
+        try:
+            extension = mx_pipeline_extension(pipeline)
+        except Exception:  # noqa: BLE001  (the codegen, which loads the extensions, is absent)
+            extension = None
+        if extension is not None or self.tuning:
+            name += self._fallback_tuning_suffix(extension)
         return name
 
-    def _fallback_tuning_suffix(self) -> str:
-        """The codegen's comp_tdm_scheduled tuning suffix, else a hash of the tuning."""
-        try:
-            sched = _mx_codegen().mx_tdm_scheduled
-            tile = {
-                k: getattr(self, k)
-                for k in (
-                    "tile_m",
-                    "tile_n",
-                    "tile_k",
-                    "warp_m",
-                    "warp_n",
-                    "warp_k",
-                    "warp_tile_m",
-                    "warp_tile_n",
-                    "warp_tile_k",
+    def _fallback_tuning_suffix(self, extension) -> str:
+        """The codegen's tuning suffix of the pipeline's extension, else (no extension loaded,
+        or its suffix fails) a hash of the tuning."""
+        if extension is not None:
+            try:
+                return extension.name_suffix(
+                    self._tile_config(),
+                    self.tuning,
+                    self.datatype,
+                    self.datatype,
+                    "fp16",
                 )
-            }
-            spec = sched.spec_from_tile(
-                tile,
-                self.tuning,
-                self.datatype,
-                self.datatype,
-                sched.TE_OUT_DTYPES["fp16"],
-            )
-            return sched.instance_name_suffix(spec, self.tuning)
-        except Exception:  # noqa: BLE001
-            key = json.dumps(self.tuning or {}, sort_keys=True, default=list)
-            return "_t" + hashlib.sha1(key.encode()).hexdigest()[:8]
+            except Exception:  # noqa: BLE001
+                pass
+        key = json.dumps(self.tuning or {}, sort_keys=True, default=list)
+        return "_t" + hashlib.sha1(key.encode()).hexdigest()[:8]
 
     def is_valid(self) -> bool:
         # Unbound configs can be checked without detecting or selecting a device.
@@ -454,6 +458,22 @@ class MxGemmKernelConfig:
             except (ValueError, TypeError):
                 continue
         return False
+
+    def _tile_config(self) -> Dict[str, int]:
+        return {
+            k: getattr(self, k)
+            for k in (
+                "tile_m",
+                "tile_n",
+                "tile_k",
+                "warp_m",
+                "warp_n",
+                "warp_k",
+                "warp_tile_m",
+                "warp_tile_n",
+                "warp_tile_k",
+            )
+        }
 
 
 # =============================================================================
@@ -852,15 +872,6 @@ _MX_CODEGEN_FLAGS = (
 # know -amdgpu-coerce-illegal-types). Mirror that probe so the bridge matches
 # Old-TE wherever the compiler accepts it and stays buildable where it does not.
 _MX_PROBED_CODEGEN_FLAGS = (("-mllvm", "-amdgpu-coerce-illegal-types=1"),)
-# comp_tdm_scheduled only, as its CMake targets (example 56, tests, tile_engine)
-_MX_TDM_SCHEDULED_FLAGS = (
-    "-mllvm",
-    "-amdgpu-expert-scheduling-mode",
-    "-mllvm",
-    "-enable-post-misched=false",
-    "-mllvm",
-    "-greedy-regclass-priority-trumps-globalness",
-)
 
 
 @functools.lru_cache(maxsize=None)
@@ -893,6 +904,7 @@ def _mx_codegen_flags() -> Tuple[str, ...]:
 
 
 def _compile_kernel(hpp: Path, so: Path, arch: str, pipeline: str = "") -> bool:
+    extension = mx_pipeline_extension(pipeline)
     inc = [
         f"-I{_CK_ROOT}/include",
         f"-I{_CK_ROOT}",
@@ -910,7 +922,7 @@ def _compile_kernel(hpp: Path, so: Path, arch: str, pipeline: str = "") -> bool:
         "-O3",
         "-std=c++20",
         *_mx_codegen_flags(),
-        *(_MX_TDM_SCHEDULED_FLAGS if pipeline == "comp_tdm_scheduled" else ()),
+        *(extension.compile_flags if extension else ()),
         *inc,
         "-DCK_TILE_SINGLE_KERNEL_INCLUDE",
         f"-include{hpp}",

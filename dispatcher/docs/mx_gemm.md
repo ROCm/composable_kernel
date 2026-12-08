@@ -101,9 +101,17 @@ says why): `k_batch` must be 1 and the strides packed, K must be a multiple of
 32, and the K tail, the tile parity and partial M and N tiles must match the
 instance's shape traits.
 
+A pipeline that needs more than the shared tile and trait configs registers an extension
+(`MxPipelineExtension` in `tile_engine/ops/gemm/mx_gemm/mx_pipeline_extensions.py`): its
+tuning keys, validity rules, kernel name suffix, C++ instance, extra compile flags and, if
+it has shape traits, how a config is fitted to a problem. The builder, the codegen, this
+bridge and the sweep driver look the pipeline up (`mx_pipeline_extension(pipeline)`) and
+never name it; pipelines without an extension take no tuning. `comp_tdm_scheduled` is the
+one extension today.
+
 `comp_tdm_scheduled` takes the cluster and its policy's knobs
 (`MxGemmPipelineAgBgCrCompTDMScheduledPolicy`) as a tuning, set per kernel or as a product
-(a `tuning_config` section in the sweep's JSON). Missing keys take the defaults:
+(a tuning section in the sweep's JSON). Missing keys take the defaults:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -113,15 +121,26 @@ instance's shape traits.
 | `split_b_lds_read` | `true` | Read B from LDS in two halves (needs `prefetch_lds_read` and an even N repeat) |
 | `interleave_lds_regions` | `true` | Place the A and B components in different 64 KiB LDS segments |
 | `edge` | `true` | Partial M and N tiles (`false` drops the edge code) |
-| `tail_steps` | `0` | K tail in 128-wide steps (`K mod tile_k`) |
+| `tail_steps` | `0` | K steps (warp tile K, 128) of a K tail after the loop |
 | `wide` | `false` | 64-bit offsets for operands past 2^31 bytes |
 
-The first five are the tuning knobs; the last three are shape traits fixed at
-compile time. Every kernel runs any K tile count: the pipeline picks the odd or even
-variant at run time, as the other TDM pipelines do. The kernel name adds the tuning
-suffix (`_pf<n>`, and `_lp0`, `_hplrnone` and `_lsi0` for the three knobs turned off)
-and the non-default traits, for example
-`..._256x256x512_2x2x1_32x16x128_c2x2_pf2_noedge`.
+The first five are the tuning knobs; the last three are shape traits fixed at compile
+time (`MxTdmScheduledGemmTraits`). `edge` and `wide` stand for the per-operand traits,
+which can also be set one by one: `edge` sets `edge_m` and `edge_n` (a partial last M or N
+tile), and `wide` sets `wide_a`, `wide_b` and `wide_d` (64-bit offsets for A, B or D and E).
+Setting `edge` or `wide` together with one of its own traits is an error. An edge or wide
+kernel also runs problems without partial tiles or with narrow offsets; `tail_steps` must
+be the problem's: `ceil((K mod tile_k) / 128)`, or `0` when `K mod tile_k` is above
+`tile_k - 128` (the loop then runs that partial tile as one more tile). Every kernel runs
+any K tile count: the pipeline picks the odd or even variant at run time, as the other TDM
+pipelines do.
+
+The kernel name adds the tuning suffix (`_pf<n>`, and `_lp0`, `_hplrnone` and `_lsi0` for
+the three knobs turned off) and the non-default traits: `_noedge` (both edges off),
+`_tail<n>` and `_wide` (all three wide), for example
+`..._256x256x512_2x2x1_32x16x128_c2x2_pf2_noedge`. Settings `edge` and `wide` cannot
+express add `_edgem` or `_edgen` (one edge on) and `_widea`, `_wideb`, `_wided` or a
+combination such as `_widead` (some operands wide).
 
 In the dispatcher, put the keys at the top level of the configuration, or in
 `MxGemmKernelConfig(tuning={...})`:
@@ -132,23 +151,58 @@ MxGemmKernelConfig(datatype="fp4", gpu_target="gfx1250", pipeline="comp_tdm_sche
                    tuning={"cluster_dim": [2, 2], "gl2_prefetch_distance": 2})
 ```
 
-In a sweep JSON, add a `tuning_config` section; every combination of its
-values is tried with every tile, and invalid combinations are dropped by the
-policy's rules (`mx_gemm/mx_tdm_scheduled.py`):
+A sweep JSON has one of two tuning sections. Every combination of the section's values is
+tried with every tile, and invalid combinations are dropped by the policy's rules
+(`mx_gemm/mx_tdm_scheduled.py`):
 
-```json
-"tuning_config": {
-  "cluster_dim": {"values": [[4, 4], [2, 2]]},
-  "gl2_prefetch_distance": {"values": [4, 2]}
-}
-```
+- `tuning_config` builds each kernel as configured, shape traits included, and the sweep
+  driver runs every kernel on every problem:
 
-Other pipelines reject tuning keys.
+  ```json
+  "tuning_config": {
+    "cluster_dim": {"values": [[4, 4], [2, 2]]},
+    "gl2_prefetch_distance": {"values": [4, 2]},
+    "edge": {"values": [true]}
+  }
+  ```
 
-`mx_gemm/configs/comp_tdm_scheduled_tuning_gfx1250.json` lists every key above, so a
-sweep is a matter of editing its values. To run it on your own shapes, copy
-`mx_gemm/configs/comp_tdm_scheduled_problems.json`, edit the M, N and K, and pass it to
-the sweep driver (see [Sweep a Tile Engine configuration](#sweep-a-tile-engine-configuration)):
+- `pipeline_tuning_config` holds one section per tuned pipeline and no shape traits: the
+  sweep driver's `--shape-specialize` fits them to each problem (below).
+
+  ```json
+  "pipeline_tuning_config": {
+    "comp_tdm_scheduled": {
+      "cluster_dim": {"values": [[4, 4], [2, 2]]},
+      "gl2_prefetch_distance": {"values": [4, 2]}
+    }
+  }
+  ```
+
+Only `comp_tdm_scheduled` takes a tuning: a `pipeline_tuning_config` section for another
+pipeline, or a JSON with both sections, is an error, and other pipelines reject tuning keys.
+
+With `--shape-specialize`, the sweep driver sets the shape traits from each problem
+(`specialize_configs` and `fit_to_problem` in `python/mx_gemm_shape_fit.py`, calling the
+extension's `fit_to_problem`), for the configs whose pipeline has shape traits only. For
+`comp_tdm_scheduled`, each config gets exactly the edge and wide traits and the
+`tail_steps` the problem needs, and is dropped for a problem it cannot run (a `tile_k`
+above K, or a cluster that does not divide the grid). Problems that need the same traits
+share one kernel, and each problem runs only its own kernels. Configs of other pipelines
+are not touched: they are built and run on every problem as before. The flag and the
+section must agree, and the driver stops before the build otherwise:
+
+| Sweep JSON | Without `--shape-specialize` | With `--shape-specialize` |
+| --- | --- | --- |
+| `tuning_config` | Built as configured | Error: convert it or drop the flag |
+| `pipeline_tuning_config` | Error: pass the flag | Fitted per problem; a shape trait in it is an error |
+| Neither | Built with the defaults | Fitted per problem |
+
+`mx_gemm/configs/comp_tdm_scheduled_tuning_gfx1250.json` lists every key above in its
+`tuning_config`, so a sweep is a matter of editing its values. It also holds the same knobs
+as an unused `_pipeline_tuning_config`; its `_comment` says how to switch to fitting. To run
+it on your own shapes, copy `mx_gemm/configs/comp_tdm_scheduled_problems.json`, edit the M,
+N and K, and pass it to the sweep driver (see
+[Sweep a Tile Engine configuration](#sweep-a-tile-engine-configuration)):
 
 ```bash
 cd projects/composablekernel/tile_engine/ops/gemm
@@ -157,8 +211,19 @@ python3 mx_gemm_full_benchmark.py comp_tdm_scheduled_tuning_gfx1250.json \
     --verify --csv comp_tdm_scheduled.csv
 ```
 
-A kernel whose cluster does not divide the problem's grid, or whose shape traits do not
-cover the problem, is reported as `SKIPPED`.
+Without `--shape-specialize`, a kernel whose cluster does not divide the problem's grid, or
+whose shape traits do not cover the problem, is reported as `SKIPPED` when it runs. With
+it, Phase 1 prints the fitting as (config, problem) pairs and the kernels to build, for
+example:
+
+```text
+  Shape-specialized: 1 configs x 5 problems = 5 (config, problem) pairs, 4 run, 1 dropped
+  Kernels to build: 1 (pairs that need the same shape traits share a kernel)
+  SKIPPED 512x7168x2048: no kernel can run it (1 configs dropped by fitting)
+```
+
+A problem no kernel can run gets a `SKIPPED` line (the exit code stays 0), and the dropped
+pairs count toward the summary's `Skipped (unsupported problem)`.
 
 The tuned instances of three problems each have a config:
 `comp_tdm_scheduled_maf_gfx1250.json`, `comp_tdm_scheduled_medium_gfx1250.json` and
@@ -227,7 +292,9 @@ The driver runs in three phases:
 1. Phase 1 expands the sweep JSON into kernel configurations and compiles each
    one into its own `.so` in parallel. No GPU is used.
 2. Phase 2 loads the problem shapes.
-3. Phase 3 benchmarks every kernel on every problem across all visible GPUs.
+3. Phase 3 benchmarks every kernel on every problem across all visible GPUs. With
+   `--shape-specialize`, Phase 1 already reads the problems to fit the
+   `comp_tdm_scheduled` configs, and each problem runs only its fitted kernels.
    Each batch of kernels runs in a disposable worker process
    (`run_one_mx_gemm_kernel.py`), so a GPU fault loses only that batch.
 
@@ -361,9 +428,10 @@ CSV row.
 | `--devices` | all visible | A count (`4`) or a list of IDs (`0,2,5`; `5,` selects only GPU 5). |
 | `--workers` | 8 | Parallel kernel builds. |
 | `--output-dir` | new temporary directory | Build directory for the generated headers and `.so` files. Reusing it skips kernels that are already built. |
-| `--compile-only` | off | Stop after Phase 1. |
-| `--max-instances`, `--seed` | off | Sample at most N kernels per configuration with the Old-TE sampler (`MX_GEMM_MAX_INSTANCES`). |
-| `--max-kernels` | 0 (all) | Keep only the first N kernels. |
+| `--compile-only` | off | Stop after Phase 1. With `--shape-specialize`, only the kernels fitted to `--problems` are built. |
+| `--shape-specialize` | off | Fit the shape traits of the `comp_tdm_scheduled` configs to each problem. Needs a `pipeline_tuning_config` sweep JSON or none (see [comp_tdm_scheduled](#comp_tdm_scheduled)). |
+| `--max-instances`, `--seed` | off | Sample at most N kernels per configuration with the Old-TE sampler (`MX_GEMM_MAX_INSTANCES`). With `--shape-specialize`, the sample is taken before fitting, which can then build more or fewer kernels. |
+| `--max-kernels` | 0 (all) | Keep only the first N kernels; with `--shape-specialize`, the first N after fitting. |
 | `--batch-size` | 20 | Kernels per worker process. |
 | `--kernel-timeout` | 60 | Timeout per kernel, in seconds. |
 

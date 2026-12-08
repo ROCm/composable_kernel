@@ -81,6 +81,54 @@ class TestConfigName(unittest.TestCase):
         cfg.persistent = True
         self.assertIn("True", cfg._fallback_name())
 
+    def _without_the_codegen(self):
+        caches = (mx._mx_codegen, mx._mx_pipeline_extensions, mx._default_epilogue)
+
+        def clear():
+            for cache in caches:
+                cache.cache_clear()
+
+        clear()
+        self.addCleanup(clear)
+        missing = (
+            Path(tempfile.gettempdir()) / "no_such_dir" / "unified_mx_gemm_codegen.py"
+        )
+        return patch.object(mx, "_CODEGEN_SCRIPT", missing)
+
+    def test_name_without_the_codegen(self):
+        with self._without_the_codegen():
+            cfg = MxGemmKernelConfig(
+                gpu_target="gfx950", datatype="fp8", pipeline="comp_async"
+            )
+            self.assertEqual(
+                cfg.name,
+                "mx_gemm_fp8_rcr_comp_async_cshuffle_intrawave_False_False_False_"
+                "128x128x128_2x2x1_16x16x128",
+            )
+            tdm = MxGemmKernelConfig(gpu_target="gfx1250", pipeline="comp_tdm")
+            self.assertIn("_comp_tdm_tdm_", tdm.name)
+            scheduled = {
+                MxGemmKernelConfig(
+                    gpu_target="gfx1250",
+                    datatype="fp4",
+                    pipeline="comp_tdm_scheduled",
+                    tuning={"cluster_dim": c},
+                ).name
+                for c in ((1, 1), (2, 2))
+            }
+        self.assertEqual(len(scheduled), 2)
+        for name in scheduled:
+            self.assertIn("_comp_tdm_scheduled_tdm_", name)
+
+    def test_fallback_epilogues_agree_with_the_codegen(self):
+        pipelines = {p for ps in codegen.GEMM_MX_PIPELINES_BY_ARCH.values() for p in ps}
+        expected = {p: codegen.mx_default_epilogue(p) for p in pipelines}
+        with self._without_the_codegen():
+            for pipeline in sorted(pipelines):
+                with self.subTest(pipeline=pipeline):
+                    name = MxGemmKernelConfig(pipeline=pipeline).name
+                    self.assertIn(f"_{pipeline}_{expected[pipeline]}_", name)
+
 
 class TestCodegenJson(unittest.TestCase):
     def test_projection_roundtrip(self):
