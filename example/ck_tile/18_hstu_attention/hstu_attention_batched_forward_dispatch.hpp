@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <cassert>
+
 #include <ck_tile/core/numeric/integer.hpp>
 #include <ck_tile/host/kernel_launch.hpp>
 #include <ck_tile/host/stream_config.hpp>
@@ -67,17 +69,25 @@ struct batched_forward_dispatch
         kStoreLSE,
         HstuAttentionTileSetting>;
 
+    static constexpr ck_tile::index_t occupancy = -1;
+
+    // no need to check seqlen_q since it is not used as fastest dim,
+    // buffer_load_dwordxx/buffer_store_dwordxx can handle oob access
+    static constexpr bool kPadSeqLenQ = false;
+
+    // When the head dims are not padded (hdim_qk == hdim_v == MaxK) and MaxK is a multiple of
+    // the tile's head-dim sizes, headdim padding can never be needed, so it is fixed to false at
+    // compile time. Note this is not implied by !kHdimPadded alone: e.g. the gfx950 MaxK=96 tile
+    // uses kN1 = 128, which still requires kPadHeadDimV for hdim_v = 96.
+    static constexpr bool kHdimNeverNeedsPad = !kHdimPadded &&
+                                               (MaxK % HstuAttentionTileSetting::kQKHeaddim == 0) &&
+                                               (MaxK % HstuAttentionTileSetting::kN1 == 0);
+
     static void Run(HstuAttentionNoGroupFwdParams& param, hipStream_t stream)
     {
-        constexpr ck_tile::index_t occupancy = -1;
-
         const bool pad_seqlen_k   = !(param.seqlen_kv % HstuAttentionTileSetting::kN0 == 0);
         const bool pad_headdim_qk = !(param.hdim_qk % HstuAttentionTileSetting::kQKHeaddim == 0);
         const bool pad_headdim_v  = !(param.hdim_v % HstuAttentionTileSetting::kN1 == 0);
-
-        // no need to check seqlen_q since it is not used as fastest dim,
-        // buffer_load_dwordxx/buffer_store_dwordxx can handle oob access
-        constexpr bool kPadSeqLenQ = false;
 
         BOOL_SWITCH(param.is_cross_attention, kIsCrossAttention, [&] {
             using HstuPipelineProblem = HstuPipelineProblemTemp<kIsCrossAttention>;
@@ -129,78 +139,90 @@ struct batched_forward_dispatch
             }
             else
             {
-                BOOL_SWITCH_3(
-                    pad_seqlen_k,
-                    kPadSeqLenK,
-                    pad_headdim_qk,
-                    kPadHeadDimQK,
-                    pad_headdim_v,
-                    kPadHeadDimV,
-                    [&] {
-                        using HstuTraits = ck_tile::HstuAttentionFwdTraits<kPadSeqLenQ,
-                                                                           kPadSeqLenK,
-                                                                           kPadHeadDimQK,
-                                                                           kPadHeadDimV,
-                                                                           occupancy>;
+                if constexpr(kHdimNeverNeedsPad)
+                {
+                    assert(!pad_headdim_qk && !pad_headdim_v);
 
-                        using HstuEpilogue =
-                            ck_tile::NRepetitions2DEpilogue<ck_tile::Default2DEpilogueProblem<
-                                typename HstuAttentionFwdTypeConfig<InOutDataType>::OaccDataType,
-                                typename HstuAttentionFwdTypeConfig<InOutDataType>::ODataType,
-                                kPadSeqLenQ,
-                                kPadHeadDimV>>;
-
-                        if constexpr(kPipelineKind == HstuFwdPipelineKind::Default)
-                        {
-                            using HstuPipeline = std::conditional_t<
-                                kUseSoftmax,
-                                ck_tile::HstuAttentionWithSoftmaxFwdPipelineQRKSVS<
-                                    HstuPipelineProblem,
-                                    HstuTraits>,
-                                ck_tile::HstuAttentionNoSoftmaxFwdPipelineQRKSVS<
-                                    HstuPipelineProblem,
-                                    HstuTraits>>;
-
-                            using HstuKernel =
-                                ck_tile::HstuAttentionFwdKernel<HstuPipeline, HstuEpilogue>;
-
-                            RunWithKernel<HstuKernel>(param, stream);
-                        }
-                        else if constexpr(kPipelineKind == HstuFwdPipelineKind::TdmTrLoad)
-                        {
-                            using HstuPipeline = std::conditional_t<
-                                kUseSoftmax,
-                                ck_tile::HstuAttentionWithSoftmaxFwdPipelineQRKSVSTdmTrLoad<
-                                    HstuPipelineProblem,
-                                    HstuTraits>,
-                                ck_tile::HstuAttentionNoSoftmaxFwdPipelineQRKSVSTdmTrLoad<
-                                    HstuPipelineProblem,
-                                    HstuTraits>>;
-
-                            using HstuKernel =
-                                ck_tile::HstuAttentionFwdKernel<HstuPipeline, HstuEpilogue>;
-
-                            RunWithKernel<HstuKernel>(param, stream);
-                        }
-                        else
-                        {
-                            using HstuPipeline = std::conditional_t<
-                                kUseSoftmax,
-                                ck_tile::HstuAttentionWithSoftmaxFwdPipelineQRKSVSTrLoad<
-                                    HstuPipelineProblem,
-                                    HstuTraits>,
-                                ck_tile::HstuAttentionNoSoftmaxFwdPipelineQRKSVSTrLoad<
-                                    HstuPipelineProblem,
-                                    HstuTraits>>;
-
-                            using HstuKernel =
-                                ck_tile::HstuAttentionFwdKernel<HstuPipeline, HstuEpilogue>;
-
-                            RunWithKernel<HstuKernel>(param, stream);
-                        }
+                    BOOL_SWITCH(pad_seqlen_k, kPadSeqLenK, [&] {
+                        RunWithTraits<HstuPipelineProblem, kPadSeqLenK, false, false>(param,
+                                                                                      stream);
                     });
+                }
+                else
+                {
+                    BOOL_SWITCH_3(pad_seqlen_k,
+                                  kPadSeqLenK,
+                                  pad_headdim_qk,
+                                  kPadHeadDimQK,
+                                  pad_headdim_v,
+                                  kPadHeadDimV,
+                                  [&] {
+                                      RunWithTraits<HstuPipelineProblem,
+                                                    kPadSeqLenK,
+                                                    kPadHeadDimQK,
+                                                    kPadHeadDimV>(param, stream);
+                                  });
+                }
             }
         });
+    };
+
+    // Instantiates the Default/TdmTrLoad/TrLoad kernel for the given padding flags and runs it
+    template <typename HstuPipelineProblem, bool kPadSeqLenK, bool kPadHeadDimQK, bool kPadHeadDimV>
+    static void RunWithTraits(HstuAttentionNoGroupFwdParams& param, hipStream_t stream)
+    {
+        static_assert(kPipelineKind != HstuFwdPipelineKind::DirectLdsTrLoad,
+                      "DirectLdsTrLoad is dispatched separately in Run()");
+
+        using HstuTraits = ck_tile::HstuAttentionFwdTraits<kPadSeqLenQ,
+                                                           kPadSeqLenK,
+                                                           kPadHeadDimQK,
+                                                           kPadHeadDimV,
+                                                           occupancy>;
+
+        using HstuEpilogue = ck_tile::NRepetitions2DEpilogue<ck_tile::Default2DEpilogueProblem<
+            typename HstuAttentionFwdTypeConfig<InOutDataType>::OaccDataType,
+            typename HstuAttentionFwdTypeConfig<InOutDataType>::ODataType,
+            kPadSeqLenQ,
+            kPadHeadDimV>>;
+
+        if constexpr(kPipelineKind == HstuFwdPipelineKind::Default)
+        {
+            using HstuPipeline = std::conditional_t<
+                kUseSoftmax,
+                ck_tile::HstuAttentionWithSoftmaxFwdPipelineQRKSVS<HstuPipelineProblem, HstuTraits>,
+                ck_tile::HstuAttentionNoSoftmaxFwdPipelineQRKSVS<HstuPipelineProblem, HstuTraits>>;
+
+            using HstuKernel = ck_tile::HstuAttentionFwdKernel<HstuPipeline, HstuEpilogue>;
+
+            RunWithKernel<HstuKernel>(param, stream);
+        }
+        else if constexpr(kPipelineKind == HstuFwdPipelineKind::TdmTrLoad)
+        {
+            using HstuPipeline = std::conditional_t<
+                kUseSoftmax,
+                ck_tile::HstuAttentionWithSoftmaxFwdPipelineQRKSVSTdmTrLoad<HstuPipelineProblem,
+                                                                            HstuTraits>,
+                ck_tile::HstuAttentionNoSoftmaxFwdPipelineQRKSVSTdmTrLoad<HstuPipelineProblem,
+                                                                          HstuTraits>>;
+
+            using HstuKernel = ck_tile::HstuAttentionFwdKernel<HstuPipeline, HstuEpilogue>;
+
+            RunWithKernel<HstuKernel>(param, stream);
+        }
+        else
+        {
+            using HstuPipeline = std::conditional_t<
+                kUseSoftmax,
+                ck_tile::HstuAttentionWithSoftmaxFwdPipelineQRKSVSTrLoad<HstuPipelineProblem,
+                                                                         HstuTraits>,
+                ck_tile::HstuAttentionNoSoftmaxFwdPipelineQRKSVSTrLoad<HstuPipelineProblem,
+                                                                       HstuTraits>>;
+
+            using HstuKernel = ck_tile::HstuAttentionFwdKernel<HstuPipeline, HstuEpilogue>;
+
+            RunWithKernel<HstuKernel>(param, stream);
+        }
     };
 
     template <typename HstuKernel>
