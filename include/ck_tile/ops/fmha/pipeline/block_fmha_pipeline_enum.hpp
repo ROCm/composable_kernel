@@ -18,6 +18,7 @@ enum class BlockFmhaPipelineEnum
     QRKSVS_TDM_SCHED,
     QRKSVS_TDM_SCHED_FP8,
     QRKSVS_TDM_PINGPONG,
+    QRKSVS_TDM_DECODE_PAGEDKV,
 };
 
 template <BlockFmhaPipelineEnum>
@@ -73,6 +74,12 @@ template <>
 struct BlockFmhaPipelineEnumToStr<BlockFmhaPipelineEnum::QRKSVS_TDM_PINGPONG>
 {
     static constexpr const char* name = "qr_tdm_pingpong";
+};
+
+template <>
+struct BlockFmhaPipelineEnumToStr<BlockFmhaPipelineEnum::QRKSVS_TDM_DECODE_PAGEDKV>
+{
+    static constexpr const char* name = "qr_tdm_decode_pagedkv";
 };
 
 } // namespace ck_tile

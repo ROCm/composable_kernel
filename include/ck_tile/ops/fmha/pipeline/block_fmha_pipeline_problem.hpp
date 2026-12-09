@@ -302,6 +302,15 @@ struct BlockFmhaFwdSplitKVPipelineProblem
     static constexpr index_t kBlockPerCu             = Traits::kBlockPerCu;
     static constexpr bool kHasSink                   = Traits::kHasSink;
     static constexpr bool kPageShorterThanTile       = Traits::kPageShorterThanTile;
+    static constexpr auto QScaleEnum                 = Traits::QScaleEnum;
+    // Q is read as QInputDataType and quantized per row to QDataType in the pipeline
+    static constexpr bool kDynamicQ       = QScaleEnum == BlockAttentionQuantScaleEnum::DYNAMIC_Q;
+    using QInputDataType                  = std::conditional_t<kDynamicQ, bf16_t, QDataType>;
+    static constexpr auto kKVMemoryLayout = Traits::kKVMemoryLayout;
+    // the vectorized paged KV (sglang's 5D shuffle), read by the decode pagedkv pipeline
+    // (detail::is_kv_vectorized_layout_v)
+    static constexpr bool kIsVectorizedLayout =
+        kKVMemoryLayout == BlockAttentionKVCacheMemoryLayoutEnum::VECTORIZED_LAYOUT;
 
     // qr_tdm LDS-arena knobs read by the shared qr_tdm policy. The split-kv
     // qr_tdm asserts kUseDoubleKVLdsBuffer is false. kProgressiveDsLoadK only

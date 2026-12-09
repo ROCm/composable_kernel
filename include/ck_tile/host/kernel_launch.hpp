@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <numeric>
 #include <functional>
 #include "ck_tile/core/config.hpp"
@@ -158,6 +161,7 @@ CK_TILE_HOST auto make_kernel(KernelImpl /*f*/,
         else if constexpr(kattr_max_waves_per_eu_v<Attr> > 0)
         {
             static_assert(!kattr_no_packed_fp32_ops_v<Attr>);
+            static_assert(MinBlockPerCu <= 0, "kentry_max_waves ignores MinBlockPerCu");
             return kentry_max_waves<Attr, KernelImpl, Args...>;
         }
         else
@@ -202,6 +206,120 @@ CK_TILE_HOST auto make_kernel(KernelImpl /*f*/,
     };
 }
 #endif
+
+// devices the per-device caches of make_cluster_kernel and get_max_cluster_size cover
+inline constexpr int kMaxCachedDevices = 64;
+// workgroups in a cluster at most (gfx1250)
+inline constexpr int kMaxClusterWorkgroups = 16;
+
+#if CK_TILE_ENABLE_CLUSTER_LAUNCH
+// An empty kernel to ask the runtime about clusters with (see get_max_cluster_size).
+template <typename = void>
+__global__ void kentry_cluster_probe()
+{
+}
+
+//
+// Cluster launch with a run-time cluster size, for launches that must keep their clusters when
+// the stream is captured into a HIP graph: capture drops a cluster size that hipLaunchKernelEx
+// gets as a launch attribute (the make_kernel overload above), while the capture of
+// hipDrvLaunchKernelEx keeps it. Attr selects the entry as in make_kernel.
+//
+template <int MinBlockPerCu = CK_TILE_MIN_BLOCK_PER_CU,
+          typename Attr     = void,
+          typename KernelImpl,
+          typename... Args>
+CK_TILE_HOST auto make_cluster_kernel(KernelImpl /*f*/,
+                                      dim3 cluster_dim,
+                                      dim3 grid_dim,
+                                      dim3 block_dim,
+                                      std::size_t lds_byte,
+                                      Args... args)
+{
+    return [=](const stream_config& s) {
+        // hipGetFuncBySymbol returns the handle for the current device: one per device
+        static std::array<std::atomic<hipFunction_t>, kMaxCachedDevices> per_device{};
+        const void* sym = []() {
+            if constexpr(std::is_void_v<Attr>)
+                return reinterpret_cast<const void*>(&kentry<MinBlockPerCu, KernelImpl, Args...>);
+            else if constexpr(kattr_max_waves_per_eu_v<Attr> > 0)
+            {
+                static_assert(!kattr_no_packed_fp32_ops_v<Attr>);
+                static_assert(MinBlockPerCu <= 0, "kentry_max_waves ignores MinBlockPerCu");
+                return reinterpret_cast<const void*>(&kentry_max_waves<Attr, KernelImpl, Args...>);
+            }
+            else
+                return reinterpret_cast<const void*>(
+                    &kentry<Attr, MinBlockPerCu, KernelImpl, Args...>);
+        }();
+        int dev = 0;
+        HIP_CHECK_ERROR(hipGetDevice(&dev));
+        const bool cached = 0 <= dev && dev < static_cast<int>(per_device.size());
+        hipFunction_t fn  = cached ? per_device[dev].load(std::memory_order_relaxed) : nullptr;
+        if(fn == nullptr)
+        {
+            HIP_CHECK_ERROR(hipGetFuncBySymbol(&fn, sym));
+            if(cached)
+                per_device[dev].store(fn, std::memory_order_relaxed);
+        }
+
+        hipLaunchAttribute attrs[1];
+        attrs[0].id               = hipLaunchAttributeClusterDimension;
+        attrs[0].val.clusterDim.x = cluster_dim.x;
+        attrs[0].val.clusterDim.y = cluster_dim.y;
+        attrs[0].val.clusterDim.z = cluster_dim.z;
+
+        HIP_LAUNCH_CONFIG config{};
+        config.gridDimX       = grid_dim.x;
+        config.gridDimY       = grid_dim.y;
+        config.gridDimZ       = grid_dim.z;
+        config.blockDimX      = block_dim.x;
+        config.blockDimY      = block_dim.y;
+        config.blockDimZ      = block_dim.z;
+        config.sharedMemBytes = static_cast<unsigned int>(lds_byte);
+        config.hStream        = s.stream_id_;
+        config.attrs          = attrs;
+        config.numAttrs       = 1;
+        // HIP copies the arguments at launch
+        void* params[] = {const_cast<void*>(static_cast<const void*>(&args))...};
+        HIP_CHECK_ERROR(hipDrvLaunchKernelEx(&config, fn, params, nullptr));
+    };
+}
+#endif
+
+// Workgroups one cluster can hold on the current device: at most kMaxClusterWorkgroups, fewer when
+// the device (or the partition it runs in) has fewer workgroup processors per shader engine, 1
+// without cluster launch. A launch with a larger cluster fails with hipErrorInvalidClusterSize.
+CK_TILE_HOST int get_max_cluster_size()
+{
+    static std::array<std::atomic<int>, kMaxCachedDevices> per_device{};
+    int dev = 0;
+    if(hipGetDevice(&dev) != hipSuccess)
+        return 1;
+    const bool cached = 0 <= dev && dev < static_cast<int>(per_device.size());
+    if(cached)
+        if(const int size = per_device[dev].load(std::memory_order_relaxed); size > 0)
+            return size;
+    int size = 1;
+#if CK_TILE_ENABLE_CLUSTER_LAUNCH
+    hipDeviceProp_t props{};
+    if(hipGetDeviceProperties(&props, dev) == hipSuccess && props.clusterLaunch != 0)
+    {
+        hipLaunchConfig_t config{};
+        config.gridDim  = dim3(1);
+        config.blockDim = dim3(1);
+        int limit       = 0;
+        if(hipOccupancyMaxPotentialClusterSize(
+               &limit, reinterpret_cast<const void*>(&kentry_cluster_probe<>), &config) ==
+               hipSuccess &&
+           limit > 1)
+            size = std::min(limit, kMaxClusterWorkgroups);
+    }
+#endif
+    if(cached)
+        per_device[dev].store(size, std::memory_order_relaxed);
+    return size;
+}
 
 template <typename... Callables>
 CK_TILE_HOST void launch_and_check(const stream_config& sc, Callables&&... callables)

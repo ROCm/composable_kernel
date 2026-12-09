@@ -401,6 +401,12 @@ if(SUPPORTED_GPU_TARGETS MATCHES "gfx125")
         test_qr_tdm_sched_fragments.cpp)
     target_compile_options(test_ck_tile_fmha_qr_tdm_sched_fragments PRIVATE -Wno-float-equal)
 
+    # the split-kv pingpong pipeline's dynamic Q quantization, under the instances' denormal flush
+    add_qr_tdm_sched_gtest(test_ck_tile_fmha_fwd_dynq_quant test_fmha_fwd_dynq_quant.cpp)
+    target_compile_options(test_ck_tile_fmha_fwd_dynq_quant PRIVATE -Wno-float-equal
+        -fgpu-flush-denormals-to-zero)
+    add_dependencies(${TEST_NAME} test_ck_tile_fmha_fwd_dynq_quant)
+
     foreach(geometry IN ITEMS d128_n128 d192_n64 d192_n128)
         if(geometry MATCHES "d128")
             set(head_dim 128)
@@ -443,6 +449,13 @@ get_test_property(test_ck_tile_fmha_mask_edge_tile LABELS FMHA_MASK_COMMON_LABEL
 set_tests_properties(test_ck_tile_fmha_mask_edge_tile PROPERTIES
     LABELS "${FMHA_MASK_COMMON_LABELS};${TEST_NAME};CK_TILE_FMHA_TESTS")
 list(APPEND FMHA_QR_TDM_SCHED_TEST_TARGETS test_ck_tile_fmha_mask_edge_tile)
+
+# The split-KV mask range arithmetic is a host test on every FMHA architecture.
+add_gtest_executable(test_ck_tile_fmha_fwd_splitkv_mask test_fmha_fwd_splitkv_mask.cpp)
+add_dependencies(${TEST_NAME} test_ck_tile_fmha_fwd_splitkv_mask)
+get_test_property(test_ck_tile_fmha_fwd_splitkv_mask LABELS FMHA_SPLITKV_MASK_COMMON_LABELS)
+set_tests_properties(test_ck_tile_fmha_fwd_splitkv_mask PROPERTIES
+    LABELS "${FMHA_SPLITKV_MASK_COMMON_LABELS};${TEST_NAME};CK_TILE_FMHA_TESTS")
 
 # Python integration test for the fmha_fwd codegen path.
 #

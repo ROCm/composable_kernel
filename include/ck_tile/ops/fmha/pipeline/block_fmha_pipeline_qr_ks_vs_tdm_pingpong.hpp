@@ -10,7 +10,7 @@
 
 namespace ck_tile {
 
-// qr_tdm with a single V LDS buffer and a whole-tile K ping/pong, for gfx1250 fp16/bf16:
+// qr_tdm with a single V LDS buffer and a whole-tile K ping/pong, for gfx1250 fp16/bf16/fp8:
 // trip i reads K buffer (i & 1) while the TDM fills the other with tile i + 1, and V
 // streams through one buffer under the QK gemm. It shares qr_tdm's problem, gemms and
 // register layouts; only the LDS layout (see BlockFmhaPipelineQRKSVSTdmPingPongPolicy)
@@ -46,7 +46,6 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong : BlockFmhaPipelineQRKSVSTdm<Problem_,
     using Base::kNWarp;
     using Base::kPadSeqLenK;
     using Base::kQKHeaddim;
-    using Base::kQuantized;
     using Base::kStoreLSE;
     using Base::kSubQKHeaddim;
 
@@ -60,8 +59,9 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong : BlockFmhaPipelineQRKSVSTdm<Problem_,
 
     static constexpr bool kKLoadOnce = true;
 
-    static_assert(detail::is_qr_tdm_pingpong_qkv_v<Problem> && !kQuantized,
-                  "qr_tdm_pingpong: fp16/bf16 Q/K/V without quantization scales");
+    static_assert(detail::is_qr_tdm_pingpong_qkv_v<Problem> &&
+                      Problem::QScaleEnum == BlockAttentionQuantScaleEnum::NO_SCALE,
+                  "qr_tdm_pingpong: fp16/bf16/fp8 Q/K/V without quantization scales");
     static_assert(!kHasLogitsSoftCap && !Problem::kHasDropout,
                   "qr_tdm_pingpong: softcap/dropout require the basic qr_tdm pipeline");
     static_assert(!Problem::kUseDoubleKVLdsBuffer && !Problem::kProgressiveDsLoadK,
@@ -73,6 +73,50 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong : BlockFmhaPipelineQRKSVSTdm<Problem_,
     // takes the fp32 sum, which the LSE then shares.
     static constexpr bool kRowSumOnMatrixUnit = BlockFmhaShape::Gemm1BlockWarps::at(I1) == 1;
     static constexpr bool kSeparateLseSum     = kStoreLSE && kRowSumOnMatrixUnit;
+
+    // fp8 P holds kPScale * p, the e4m3 maximum at p = 1, so p must not exceed 1: the row max
+    // is rebased whenever it grows (see kRebaseThreshold), and the softmax takes the scores
+    // already scaled, so p of the row max is exactly 1 (and a zero scale_s gives no 0 * inf).
+    // l sums p itself and O is divided by kPScale * l.
+    static constexpr bool kFp8P               = std::is_same_v<PDataType, fp8_t>;
+    static constexpr float kPScale            = 448.f;
+    static constexpr index_t kRebaseThreshold = kFp8P ? 0 : 8;
+    static_assert(kFp8P == (kRebaseThreshold == 0), "fp8 P overflows unless p <= 1");
+    static_assert(!kFp8P || !kRowSumOnMatrixUnit, "the matrix-unit row sum would sum kPScale * p");
+
+    // Dynamic Q (see detail::problem_dynamic_q_v): bf16 Q is quantized per row to fp8 before the
+    // loop, and the row's dequant scale joins scale_s on the scores (see ApplyScaleAndBias).
+    static constexpr bool kDynamicQ = detail::problem_dynamic_q_v<Problem>;
+    using QInputDataType            = detail::q_input_data_t<Problem>;
+    static constexpr float kQFp8Max = 448.f; // the e4m3 maximum
+#if defined(__HIP_DEVICE_COMPILE__)
+    // 448 is the maximum of OCP e4m3
+    static_assert((!kFp8P && !kDynamicQ) ||
+                  numeric_traits<fp8_t>::f8_interpret == fp8_interpretation::E4M3_OCP);
+#endif
+    static constexpr float kQScaleFloor = 1e-20f; // keeps rcp(scale) finite on a zero row
+    static_assert(!kDynamicQ ||
+                      (std::is_same_v<QInputDataType, bf16_t> && std::is_same_v<QDataType, fp8_t> &&
+                       std::is_same_v<KDataType, fp8_t> && std::is_same_v<VDataType, fp8_t> &&
+                       kFp8P),
+                  "qr_tdm_pingpong dynamic Q: bf16 Q input, fp8 Q/K/V and fp8 P");
+    static_assert(!kDynamicQ || !kHasSink, "qr_tdm_pingpong dynamic Q: no sink");
+    static_assert(!kDynamicQ || BiasEnum == BlockAttentionBiasEnum::NO_BIAS,
+                  "qr_tdm_pingpong dynamic Q: no bias");
+
+    // gemm_1's P operand; fp8 P is kPScale * p, rounded once
+    template <typename Gemm1, typename PComputeTensor>
+    CK_TILE_DEVICE static auto MakePForGemm1(PComputeTensor& p_compute, int32_t& p_scale)
+    {
+        if constexpr(kFp8P)
+        {
+            auto p_scaled = p_compute;
+            tile_elementwise_inout([](auto& x) { x *= kPScale; }, p_scaled);
+            return Base::template MakePForGemm1<Gemm1>(p_scaled, p_scale);
+        }
+        else
+            return Base::template MakePForGemm1<Gemm1>(p_compute, p_scale);
+    }
 
     // Row sum of P as a pairwise tree per thread, then the cross-lane sync. The
     // serial fold of block_tile_reduce is a dependent v_add_f32 chain the
@@ -177,7 +221,8 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong : BlockFmhaPipelineQRKSVSTdm<Problem_,
         {
 #if CK_TILE_FMHA_FWD_FAST_EXP2
             if constexpr(BiasEnum == BlockAttentionBiasEnum::ALIBI ||
-                         BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS || kHasLogitsSoftCap)
+                         BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS ||
+                         kHasLogitsSoftCap || kFp8P)
                 set_tile(m, sink_v * scale_s * C_LOG2E);
             else
                 set_tile(m, sink_v * C_LOG2E);
@@ -224,19 +269,134 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong : BlockFmhaPipelineQRKSVSTdm<Problem_,
         store_tile(lse_acc_dram_window, lse_acc);
     }
 
+    // Dynamic Q: each row's dequant scale amax * (1 / kQFp8Max), and q * rcp(max(scale,
+    // kQScaleFloor)) converted to fp8 unclamped, eight values at a time, in the row layout of q_in.
+    // A zero row gets scale 0 and q 0. The reciprocal constant and the hardware rcp, not IEEE
+    // divisions, are the steps the reference quantizer takes. Returns (q, scale, rcp).
+    template <typename QInputTile>
+    CK_TILE_DEVICE static auto QuantizeQRows(const QInputTile& q_in)
+    {
+        auto amax = block_tile_reduce<SMPLComputeDataType>(
+            q_in,
+            sequence<1>{},
+            [](auto acc, auto x) { return max(acc, abs(type_convert<SMPLComputeDataType>(x))); },
+            type_convert<QInputDataType>(0.f));
+        ReduceRowSync(amax, [](auto e0, auto e1) { return max(e0, e1); });
+
+        auto q_scale =
+            make_static_distributed_tensor<SMPLComputeDataType>(amax.get_tile_distribution());
+        auto q_inv =
+            make_static_distributed_tensor<SMPLComputeDataType>(amax.get_tile_distribution());
+        constexpr auto row_spans = decltype(amax)::get_distributed_spans();
+        sweep_tile_span(row_spans[I0], [&](auto idx0) {
+            constexpr auto i_idx = make_tuple(idx0);
+            q_scale(i_idx)       = amax[i_idx] * (1.f / kQFp8Max);
+            q_inv(i_idx)         = __builtin_amdgcn_rcpf(max(q_scale[i_idx], kQScaleFloor));
+        });
+
+        auto q_scaled =
+            make_static_distributed_tensor<SMPLComputeDataType>(q_in.get_tile_distribution());
+        constexpr auto q_spans = QInputTile::get_distributed_spans();
+        sweep_tile_span(q_spans[I0], [&](auto idx0) {
+            const auto inv = q_inv[make_tuple(idx0)];
+            sweep_tile_span(q_spans[I1], [&](auto idx1) {
+                constexpr auto i_j_idx = make_tuple(idx0, idx1);
+                q_scaled(i_j_idx)      = type_convert<SMPLComputeDataType>(q_in[i_j_idx]) * inv;
+            });
+        });
+
+        constexpr index_t kPack = 8;
+        static_assert(QInputTile::get_thread_buffer_size() % kPack == 0);
+        using QPack = array<QDataType, kPack>;
+        auto q      = make_static_distributed_tensor<QDataType>(q_in.get_tile_distribution());
+        static_for<0, QInputTile::get_thread_buffer_size() / kPack, 1>{}([&](auto i) {
+            // a scale operand of 1.0 is exponent 0, no scaling
+            const auto packed = __builtin_amdgcn_cvt_scalef32_pk8_fp8_f32(
+                q_scaled.get_thread_buffer().template get_as<fp32x8_t>(i), 1.f);
+            q.get_thread_buffer().template set_as<QPack>(i, bit_cast<QPack>(packed));
+        });
+        return make_tuple(q, q_scale, q_inv);
+    }
+
+    // The Y dimensions of two row encodings, those of length 1 aside, name the same R/H
+    // dimensions in the same order: a thread's buffer holds the same rows in the same order.
+    template <typename QRow, typename SRow>
+    CK_TILE_HOST_DEVICE static constexpr void AssertSameRowOrder()
+    {
+        static_assert(
+            [] {
+                index_t q_y = 0;
+                index_t s_y = 0;
+                for(;;)
+                {
+                    while(q_y < QRow::NDimY && QRow::detail::ys_lengths_[q_y] == 1)
+                        ++q_y;
+                    while(s_y < SRow::NDimY && SRow::detail::ys_lengths_[s_y] == 1)
+                        ++s_y;
+                    if(q_y == QRow::NDimY || s_y == SRow::NDimY)
+                        return q_y == QRow::NDimY && s_y == SRow::NDimY;
+                    if(QRow::ys_to_rhs_major_.at(q_y) != SRow::ys_to_rhs_major_.at(s_y) ||
+                       QRow::ys_to_rhs_minor_.at(q_y) != SRow::ys_to_rhs_minor_.at(s_y))
+                        return false;
+                    ++q_y;
+                    ++s_y;
+                }
+            }(),
+            "qr_tdm_pingpong dynamic Q: the Q and S row orders differ");
+    }
+
+    // gemm_0's Q operand from LDS. Dynamic Q quantizes it and sets row_scale to scale_s times
+    // each row's dequant scale. (A lambda here instead changes the code of the other kernels.)
+    template <typename QLdsWindow, typename RowScaleTile>
+    CK_TILE_DEVICE static auto
+    LoadQTile(const QLdsWindow& q_lds_read_window, float scale_s, RowScaleTile& row_scale)
+    {
+        if constexpr(kDynamicQ)
+        {
+            auto [q, q_scale, q_inv] = QuantizeQRows(load_tile(q_lds_read_window));
+            ignore                   = q_inv;
+            // A thread holds the same rows of Q and of the scores. The encodings themselves differ:
+            // Q's (the A operand's) has one more Y dimension, of length 1.
+            using QRow = typename decltype(q_scale)::StaticTileDistribution::DstrEncode;
+            using SRow = typename RowScaleTile::StaticTileDistribution::DstrEncode;
+            static_assert(
+                std::is_same_v<typename QRow::RsLengths, typename SRow::RsLengths> &&
+                    std::is_same_v<typename QRow::HsLengthss, typename SRow::HsLengthss> &&
+                    std::is_same_v<typename QRow::Ps2RHssMajor, typename SRow::Ps2RHssMajor> &&
+                    std::is_same_v<typename QRow::Ps2RHssMinor, typename SRow::Ps2RHssMinor> &&
+                    decltype(q_scale)::get_thread_buffer_size() ==
+                        RowScaleTile::get_thread_buffer_size(),
+                "qr_tdm_pingpong dynamic Q: the Q and S row layouts differ");
+            AssertSameRowOrder<QRow, SRow>();
+            static_for<0, RowScaleTile::get_thread_buffer_size(), 1>{}([&](auto i) {
+                row_scale.get_thread_buffer()(i) = scale_s * q_scale.get_thread_buffer()[i];
+            });
+            return q;
+        }
+        else
+        {
+            ignore = scale_s;
+            ignore = row_scale;
+            return load_tile(q_lds_read_window);
+        }
+    }
+
     // STAGE 2 of the QK result: scale_s and the bias (elementwise or ALiBi) for the
-    // K tile starting at k_start. Without bias, scale_s is applied in the exponent.
-    // position_encoding is taken by value; Alibi::update does not change it.
+    // K tile starting at k_start. Without bias, scale_s is applied in the exponent, but for
+    // fp8 P (see kFp8P). position_encoding is taken by value; Alibi::update does not change it.
+    // Dynamic Q scales each row by row_scale, scale_s times the row's Q dequant scale.
     template <typename SaccTile,
               typename BiasDramWindow,
               typename QOrigin,
-              typename PositionEncoding>
+              typename PositionEncoding,
+              typename RowScaleTile>
     CK_TILE_DEVICE static void ApplyScaleAndBias(SaccTile& s_acc,
                                                  const BiasDramWindow& bias_dram_window,
                                                  const QOrigin& q_origin,
                                                  index_t k_start,
                                                  float scale_s,
-                                                 PositionEncoding position_encoding)
+                                                 PositionEncoding position_encoding,
+                                                 const RowScaleTile& row_scale)
     {
         if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS)
         {
@@ -274,6 +434,18 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong : BlockFmhaPipelineQRKSVSTdm<Problem_,
         }
         else
         {
+            if constexpr(kDynamicQ)
+            {
+                constexpr auto s_spans = SaccTile::get_distributed_spans();
+                sweep_tile_span(s_spans[I0], [&](auto idx0) {
+                    const auto row_s = row_scale[make_tuple(idx0)];
+                    sweep_tile_span(s_spans[I1],
+                                    [&](auto idx1) { s_acc(make_tuple(idx0, idx1)) *= row_s; });
+                });
+            }
+            else if constexpr(kFp8P)
+                tile_elementwise_inout([&scale_s](auto& x) { x = x * scale_s; }, s_acc);
+            ignore = row_scale;
             ignore = bias_dram_window;
             ignore = q_origin;
             ignore = k_start;
@@ -338,7 +510,7 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong : BlockFmhaPipelineQRKSVSTdm<Problem_,
         sweep_tile_span(lse_acc_spans[I0], [&](auto idx0) {
             constexpr auto i_idx = make_tuple(idx0);
             if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS ||
-                         BiasEnum == BlockAttentionBiasEnum::ALIBI || kHasLogitsSoftCap)
+                         BiasEnum == BlockAttentionBiasEnum::ALIBI || kHasLogitsSoftCap || kFp8P)
                 lse_acc(i_idx) = m[i_idx] / C_LOG2E + log(l[i_idx]);
             else
                 lse_acc(i_idx) = m[i_idx] * scale_s / C_LOG2E + log(l[i_idx]);
@@ -388,15 +560,18 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong : BlockFmhaPipelineQRKSVSTdm<Problem_,
                                         float sink_v) const
     {
         using Layout = typename Policy::template LdsArenaLayout<Problem>;
+        static_assert(!kDynamicQ || Layout::kQBytes <= Layout::kVBytes,
+                      "qr_tdm_pingpong dynamic Q: the bf16 Q tile must fit in V's region");
 
         static_assert(
-            std::is_same_v<QDataType, remove_cvref_t<typename QDramBlockWindowTmp::DataType>> &&
+            std::is_same_v<QInputDataType,
+                           remove_cvref_t<typename QDramBlockWindowTmp::DataType>> &&
                 std::is_same_v<KDataType, remove_cvref_t<typename KDramBlockWindowTmp::DataType>> &&
                 std::is_same_v<VDataType, remove_cvref_t<typename VDramBlockWindowTmp::DataType>>,
             "wrong!");
 
-        // Q, K and V all go through the TDM (box-major LDS write); V is read
-        // back with ds_load_tr (transposed). V dram window keeps (kN1, kK1) shape.
+        // Q, K and V all go through the TDM (box-major LDS write); V is read back with ds_load_tr
+        // (transposed) through a (kN1, kK1) dram window.
         static_assert(kM0 == QDramBlockWindowTmp{}.get_window_lengths()[I0] &&
                           kSubQKHeaddim == QDramBlockWindowTmp{}.get_window_lengths()[I1] &&
                           kN0 == KDramBlockWindowTmp{}.get_window_lengths()[I0] &&
@@ -451,8 +626,8 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong : BlockFmhaPipelineQRKSVSTdm<Problem_,
 
         const auto num_sink_loop = integer_divide_ceil(sink_seq_end, kN0);
 
-        // check early exit if no work to do
-        if constexpr(FmhaMask::IsMasking || kPadSeqLenK || kHasUnevenSplits)
+        // check early exit if no work to do (fp8: also a seqlen_k 0 taken as even splits)
+        if constexpr(FmhaMask::IsMasking || kPadSeqLenK || kHasUnevenSplits || kFp8P)
         {
             const index_t logical_num_total_loop =
                 integer_divide_ceil(logical_seqlen_k_end - logical_seqlen_k_start, kN0) +
@@ -483,8 +658,8 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong : BlockFmhaPipelineQRKSVSTdm<Problem_,
         // Q sits on V's region, so K's transfer can be issued right behind Q's.
         // Q is read once, before the loop; the loop-head barrier drains those
         // reads before the first V transfer overwrites the region.
-        QDataType* const q_smem_ptr =
-            reinterpret_cast<QDataType*>(static_cast<char*>(smem_arena) + Layout::kQOffset);
+        QInputDataType* const q_smem_ptr =
+            reinterpret_cast<QInputDataType*>(static_cast<char*>(smem_arena) + Layout::kQOffset);
 
         auto q_lds_view = make_tensor_view<address_space_enum::lds>(
             q_smem_ptr, Policy::template MakeQLdsBlockDescriptor<Problem>());
@@ -499,7 +674,6 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong : BlockFmhaPipelineQRKSVSTdm<Problem_,
                              Policy::template MakeQRegTileDistribution<Problem>());
 
         load_tile_tdm(tdm_config_q, q_lds_store_window, q_dram_window);
-
         // K tile in LDS
         // For sink: kv_load_start is 0 when there are sink tokens (we start
         // reading from seq position 0), otherwise seqlen_k_start.
@@ -563,21 +737,26 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong : BlockFmhaPipelineQRKSVSTdm<Problem_,
                              Policy::template MakeVDramTileDistribution<Problem>());
 
         // written by the TDM, read back with ds_load_tr through the same row-major descriptor
+        VDataType* const v_smem =
+            reinterpret_cast<VDataType*>(static_cast<char*>(smem_arena) + Layout::kV0Offset);
         auto v_lds_view = make_tensor_view<address_space_enum::lds>(
-            reinterpret_cast<VDataType*>(static_cast<char*>(smem_arena) + Layout::kV0Offset),
-            Policy::template MakeVLdsBlockDescriptor<Problem>());
+            v_smem, Policy::template MakeVLdsBlockDescriptor<Problem>());
         auto v_lds_write_window = make_tile_window(
             v_lds_view, Policy::template MakeVLdsBlockDescriptor<Problem>().get_lengths(), {0, 0});
-
         auto v_lds_read_window =
             make_tile_window(v_lds_view,
                              make_tuple(number<kK1>{}, number<kN1>{}),
                              {0, 0},
                              Policy::template MakeVRegTileDistribution<Problem>());
 
+        // dynamic Q: scale_s times the Q dequant scale of each row, in s_acc's row layout
+        using SaccRowTileType           = decltype(block_tile_reduce<SMPLComputeDataType>(
+            SaccBlockTileType{}, sequence<1>{}, f_max, SaccDataType{0}));
+        [[maybe_unused]] auto row_scale = SaccRowTileType{};
+
         // retire Q only; K, issued after it, stays in flight
         s_wait_tensorcnt_barrier<1>();
-        auto q_tile = load_tile(q_lds_read_window);
+        auto q_tile = LoadQTile(q_lds_read_window, scale_s, row_scale);
 
         const index_t num_total_loop =
             integer_divide_ceil(physical_seqlen_k_end - physical_seqlen_k_start, kN0) +
@@ -655,8 +834,13 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong : BlockFmhaPipelineQRKSVSTdm<Problem_,
                     : physical_seqlen_k_start + (i_total_loops - num_sink_loop) * kN0;
 
             // STAGE 2: scale_s, add bias, mask
-            ApplyScaleAndBias(
-                s_acc, bias_dram_window, q_origin, kv_tile_start, scale_s, position_encoding);
+            ApplyScaleAndBias(s_acc,
+                              bias_dram_window,
+                              q_origin,
+                              kv_tile_start,
+                              scale_s,
+                              position_encoding,
+                              row_scale);
             MaskScores(s_acc,
                        mask,
                        q_origin,
@@ -733,7 +917,8 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong : BlockFmhaPipelineQRKSVSTdm<Problem_,
             // Exponent that p (and hence o_acc / l) is normalised against.
             const auto get_row_exp = [&](SMPLComputeDataType raw_m) {
                 if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS ||
-                             BiasEnum == BlockAttentionBiasEnum::ALIBI || kHasLogitsSoftCap)
+                             BiasEnum == BlockAttentionBiasEnum::ALIBI || kHasLogitsSoftCap ||
+                             kFp8P)
                 {
                     return get_validated_m(raw_m);
                 }
@@ -750,17 +935,17 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong : BlockFmhaPipelineQRKSVSTdm<Problem_,
             // kRebaseThreshold (p then stays below 2^kRebaseThreshold). The gap
             // uses the raw maxima: a row whose m_base is -inf always rebases, a
             // fully masked row (NaN gap) never does.
-            constexpr auto kRebaseThreshold = SMPLComputeDataType{8}; // 256x
-            const auto row_gap              = [&](auto i_idx) {
+            const auto row_gap = [&](auto i_idx) {
                 if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS ||
-                             BiasEnum == BlockAttentionBiasEnum::ALIBI || kHasLogitsSoftCap)
+                             BiasEnum == BlockAttentionBiasEnum::ALIBI || kHasLogitsSoftCap ||
+                             kFp8P)
                     return m[i_idx] - m_base[i_idx];
                 else
                     return scale_s * (m[i_idx] - m_base[i_idx]);
             };
             bool need_rebase = false;
             sweep_tile_span(o_spans[I0], [&](auto idx0) {
-                need_rebase |= row_gap(make_tuple(idx0)) > kRebaseThreshold;
+                need_rebase |= row_gap(make_tuple(idx0)) > SMPLComputeDataType{kRebaseThreshold};
             });
             if(need_rebase)
             {
@@ -793,7 +978,7 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong : BlockFmhaPipelineQRKSVSTdm<Problem_,
                     }
                     else
                     {
-                        if constexpr(kHasLogitsSoftCap)
+                        if constexpr(kHasLogitsSoftCap || kFp8P)
                         {
                             p_compute(i_j_idx) = exp2(s_new[i_j_idx] - row_max);
                         }
@@ -810,7 +995,7 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong : BlockFmhaPipelineQRKSVSTdm<Problem_,
             static_assert(BlockFmhaShape::Gemm1BlockWarps::at(I1) == 1 ||
                           remove_cvref_t<decltype(gemm_1)>::MIterPerWarp == 1);
             [[maybe_unused]] int32_t p_scale = 0;
-            auto p_tile = Base::template MakePForGemm1<decltype(gemm_1)>(p_compute, p_scale);
+            auto p_tile                      = MakePForGemm1<decltype(gemm_1)>(p_compute, p_scale);
 
             // l{j}; o_acc is already in p's m_base frame.
             if constexpr(kRowSumOnMatrixUnit)
@@ -889,6 +1074,8 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong : BlockFmhaPipelineQRKSVSTdm<Problem_,
                 StoreLse(lse_acc_dram_window_tmp, m_lse, l, scale_s);
         }
 
+        if constexpr(kFp8P)
+            tile_elementwise_inout([](auto& x) { x *= kPScale; }, l);
         NormalizeO(o_acc, l);
         return o_acc;
     }

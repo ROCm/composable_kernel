@@ -14,11 +14,13 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <cmath>
 #include <numeric>
 #include <optional>
 #include <ostream>
+#include <chrono>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -249,6 +251,270 @@ struct ScalesConfig<TypeConfig, true>
     static constexpr ck_tile::index_t kVScaleGranularity  = TypeConfig::kVScaleGranularity;
 };
 
+// sglang vectorized_5d paged cache (kvcache/shuffle_5d_cache.py), X = 16 / sizeof(T):
+// K (blocks, nhead_k, hdim / X, page, X), V (blocks, nhead_k, page / X, hdim, X).
+template <typename T>
+std::vector<T> to_vectorized_k(const ck_tile::HostTensor<T>& k, bool i_perm)
+{
+    constexpr ck_tile::index_t X  = 16 / sizeof(T);
+    const ck_tile::index_t blocks = k.get_length(0);
+    const ck_tile::index_t nhead  = k.get_length(i_perm ? 1 : 2);
+    const ck_tile::index_t page   = k.get_length(i_perm ? 2 : 1);
+    const ck_tile::index_t hdim   = k.get_length(3);
+
+    std::vector<T> out(k.get_element_size());
+    for(ck_tile::index_t i_b = 0; i_b < blocks; ++i_b)
+        for(ck_tile::index_t i_h = 0; i_h < nhead; ++i_h)
+            for(ck_tile::index_t i_t = 0; i_t < page; ++i_t)
+                for(ck_tile::index_t i_d = 0; i_d < hdim; ++i_d)
+                {
+                    // a pool may hold more than 2^31 elements
+                    const std::size_t row =
+                        (static_cast<std::size_t>(i_b) * nhead + i_h) * (hdim / X) + i_d / X;
+                    out[row * page * X + i_t * X + i_d % X] =
+                        i_perm ? k(i_b, i_h, i_t, i_d) : k(i_b, i_t, i_h, i_d);
+                }
+    return out;
+}
+
+// takes a row-major V: (blocks, nhead_k, page, hdim) or (blocks, page, nhead_k, hdim)
+template <typename T>
+std::vector<T> to_vectorized_v(const ck_tile::HostTensor<T>& v, bool i_perm)
+{
+    constexpr ck_tile::index_t X  = 16 / sizeof(T);
+    const ck_tile::index_t blocks = v.get_length(0);
+    const ck_tile::index_t nhead  = v.get_length(i_perm ? 1 : 2);
+    const ck_tile::index_t page   = v.get_length(i_perm ? 2 : 1);
+    const ck_tile::index_t hdim   = v.get_length(3);
+
+    std::vector<T> out(v.get_element_size());
+    for(ck_tile::index_t i_b = 0; i_b < blocks; ++i_b)
+        for(ck_tile::index_t i_h = 0; i_h < nhead; ++i_h)
+            for(ck_tile::index_t i_t = 0; i_t < page; ++i_t)
+                for(ck_tile::index_t i_d = 0; i_d < hdim; ++i_d)
+                {
+                    const std::size_t row =
+                        (static_cast<std::size_t>(i_b) * nhead + i_h) * (page / X) + i_t / X;
+                    out[row * hdim * X + i_d * X + i_t % X] =
+                        i_perm ? v(i_b, i_h, i_t, i_d) : v(i_b, i_t, i_h, i_d);
+                }
+    return out;
+}
+
+// Paged K/V options beyond page_block_size. vectorized is sglang's 5D pool (to_vectorized_k /
+// to_vectorized_v) read by the split-kv api, with one length per sequence from seqlen_k_ptr.
+struct fmha_fwd_kv_options
+{
+    std::string layout = "linear"; // linear | vectorized
+    std::string dump_vec5d; // vectorized: write the host K/V, block table and meta, then exit
+    ck_tile::index_t bt_width =
+        0; // vectorized: block table row width, 0 = the longest sequence's pages
+    std::string bt_fill = "poison"; // vectorized entries past a sequence: poison (NaN page) | fault
+    std::string tail_fill = "nan"; // vectorized slots past seqlen_k in a last page: zero|finite|nan
+    // vectorized: run once with these lengths first, on the same splits and workspace, unvalidated
+    std::vector<ck_tile::index_t> warm_seqlen_k{};
+    ck_tile::index_t host_seqlen_k = -1; // vectorized: args.seqlen_k, -1 = the longest sequence
+    bool diff_linear = false; // vectorized: rerun on linear K/V, O / LSE equal up to P's rounding
+};
+
+struct fmha_fwd_splitkv_options
+{
+    // with -v=1: rerun this many times on NaN outputs and split workspace, each run bitwise equal
+    // to the validated one
+    int rerun = 0;
+    // capture this many calls into a HIP graph and time its replay; with -v=1 a replay on NaN
+    // outputs and split workspace must be bitwise equal to the validated run. 0: no graph
+    int graph_calls = 0;
+};
+
+// qscale=dynq: Q goes to the split-kv kernel in bf16, which quantizes each row to fp8
+struct fmha_fwd_dynq_options
+{
+    // the bf16 Q rows, see dynq_fill_q_row
+    std::string q_fill = "init";
+    std::vector<ck_tile::index_t> zero_heads{}; // Q heads filled with 0 whatever q_fill says
+    float k_descale = 0.f; // qscale=pt or dynq: replaces the runner's K descale when > 0
+    // v=1: rerun the per-tensor kernel on the host-quantized Q, O / LSE bitwise equal; needs one
+    // Q scale on every row (q_fill=spike)
+    bool diff_pt = false;
+};
+
+// The host image of the kernel's per-row Q quantization: scale = amax * (1 / 448) and
+// q = x * (1 / max(scale, 1e-20)) rounded to fp8, through the kernel's flush of f32 denormals.
+// The kernel's reciprocal is v_rcp_f32, within 1 ulp of the division here. The fp8 conversion
+// saturates where x * inv rounds past 448; the kernel's does not clamp.
+struct dynq_row_quantizer
+{
+    static constexpr float kFp8Max     = 448.f;
+    static constexpr float kScaleFloor = 1e-20f;
+
+    static float ftz(float x)
+    {
+        return std::fpclassify(x) == FP_SUBNORMAL ? std::copysign(0.f, x) : x;
+    }
+    static float scale(float amax) { return ftz(amax * (1.f / kFp8Max)); }
+    static float inv(float scale) { return 1.f / std::max(scale, kScaleFloor); }
+    static ck_tile::fp8_t quantize(ck_tile::bf16_t x, float inv)
+    {
+        return ck_tile::type_convert<ck_tile::fp8_t>(
+            ftz(ftz(ck_tile::type_convert<float>(x)) * inv));
+    }
+};
+
+inline bool dynq_valid_q_fill(const std::string& fill)
+{
+    for(const char* name :
+        {"init", "spike", "range", "zero", "tiny", "round", "overshoot", "ftz", "const"})
+        if(fill == name)
+            return true;
+    return false;
+}
+
+// One bf16 Q row for qscale=dynq; row counts the rows of Q (batch, head, seqlen_q):
+//   init      uniform in [-3, 3], the range the per-tensor descales assume
+//   spike     |x| < 3.5 and one x = +-3.5: every row has scale 2^-7, and each value quantizes
+//             alike under any reciprocal within 1 ulp of 2^7 (see fmha_fwd_dynq_options::diff_pt)
+//   range     amax 2^-8 .. 2^7 by row
+//   zero      0
+//   tiny      by row: +0; -0; amax 2^-120; the bf16 minimum subnormal; amax 1.75 * 2^-118 (scale
+//             2^-126, the f32 minimum normal); the bf16 below it (scale flushed to 0); amax 2^-100
+//             with subnormal values
+//   round     amax 7 (scale 2^-6, so x * inv is exact) and values whose x * 64 is a tie of fp8
+//   overshoot amax in [2, 4) whose x * inv rounds past 448 under a reciprocal 1 ulp high
+//   ftz       amax 2^-126 .. 2^-118: the scale is an f32 subnormal, 0 after the flush
+//   const     0.99609375, the bf16 below 1, everywhere
+inline void dynq_fill_q_row(const std::string& fill,
+                            ck_tile::index_t row,
+                            std::vector<ck_tile::bf16_t>& q,
+                            std::mt19937& rng)
+{
+    using Quant         = dynq_row_quantizer;
+    const auto to_bf16  = [](float x) { return ck_tile::type_convert<ck_tile::bf16_t>(x); };
+    const auto n        = static_cast<ck_tile::index_t>(q.size());
+    const auto amax_col = std::uniform_int_distribution<ck_tile::index_t>(0, n - 1)(rng);
+    const auto sign     = [&]() { return std::bernoulli_distribution(0.5)(rng) ? -1.f : 1.f; };
+    // a value in (-amax, amax)
+    const auto below = [&](float amax) {
+        const auto x = to_bf16(std::uniform_real_distribution<float>(-amax, amax)(rng));
+        return std::abs(ck_tile::type_convert<float>(x)) < amax ? x : to_bf16(0.f);
+    };
+    // values in (-amax, amax), then +-amax at amax_col
+    const auto fill_below = [&](float amax) {
+        for(auto& x : q)
+            x = below(amax);
+        q[amax_col] = to_bf16(sign() * amax);
+    };
+
+    if(fill == "init")
+    {
+        constexpr float kQMax = 3.f;
+        std::uniform_real_distribution<float> value(-kQMax, kQMax);
+        for(auto& x : q)
+            x = to_bf16(value(rng));
+    }
+    else if(fill == "spike")
+    {
+        constexpr float kSpike = 3.5f;
+        const float inv        = Quant::inv(Quant::scale(kSpike));
+        const float inv_lo     = std::nextafter(inv, 0.f);
+        const float inv_hi     = std::nextafter(inv, std::numeric_limits<float>::infinity());
+        fill_below(kSpike);
+        const auto unstable = [&](ck_tile::bf16_t x) {
+            const auto bits = [&](float r) {
+                return ck_tile::bit_cast<uint8_t>(Quant::quantize(x, r));
+            };
+            return bits(inv_lo) != bits(inv) || bits(inv_hi) != bits(inv);
+        };
+        for(ck_tile::index_t i = 0; i < n; ++i)
+            while(i != amax_col && unstable(q[i]))
+                q[i] = below(kSpike);
+    }
+    else if(fill == "range")
+    {
+        constexpr ck_tile::index_t kBinades = 16;
+        fill_below(std::ldexp(1.f, static_cast<int>(row % kBinades) - kBinades / 2));
+    }
+    else if(fill == "zero")
+    {
+        std::fill(q.begin(), q.end(), to_bf16(0.f));
+    }
+    else if(fill == "tiny")
+    {
+        const float threshold    = 1.75f * std::ldexp(1.f, -118); // amax of scale 2^-126
+        const auto min_subnormal = ck_tile::bit_cast<ck_tile::bf16_t>(uint16_t{1});
+        switch(row % 7)
+        {
+        case 0: std::fill(q.begin(), q.end(), to_bf16(0.f)); break;
+        case 1: std::fill(q.begin(), q.end(), to_bf16(-0.f)); break;
+        case 2: fill_below(std::ldexp(1.f, -120)); break;
+        case 3:
+            for(auto& x : q)
+                x = std::bernoulli_distribution(0.5)(rng) ? min_subnormal : to_bf16(0.f);
+            q[amax_col] = min_subnormal;
+            break;
+        case 4: fill_below(threshold); break;
+        case 5:
+            fill_below(ck_tile::type_convert<float>(ck_tile::bit_cast<ck_tile::bf16_t>(
+                static_cast<uint16_t>(ck_tile::bit_cast<uint16_t>(to_bf16(threshold)) - 1))));
+            break;
+        default:
+            std::uniform_int_distribution<uint16_t> subnormal(1, 0x7f);
+            for(auto& x : q)
+                x = ck_tile::bit_cast<ck_tile::bf16_t>(subnormal(rng));
+            q[amax_col] = to_bf16(std::ldexp(1.f, -100));
+        }
+    }
+    else if(fill == "round")
+    {
+        // amax 7: scale 7 / 448 = 2^-6, so x * inv = 64 x exactly
+        constexpr float kAmax = 7.f;
+        constexpr float kInv  = 64.f;
+        const auto fp8_ties   = [] {
+            std::vector<float> ties;
+            float prev = 0.f;
+            for(uint8_t bits = 1; bits <= 0x7e; ++bits)
+            {
+                const float v =
+                    ck_tile::type_convert<float>(ck_tile::bit_cast<ck_tile::fp8_t>(bits));
+                ties.push_back((prev + v) / 2.f);
+                prev = v;
+            }
+            return ties;
+        }();
+        for(ck_tile::index_t i = 0; i < n; ++i)
+            q[i] = to_bf16(sign() * fp8_ties[(row + i) % fp8_ties.size()] / kInv);
+        q[amax_col] = to_bf16(sign() * kAmax);
+    }
+    else if(fill == "overshoot")
+    {
+        // the bf16 amax in [2, 4) that overshoot under the reciprocal 1 ulp above 1 / scale
+        static const std::vector<float> amaxes = [] {
+            std::vector<float> out;
+            for(uint16_t m = 0; m < 0x80; ++m)
+            {
+                const float amax = ck_tile::type_convert<float>(
+                    ck_tile::bit_cast<ck_tile::bf16_t>(static_cast<uint16_t>(0x4000 | m)));
+                const float inv_hi = std::nextafter(Quant::inv(Quant::scale(amax)),
+                                                    std::numeric_limits<float>::infinity());
+                if(Quant::kFp8Max < amax * inv_hi)
+                    out.push_back(amax);
+            }
+            return out;
+        }();
+        fill_below(amaxes[row % amaxes.size()]);
+    }
+    else if(fill == "const")
+    {
+        std::fill(q.begin(), q.end(), to_bf16(0.99609375f));
+    }
+    else // ftz
+    {
+        // amax 2^-126 .. 2^-118
+        constexpr ck_tile::index_t kBinades = 9;
+        fill_below(std::ldexp(1.f, static_cast<int>(row % kBinades) - 126));
+    }
+}
+
 template <typename DataTypeConfig>
 fwd_result fmha_fwd_run(mode_enum mode,
                         ck_tile::index_t batch,
@@ -287,9 +553,12 @@ fwd_result fmha_fwd_run(mode_enum mode,
                         int init_sink_value,
                         int pack_gqa,
                         const ck_tile::stream_config& stream_config,
-                        std::optional<std::string> json   = std::nullopt,
-                        std::string* selected_kernel_name = nullptr,
-                        bool store_max_logits             = false)
+                        std::optional<std::string> json         = std::nullopt,
+                        std::string* selected_kernel_name       = nullptr,
+                        bool store_max_logits                   = false,
+                        const fmha_fwd_kv_options& kv           = {},
+                        const fmha_fwd_splitkv_options& splitkv = {},
+                        const fmha_fwd_dynq_options& dynq       = {})
 {
     using TypeConfig = FmhaFwdTypeConfig<DataTypeConfig>;
 
@@ -438,6 +707,55 @@ fwd_result fmha_fwd_run(mode_enum mode,
         page_block_size = 0;
     }
 #endif
+    const bool kv_vectorized = kv.layout == "vectorized";
+    const bool dynamic_q = quant_scale_info::decode(qscale_str).type == quant_scale_enum::dynamic_q;
+    // vectorized and dynamic Q run on the split-kv api alone, whatever the split count
+    const bool force_split = kv_vectorized || dynamic_q;
+    if(kv.layout != "linear" && !kv_vectorized)
+    {
+        std::cerr << "kv_layout must be linear or vectorized" << std::endl;
+        return fwd_result::invalid_args;
+    }
+    // vectorized: the split-kv api reads it (page 64, batch mode, the same head dim for K and V)
+    if(kv_vectorized && (page_block_size != 64 || !is_v_rowmajor || mode != mode_enum::batch ||
+                         ck_tile::numeric_traits<KDataType>::PackedSize != 1 ||
+                         ck_tile::numeric_traits<VDataType>::PackedSize != 1 ||
+                         hdim_q % static_cast<ck_tile::index_t>(16 / sizeof(KDataType)) != 0 ||
+                         hdim_v != hdim_q || 0 < seqlen_knew || 0 < rotary_dim || 0.f < p_drop))
+    {
+        std::cerr << "kv_layout=vectorized needs page_block_size=64, vlayout=r, batch mode, "
+                     "unpacked K/V, "
+                     "hdim_q a multiple of 16 bytes, hdim_v == hdim_q, no appendkv and no dropout"
+                  << std::endl;
+        return fwd_result::invalid_args;
+    }
+    const bool valid_bt_fill = kv.bt_fill == "poison" || kv.bt_fill == "fault";
+    const bool valid_tail_fill =
+        kv.tail_fill == "zero" || kv.tail_fill == "finite" || kv.tail_fill == "nan";
+    if(kv_vectorized && (kv.bt_width < 0 || !valid_bt_fill || !valid_tail_fill))
+    {
+        std::cerr << "kv_layout=vectorized needs bt_width >= 0, bt_fill poison|fault and tail_fill "
+                     "zero|finite|nan"
+                  << std::endl;
+        return fwd_result::invalid_args;
+    }
+    // the gpu reference (-v=2) reads K/V as linear pages
+    if(kv_vectorized && do_validation == 2)
+    {
+        std::cerr << "kv_layout=vectorized validates on the host only (-v=0 or 1)" << std::endl;
+        return fwd_result::invalid_args;
+    }
+    // both run after the host validation
+    if(splitkv.rerun < 0 || ((0 < splitkv.rerun || kv.diff_linear) && do_validation != 1))
+    {
+        std::cerr << "rerun needs to be >= 0; rerun and vectorized_diff need -v=1" << std::endl;
+        return fwd_result::invalid_args;
+    }
+    if(kv.diff_linear && !kv_vectorized)
+    {
+        std::cerr << "vectorized_diff needs kv_layout=vectorized" << std::endl;
+        return fwd_result::invalid_args;
+    }
 
 #if !(CK_TILE_FMHA_FWD_APPENDKV_API || CK_TILE_FMHA_FWD_SPLITKV_API || CK_TILE_FMHA_FWD_PAGEDKV_API)
     if(use_cache_batch_idx)
@@ -478,7 +796,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
     const bool has_batch_padding   = has_batch_q_padding || has_batch_k_padding;
     const bool using_appendkv      = (0 < seqlen_knew || 0 < rotary_dim);
     const bool using_pagedkv       = (0 < page_block_size);
-    const bool using_splitkv       = (num_splits > 1) || use_cache_batch_idx;
+    const bool using_splitkv       = (num_splits > 1) || use_cache_batch_idx || force_split;
     if((using_appendkv || using_pagedkv || using_splitkv) &&
        (has_group_padding || has_batch_padding))
     {
@@ -496,6 +814,41 @@ fwd_result fmha_fwd_run(mode_enum mode,
         return fwd_result::invalid_args;
     }
 
+    // vectorized keeps one seqlen_k per sequence (batch mode otherwise takes the first s_k only); a
+    // shorter list repeats its last value
+    std::vector<ck_tile::index_t> vectorized_seqlen_ks, vectorized_warm_seqlen_ks;
+    if(kv_vectorized)
+    {
+        vectorized_seqlen_ks = seqlen_ks;
+        vectorized_seqlen_ks.resize(batch, seqlen_ks.back());
+        if(!kv.warm_seqlen_k.empty())
+        {
+            vectorized_warm_seqlen_ks = kv.warm_seqlen_k;
+            vectorized_warm_seqlen_ks.resize(batch, kv.warm_seqlen_k.back());
+        }
+        const auto has_negative = [](const std::vector<ck_tile::index_t>& lengths) {
+            return std::any_of(
+                lengths.begin(), lengths.end(), [](ck_tile::index_t len) { return len < 0; });
+        };
+        if(has_negative(vectorized_seqlen_ks) || has_negative(vectorized_warm_seqlen_ks))
+        {
+            std::cerr << "kv_layout=vectorized needs every s_k (and vectorized_warm_sk) >= 0"
+                      << std::endl;
+            return fwd_result::invalid_args;
+        }
+        // a warm-up longer than s_k would take the NaN slots past s_k for keys
+        bool warm_past_seqlen_k = false;
+        for(std::size_t wb = 0; wb < vectorized_warm_seqlen_ks.size(); ++wb)
+            warm_past_seqlen_k |= vectorized_seqlen_ks[wb] < vectorized_warm_seqlen_ks[wb];
+        if(warm_past_seqlen_k && kv.tail_fill == "nan")
+        {
+            std::cerr << "kv_layout=vectorized with tail_fill=nan needs every vectorized_warm_sk "
+                         "<= its s_k"
+                      << std::endl;
+            return fwd_result::invalid_args;
+        }
+    }
+
     std::tie(seqlen_qs, seqlen_ks, seqlen_qpads, seqlen_kpads) =
         generate_missing_seqlens(mode,
                                  batch,
@@ -506,6 +859,8 @@ fwd_result fmha_fwd_run(mode_enum mode,
                                  /*seqlen_k_min=*/0 < seqlen_knew ? seqlen_knew : 0,
                                  need_append_kvcache,
                                  random_engine);
+    if(kv_vectorized)
+        seqlen_ks = vectorized_seqlen_ks;
 
     if(ck_tile::numeric_traits<VDataType>::PackedSize != 0)
     {
@@ -580,12 +935,62 @@ fwd_result fmha_fwd_run(mode_enum mode,
         std::cerr << "row-major MXFP8 V has instances only on gfx1250" << std::endl;
         return fwd_result::no_instance;
     }
+    // dynamic Q: the fp8bf16 d128 batch-mode split-kv instances, without sink; the gpu
+    // reference (-v=2) would read the bf16 Q as fp8
+    if(dynamic_q &&
+       (data_type != "fp8bf16" || hdim_q != 128 || hdim_v != 128 || mode != mode_enum::batch ||
+        mask.sink > 0 || init_sink_value != 0 || do_validation == 2))
+    {
+        std::cerr << "qscale=dynq needs prec=fp8bf16, d=d_v=128, batch mode, no sink and -v=0|1"
+                  << std::endl;
+        return fwd_result::invalid_args;
+    }
+    if(!dynq_valid_q_fill(dynq.q_fill))
+    {
+        std::cerr << "q_fill must be init|spike|range|zero|tiny|round|overshoot|ftz|const"
+                  << std::endl;
+        return fwd_result::invalid_args;
+    }
+    if(!dynamic_q && (dynq.q_fill != "init" || !dynq.zero_heads.empty() || dynq.diff_pt))
+    {
+        std::cerr << "q_fill, q_zero_heads and dynq_diff need qscale=dynq" << std::endl;
+        return fwd_result::invalid_args;
+    }
+    if(std::any_of(dynq.zero_heads.begin(), dynq.zero_heads.end(), [&](ck_tile::index_t h) {
+           return h < 0 || nhead <= h;
+       }))
+    {
+        std::cerr << "q_zero_heads must be in [0, h)" << std::endl;
+        return fwd_result::invalid_args;
+    }
+    if(dynq.k_descale < 0.f ||
+       (0.f < dynq.k_descale && qscale.type != quant_scale_enum::pertensor && !dynamic_q))
+    {
+        std::cerr << "k_descale needs qscale=pt|dynq and a value > 0 (0: the default)" << std::endl;
+        return fwd_result::invalid_args;
+    }
+    // runs after the host validation
+    if(dynq.diff_pt && do_validation != 1)
+    {
+        std::cerr << "dynq_diff needs -v=1" << std::endl;
+        return fwd_result::invalid_args;
+    }
 
     if(p_drop < 0.0f || p_drop > 1.0f)
     {
         std::cerr << "The value of p_drop should be 0~1" << std::endl;
         return fwd_result::invalid_args;
     }
+#if CK_TILE_FMHA_FWD_SPLITKV_API || CK_TILE_FMHA_FWD_PAGEDKV_API
+    const auto ignore_dropout = [&p_drop]() {
+        std::cerr << "dropout is not supported by split-kv kernels. ignoring the 'p_drop' option"
+                  << std::endl;
+        p_drop = 0.0f;
+    };
+    // before the num_splits heuristic, which leaves num_splits 0 under dropout
+    if(0 < p_drop && force_split)
+        ignore_dropout();
+#endif
 
     // Every descale is dequantized_max/quantized_max with quantized_max taken as the format
     // maximum, which treats the tensors as the image of an fp32 tensor whose amax is qkv_max.
@@ -689,7 +1094,9 @@ fwd_result fmha_fwd_run(mode_enum mode,
             flop += nhead * (static_cast<std::size_t>(2) * mask.get_unmaskarea() * hdim_q +
                              static_cast<std::size_t>(2) * mask.get_unmaskarea() * hdim_v);
 
-            num_byte += nhead * (sizeof(QDataType) * real_seqlen_q * hdim_q /
+            // dynamic Q reads bf16 Q
+            const std::size_t q_bytes = dynamic_q ? sizeof(ck_tile::bf16_t) : sizeof(QDataType);
+            num_byte += nhead * (q_bytes * real_seqlen_q * hdim_q /
                                      ck_tile::numeric_traits<QDataType>::PackedSize +
                                  sizeof(ODataType) * real_seqlen_q * hdim_v);
             num_byte += nhead_k * (sizeof(KDataType) * real_seqlen_k * hdim_q /
@@ -699,10 +1106,27 @@ fwd_result fmha_fwd_run(mode_enum mode,
         }
     }
 
+    // vectorized also maps the pages the warm-up lengths need
+    ck_tile::index_t paged_seqlen_k = max_seqlen_k;
+    for(const ck_tile::index_t warm_seqlen_k : vectorized_warm_seqlen_ks)
+        paged_seqlen_k = std::max(paged_seqlen_k, warm_seqlen_k);
     const ck_tile::index_t max_num_page_blocks =
         (0 < page_block_size
-             ? batch * std::max(1, ck_tile::integer_divide_ceil(max_seqlen_k, page_block_size))
+             ? batch * std::max(1, ck_tile::integer_divide_ceil(paged_seqlen_k, page_block_size))
              : 0);
+    // vectorized: the pool ends with one poison page, all NaN, named by the unused table entries
+    const ck_tile::index_t num_pool_pages = max_num_page_blocks + (kv_vectorized ? 1 : 0);
+    const ck_tile::index_t max_pages_per_seq =
+        (0 < page_block_size ? max_num_page_blocks / batch : 0);
+    // vectorized rows may be wider than the longest sequence, as sglang's are
+    const ck_tile::index_t block_table_cols =
+        (kv_vectorized && 0 < kv.bt_width ? kv.bt_width : max_pages_per_seq);
+    if(block_table_cols < max_pages_per_seq)
+    {
+        std::cerr << "bt_width " << block_table_cols << " is below the " << max_pages_per_seq
+                  << " pages of the longest sequence" << std::endl;
+        return fwd_result::invalid_args;
+    }
 
     // legalize num_splits according to other options
     if(num_splits < 1)
@@ -710,14 +1134,17 @@ fwd_result fmha_fwd_run(mode_enum mode,
         int nhead_merged        = nhead;
         int max_seqlen_q_merged = max_seqlen_q;
         // When max_seqlen_q == 1 and multiple head groups are merged (kMergeNumHeadGroupsSeqLenQ)
-        // then more splits are required. With a mask or a sink, only the gfx125 fp16/bf16 (TDM)
-        // instances merge, and not with both.
-        const bool tdm =
-            ck_tile::is_gfx125_supported() && (data_type == "fp16" || data_type == "bf16");
+        // then more splits are required. With a mask or a sink, only the gfx125 fp16/bf16/fp8bf16
+        // (TDM) instances merge, and not with both.
+        const bool tdm = ck_tile::is_gfx125_supported() &&
+                         (data_type == "fp16" || data_type == "bf16" || data_type == "fp8bf16");
         const bool has_sink = mask.sink > 0 || init_sink_value != 0;
         const bool merges_heads =
             mask.type == mask_enum::no_mask ? (!has_sink || tdm) : (tdm && !has_sink);
-        if(bias.type == bias_enum::no_bias && merges_heads && max_seqlen_q == 1 && nhead_k < nhead)
+        // one query token of q heads that merge into a head group, of one head too
+        const bool merged_decode =
+            bias.type == bias_enum::no_bias && merges_heads && max_seqlen_q == 1;
+        if(merged_decode && nhead_k < nhead)
         {
             nhead_merged        = nhead_k;
             max_seqlen_q_merged = max_seqlen_q * (nhead / nhead_k);
@@ -735,13 +1162,12 @@ fwd_result fmha_fwd_run(mode_enum mode,
                     max_seqlen_q,
                     max_seqlen_k,
                     mask.type == mask_enum::mask_top_left)};
-            const int start =
-                range_mask.GetSinkTileRangeAlongX(0, ck_tile::number<1>{}, ck_tile::number<64>{})
-                    .at(ck_tile::number<1>{});
-            const int end = range_mask
-                                .GetSinkTileRangeAlongX(
-                                    max_seqlen_q - 1, ck_tile::number<1>{}, ck_tile::number<64>{})
-                                .at(ck_tile::number<2>{});
+            constexpr auto key_tile = ck_tile::number<64>{};
+            const int start = range_mask.GetSinkTileRangeAlongX(0, ck_tile::number<1>{}, key_tile)
+                                  .at(ck_tile::number<1>{});
+            const int end =
+                range_mask.GetSinkTileRangeAlongX(max_seqlen_q - 1, ck_tile::number<1>{}, key_tile)
+                    .at(ck_tile::number<2>{});
             return std::max(end - start, 0);
         }();
         num_splits = override_num_splits_if_necessary(batch,
@@ -752,6 +1178,78 @@ fwd_result fmha_fwd_run(mode_enum mode,
                                                       hdim_v,
                                                       p_drop,
                                                       num_splits);
+        // The fp8bf16 d128 decode instances combine up to a cluster of splits themselves
+        // (FmhaFwdSplitKVKernel::kClusterCombine), so they take a cluster of splits at most, or
+        // several whole clusters on very long ranges. With S the splits of a 256-workgroup grid
+        // (a power of two), the paged instances take:
+        // - up to S tiles: a split a tile from four tiles on (fewer run faster as one split,
+        //   which writes the output itself), rounded up to a power of two (the splits past
+        //   the last tile are empty);
+        // - up to 2 S tiles: S / 2 splits, and beyond S splits. Splits of three tiles and more
+        //   run every warp on tiles of its own, which is the faster the fewer tiles a warp has;
+        // - 512 workgroups while a split would have 28 tiles or more on the narrower grid and
+        //   has 72 or fewer on the wider one (longer splits are bound by memory, which more
+        //   workgroups do not help);
+        // - very long ranges of a few sequences leave most of that grid idle: there they take
+        //   several clusters a tile, with 8 tiles or more a split.
+        // The linear instances have the cooperative loop of qr_tdm_pingpong only: they take
+        // two tiles or more a split on a grid of at most 512 workgroups, up to a cluster of
+        // splits, and on longer ranges keep the split count above and the combine kernel.
+        const int max_cluster = ck_tile::get_max_cluster_size();
+        if(tdm && data_type == "fp8bf16" && hdim_q == 128 && hdim_v == 128 &&
+           mode == mode_enum::batch && (qscale.type == quant_scale_enum::pertensor || dynamic_q) &&
+           merged_decode && p_drop == 0.0f && 1 < max_cluster)
+        {
+            constexpr int kN0                = 64;
+            constexpr int kMaxWorkgroup      = 512;
+            constexpr int kLongWorkgroup     = 256;
+            constexpr int kLongTiles         = 8;  // a split
+            constexpr int kWideTilesEnd      = 72; // a split on the 512-workgroup grid
+            constexpr int kWideFromLongTiles = 28; // a split on the 256-workgroup grid
+            constexpr int kGroupedTiles      = 512;
+            constexpr int kMaxClusters       = 8; // a tile
+            const int num_kv_tiles           = ck_tile::integer_divide_ceil(seqlen_k_in_mask, kN0);
+            const int num_m_blocks  = ck_tile::integer_divide_ceil(max_seqlen_q_merged, 16);
+            const int num_heads     = batch * nhead_merged * num_m_blocks;
+            const auto power_of_two = [](int limit) {
+                int n = 1;
+                while(2 * n <= limit)
+                    n *= 2;
+                return n;
+            };
+            const int long_splits = power_of_two(std::min(max_cluster, kLongWorkgroup / num_heads));
+            const int wide_splits = power_of_two(std::min(max_cluster, kMaxWorkgroup / num_heads));
+            const int short_splits =
+                power_of_two(std::min({max_cluster, num_kv_tiles / 2, kMaxWorkgroup / num_heads}));
+            const auto power_of_two_ceil = [](int n) {
+                int p = 1;
+                while(p < n)
+                    p *= 2;
+                return p;
+            };
+            constexpr int kPerTileTiles = 4; // from which a split takes one tile
+            const int per_tile_splits =
+                kPerTileTiles <= num_kv_tiles
+                    ? std::min(power_of_two(
+                                   std::min(max_cluster, std::max(1, kLongWorkgroup / num_heads))),
+                               power_of_two_ceil(num_kv_tiles))
+                    : 1;
+            const int clusters =
+                power_of_two(std::min({kMaxClusters,
+                                       kLongWorkgroup / (num_heads * max_cluster),
+                                       num_kv_tiles / (kLongTiles * max_cluster)}));
+            if(kv_vectorized && 1 < clusters && kGroupedTiles <= num_kv_tiles)
+                num_splits = clusters * max_cluster;
+            else if(kv_vectorized && kWideFromLongTiles * long_splits <= num_kv_tiles &&
+                    num_kv_tiles <= kWideTilesEnd * wide_splits)
+                num_splits = wide_splits;
+            else if(kv_vectorized)
+                num_splits = num_kv_tiles <= long_splits       ? per_tile_splits
+                             : num_kv_tiles <= 2 * long_splits ? std::max(1, long_splits / 2)
+                                                               : long_splits;
+            else if(num_splits <= max_cluster)
+                num_splits = std::max(num_splits, short_splits);
+        }
     }
     if(128 < num_splits)
     {
@@ -772,7 +1270,9 @@ fwd_result fmha_fwd_run(mode_enum mode,
         !(0 < seqlen_knew) && !(0 < rotary_dim) &&
         ck_tile::get_device_name().compare(0, 7, "gfx1100") == 0;
     const ck_tile::index_t page_alignment = requires_splitkv_page_support ? 16 : 128;
-    if(need_aligned_page && 0 < page_block_size && !(page_block_size % page_alignment == 0))
+    // the vectorized layout has pages of one 64-key tile (checked with the layout)
+    if(need_aligned_page && !kv_vectorized && 0 < page_block_size &&
+       !(page_block_size % page_alignment == 0))
     {
         std::cerr << "only paged-kvcache block size divisible by " << page_alignment
                   << " are currently supported" << std::endl;
@@ -780,11 +1280,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
     }
 #if CK_TILE_FMHA_FWD_SPLITKV_API || CK_TILE_FMHA_FWD_PAGEDKV_API
     if(0 < p_drop && (1 < num_splits || use_kvcache))
-    {
-        std::cerr << "dropout is not supported by split-kv kernels. ignoring the 'p_drop' option"
-                  << std::endl;
-        p_drop = 0.0f;
-    }
+        ignore_dropout();
 #endif
 
     static const auto get_lengths = [](bool permute,
@@ -860,11 +1356,18 @@ fwd_result fmha_fwd_run(mode_enum mode,
 
     ck_tile::HostTensor<QDataType> q_host(
         get_lengths(i_perm, shape_batch, nhead, shape_seqlen_q, hdim_q));
+    // dynamic Q: the kernel reads q_in_host; q_host is its per-row quantization for the reference,
+    // with the rows' dequant scales in q_scale_host (batch, nhead, seqlen_q)
+    ck_tile::HostTensor<ck_tile::bf16_t> q_in_host(
+        dynamic_q ? get_lengths(i_perm, shape_batch, nhead, shape_seqlen_q, hdim_q)
+                  : std::array<ck_tile::index_t, 4>{1, 1, 1, 1});
+    ck_tile::HostTensor<float> q_scale_host(
+        dynamic_q ? std::array<ck_tile::index_t, 3>{shape_batch, nhead, shape_seqlen_q}
+                  : std::array<ck_tile::index_t, 3>{1, 1, 1});
     ck_tile::HostTensor<SMPLComputeDataType> sink_host({nhead});
     ck_tile::HostTensor<KDataType> k_host(
-        0 < page_block_size
-            ? get_lengths(i_perm, max_num_page_blocks, nhead_k, page_block_size, hdim_q)
-            : get_lengths(i_perm, shape_batch, nhead_k, shape_seqlen_k, hdim_q));
+        0 < page_block_size ? get_lengths(i_perm, num_pool_pages, nhead_k, page_block_size, hdim_q)
+                            : get_lengths(i_perm, shape_batch, nhead_k, shape_seqlen_k, hdim_q));
     /// NOTICE: always use same shape for knew_host & vnew_host in batch/group mode
     ck_tile::HostTensor<KDataType> knew_host(
         0 < seqlen_knew
@@ -873,8 +1376,8 @@ fwd_result fmha_fwd_run(mode_enum mode,
     ck_tile::HostTensor<VDataType> v_host(
         0 < page_block_size
             ? (is_v_rowmajor
-                   ? get_lengths(i_perm, max_num_page_blocks, nhead_k, page_block_size, hdim_v)
-                   : get_lengths(i_perm, max_num_page_blocks, nhead_k, hdim_v, page_block_size))
+                   ? get_lengths(i_perm, num_pool_pages, nhead_k, page_block_size, hdim_v)
+                   : get_lengths(i_perm, num_pool_pages, nhead_k, hdim_v, page_block_size))
             : (is_v_rowmajor ? get_lengths(i_perm, shape_batch, nhead_k, shape_seqlen_k, hdim_v)
                              : get_lengths(i_perm, shape_batch, nhead_k, hdim_v, shape_seqlen_k)));
     ck_tile::HostTensor<VDataType> vnew_host(
@@ -896,19 +1399,20 @@ fwd_result fmha_fwd_run(mode_enum mode,
     auto [rotary_cos_host, rotary_sin_host] = generate_rotary_cos_sin<KDataType>(
         std::max(shape_seqlen_q, shape_seqlen_k), rotary_dim, next_seed());
 
+    const bool uses_split_workspace = 1 < num_splits || use_kvcache || force_split;
     ck_tile::HostTensor<LSEDataType> lse_acc_host(
-        1 < num_splits || use_kvcache ? std::array<ck_tile::index_t, 4>{shape_batch,
-                                                                        pack_gqa_nhead,
-                                                                        num_splits,
-                                                                        pack_gqa_seqlen_q}
-                                      : std::array<ck_tile::index_t, 4>{1, 1, 1, 1});
+        uses_split_workspace ? std::array<ck_tile::index_t, 4>{shape_batch,
+                                                               pack_gqa_nhead,
+                                                               num_splits,
+                                                               pack_gqa_seqlen_q}
+                             : std::array<ck_tile::index_t, 4>{1, 1, 1, 1});
     ck_tile::HostTensor<OaccDataType> o_acc_host(
-        1 < num_splits || use_kvcache ? std::array<ck_tile::index_t, 5>{shape_batch,
-                                                                        pack_gqa_nhead,
-                                                                        num_splits,
-                                                                        pack_gqa_seqlen_q,
-                                                                        hdim_v}
-                                      : std::array<ck_tile::index_t, 5>{1, 1, 1, 1, 1});
+        uses_split_workspace ? std::array<ck_tile::index_t, 5>{shape_batch,
+                                                               pack_gqa_nhead,
+                                                               num_splits,
+                                                               pack_gqa_seqlen_q,
+                                                               hdim_v}
+                             : std::array<ck_tile::index_t, 5>{1, 1, 1, 1, 1});
 
     const ck_tile::index_t hdim_q_scale = ck_tile::integer_divide_ceil(hdim_q, kQKScaleGranularity);
     // batch mode stores V scales per batch; group mode packs all batches along seqlen
@@ -970,7 +1474,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
                    : std::array<ck_tile::index_t, 4>{1, 1, 1, 1});
 
     ck_tile::HostTensor<int32_t> block_table_host(
-        0 < page_block_size ? std::array<ck_tile::index_t, 2>{batch, max_num_page_blocks / batch}
+        0 < page_block_size ? std::array<ck_tile::index_t, 2>{batch, block_table_cols}
                             : std::array<ck_tile::index_t, 2>{1, 1});
 
     ck_tile::HostTensor<int32_t> cache_batch_idx_host(use_cache_batch_idx
@@ -1097,7 +1601,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
                        ? 1
                        : 3);
     }
-    else if(qscale.type == quant_scale_enum::pertensor)
+    else if(qscale.type == quant_scale_enum::pertensor || dynamic_q)
     {
         float q_dtype_max = ck_tile::type_convert<float>(ck_tile::numeric<QDataType>::max());
         float k_dtype_max = ck_tile::type_convert<float>(ck_tile::numeric<KDataType>::max());
@@ -1105,9 +1609,13 @@ fwd_result fmha_fwd_run(mode_enum mode,
 
         float qkv_max = 3.f;
 
+        // split-KV: a different amax per tensor, so a descale read from the wrong pointer shows
+        // (dynamic Q reads no Q descale)
         q_descale_host(0) = qkv_max / q_dtype_max;
-        k_descale_host(0) = qkv_max / k_dtype_max;
-        v_descale_host(0) = qkv_max / v_dtype_max;
+        k_descale_host(0) = (1 < num_splits || force_split ? 2.5f : qkv_max) / k_dtype_max;
+        v_descale_host(0) = (1 < num_splits || force_split ? 1.5f : qkv_max) / v_dtype_max;
+        if(0.f < dynq.k_descale)
+            k_descale_host(0) = dynq.k_descale;
     }
     else if(qscale.type == quant_scale_enum::blockscale)
     {
@@ -1162,6 +1670,80 @@ fwd_result fmha_fwd_run(mode_enum mode,
 
     iota_shuffle(block_table_host.begin(), block_table_host.end(), 0, random_engine);
     iota_shuffle(cache_batch_idx_host.begin(), cache_batch_idx_host.end(), 0, random_engine);
+    // K/V element (page, kv head, slot, d) of the paged host tensors, whatever i_perm says
+    const auto paged_at = [&](auto& tensor,
+                              ck_tile::index_t page,
+                              ck_tile::index_t h,
+                              ck_tile::index_t s,
+                              ck_tile::index_t d) -> auto& {
+        return i_perm ? tensor(page, h, s, d) : tensor(page, s, h, d);
+    };
+    if(kv_vectorized)
+    {
+        // sglang's pool: row wb of the block table names sequence wb's pages, scattered over the
+        // pool; the entries past them name the poison page (bt_fill=poison) or an id outside the
+        // pool (bt_fill=fault), neither of which the kernel may read. page_outside_pool is far past
+        // any pool this runner allocates, so its address is expected to be unmapped.
+        constexpr int32_t page_outside_pool = 0x3fffffff;
+        const int32_t poison_page           = max_num_page_blocks;
+        const int32_t unused_page = (kv.bt_fill == "fault" ? page_outside_pool : poison_page);
+        std::vector<int32_t> shuffled_pages(max_num_page_blocks);
+        iota_shuffle(shuffled_pages.begin(), shuffled_pages.end(), 0, random_engine);
+        for(ck_tile::index_t wb = 0; wb < batch; ++wb)
+        {
+            ck_tile::index_t mapped_seqlen_k = seqlen_ks[wb];
+            if(!vectorized_warm_seqlen_ks.empty())
+                mapped_seqlen_k = std::max(mapped_seqlen_k, vectorized_warm_seqlen_ks[wb]);
+            const ck_tile::index_t used_pages =
+                ck_tile::integer_divide_ceil(mapped_seqlen_k, page_block_size);
+            for(ck_tile::index_t j = 0; j < block_table_cols; ++j)
+                block_table_host(wb, j) =
+                    (j < used_pages ? shuffled_pages[wb * max_pages_per_seq + j] : unused_page);
+        }
+
+        // within the fp8 range, and a range uniform_real_distribution<float> takes for wider types
+        constexpr float kFiniteTailMax = 448.f;
+        const float k_max              = std::min(
+            ck_tile::type_convert<float>(ck_tile::numeric<KDataType>::max()), kFiniteTailMax);
+        std::uniform_real_distribution<float> finite_value(-k_max, k_max);
+        // the value of a slot past seqlen_k, as tail_fill says
+        const auto tail_value = [&](auto nan) {
+            using T = decltype(nan);
+            if(kv.tail_fill == "nan")
+                return nan;
+            if(kv.tail_fill == "zero")
+                return ck_tile::type_convert<T>(0.f);
+            return ck_tile::type_convert<T>(finite_value(random_engine));
+        };
+        const auto k_nan = ck_tile::numeric<KDataType>::quiet_NaN();
+        const auto v_nan = ck_tile::numeric<VDataType>::quiet_NaN();
+
+        // the poison page is NaN throughout
+        for(ck_tile::index_t h = 0; h < nhead_k; ++h)
+            for(ck_tile::index_t s = 0; s < page_block_size; ++s)
+            {
+                for(ck_tile::index_t d = 0; d < hdim_q; ++d)
+                    paged_at(k_host, poison_page, h, s, d) = k_nan;
+                for(ck_tile::index_t d = 0; d < hdim_v; ++d)
+                    paged_at(v_host, poison_page, h, s, d) = v_nan;
+            }
+
+        // the slots of a last page past seqlen_k (of the validated run, not the warm-up one)
+        for(ck_tile::index_t wb = 0; wb < batch; ++wb)
+        {
+            if(seqlen_ks[wb] % page_block_size == 0) // also an empty sequence
+                continue;
+            const int32_t page = block_table_host(wb, seqlen_ks[wb] / page_block_size);
+            for(ck_tile::index_t s = seqlen_ks[wb] % page_block_size; s < page_block_size; ++s)
+                for(ck_tile::index_t h = 0; h < nhead_k; ++h)
+                {
+                    for(ck_tile::index_t d = 0; d < hdim_q; ++d)
+                        paged_at(k_host, page, h, s, d) = tail_value(k_nan);
+                    for(ck_tile::index_t d = 0; d < hdim_v; ++d)
+                        paged_at(v_host, page, h, s, d) = tail_value(v_nan);
+                }
+        }
+    }
     if(init_sink_value != 0)
     {
         // Keep the sink small and centered near zero. A sink far above rowmax makes
@@ -1171,7 +1753,98 @@ fwd_result fmha_fwd_run(mode_enum mode,
         // hides tile-window offset bugs in the sink path.
         ck_tile::FillUniformDistribution<SMPLComputeDataType>{-1.f, 1.f, next_seed()}(sink_host);
     }
-    ck_tile::DeviceMem q_buf(q_host.get_element_space_size_in_bytes());
+    if constexpr(std::is_same_v<DataTypeConfig, FmhaFwdFp8Bf16>)
+    {
+        if(dynamic_q)
+        {
+            std::vector<ck_tile::bf16_t> row(hdim_q);
+            for(ck_tile::index_t b = 0; b < shape_batch; ++b)
+                for(ck_tile::index_t h = 0; h < nhead; ++h)
+                    for(ck_tile::index_t s = 0; s < shape_seqlen_q; ++s)
+                    {
+                        const bool zero_head =
+                            std::find(dynq.zero_heads.begin(), dynq.zero_heads.end(), h) !=
+                            dynq.zero_heads.end();
+                        dynq_fill_q_row(zero_head ? "zero" : dynq.q_fill,
+                                        (b * nhead + h) * shape_seqlen_q + s,
+                                        row,
+                                        random_engine);
+                        float amax = 0.f;
+                        for(const ck_tile::bf16_t x : row)
+                            amax = std::max(amax, std::abs(ck_tile::type_convert<float>(x)));
+                        const float scale = dynq_row_quantizer::scale(amax);
+                        const float inv   = dynq_row_quantizer::inv(scale);
+                        for(ck_tile::index_t d = 0; d < hdim_q; ++d)
+                        {
+                            auto& q_in = i_perm ? q_in_host(b, h, s, d) : q_in_host(b, s, h, d);
+                            auto& q    = i_perm ? q_host(b, h, s, d) : q_host(b, s, h, d);
+                            q_in       = row[d];
+                            q          = dynq_row_quantizer::quantize(row[d], inv);
+                        }
+                        q_scale_host(b, h, s) = scale;
+                    }
+            if(dynq.diff_pt && std::adjacent_find(q_scale_host.begin(),
+                                                  q_scale_host.end(),
+                                                  std::not_equal_to<>{}) != q_scale_host.end())
+            {
+                std::cerr << "dynq_diff needs one Q scale on every row (q_fill=spike)" << std::endl;
+                return fwd_result::invalid_args;
+            }
+        }
+    }
+    if(kv_vectorized && !kv.dump_vec5d.empty())
+    {
+        const auto write = [&](const std::string& suffix, const void* data, std::size_t size) {
+            std::ofstream file(kv.dump_vec5d + suffix, std::ios::binary);
+            file.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+            return static_cast<bool>(file);
+        };
+        const auto k_vectorized = to_vectorized_k(k_host, i_perm);
+        const auto v_vectorized = to_vectorized_v(v_host, i_perm);
+        bool written =
+            write("_k_paged.bin", k_host.data(), k_host.get_element_space_size_in_bytes()) &&
+            write("_v_paged.bin", v_host.data(), v_host.get_element_space_size_in_bytes()) &&
+            write("_k_vec5d.bin", k_vectorized.data(), k_vectorized.size() * sizeof(KDataType)) &&
+            write("_v_vec5d.bin", v_vectorized.data(), v_vectorized.size() * sizeof(VDataType)) &&
+            write("_block_table.bin",
+                  block_table_host.data(),
+                  block_table_host.get_element_space_size_in_bytes());
+        {
+            std::ofstream meta(kv.dump_vec5d + "_meta.json");
+            meta << "{\"blocks\": " << num_pool_pages << ", \"nhead_k\": " << nhead_k
+                 << ", \"bt_width\": " << block_table_cols
+                 << ", \"poison_page\": " << max_num_page_blocks << ", \"bt_fill\": \""
+                 << kv.bt_fill << "\", \"page\": " << page_block_size << ", \"hdim_q\": " << hdim_q
+                 << ", \"hdim_v\": " << hdim_v << ", \"i_perm\": " << (i_perm ? "true" : "false")
+                 << ", \"dtype\": \"" << data_type << "\", \"elem_size_k\": " << sizeof(KDataType)
+                 << ", \"elem_size_v\": " << sizeof(VDataType) << ", \"batch\": " << batch
+                 << ", \"seqlen_k\": [";
+            for(std::size_t i = 0; i < seqlen_ks.size(); ++i)
+                meta << (i == 0 ? "" : ", ") << seqlen_ks[i];
+            meta << "], \"warm_seqlen_k\": [";
+            for(std::size_t i = 0; i < vectorized_warm_seqlen_ks.size(); ++i)
+                meta << (i == 0 ? "" : ", ") << vectorized_warm_seqlen_ks[i];
+            meta << "]}\n";
+            written = written && static_cast<bool>(meta);
+        }
+        if(!written)
+        {
+            std::cerr << "failed to write the vec5d dump " << kv.dump_vec5d << "_*" << std::endl;
+            return fwd_result::failure;
+        }
+        std::cout << "vec5d dump written to " << kv.dump_vec5d << "_*" << std::endl;
+        return fwd_result::success;
+    }
+#if !CK_TILE_FMHA_FWD_SPLITKV_API
+    if(kv_vectorized)
+    {
+        std::cerr << "kv_layout=vectorized runs through the split-kv api, which is not built"
+                  << std::endl;
+        return fwd_result::invalid_args;
+    }
+#endif
+    ck_tile::DeviceMem q_buf(dynamic_q ? q_in_host.get_element_space_size_in_bytes()
+                                       : q_host.get_element_space_size_in_bytes());
     ck_tile::DeviceMem k_buf(k_host.get_element_space_size_in_bytes());
     ck_tile::DeviceMem v_buf(v_host.get_element_space_size_in_bytes());
     ck_tile::DeviceMem sink_buf(sink_host.get_element_space_size_in_bytes());
@@ -1188,6 +1861,10 @@ fwd_result fmha_fwd_run(mode_enum mode,
     ck_tile::DeviceMem scale_seqstart_v_buf(seqstart_v_scale_host.size() * sizeof(int32_t));
     ck_tile::DeviceMem lse_acc_buf(lse_acc_host.get_element_space_size_in_bytes());
     ck_tile::DeviceMem o_acc_buf(o_acc_host.get_element_space_size_in_bytes());
+    // fmha_fwd_splitkv_args::split_counters_ptr
+    ck_tile::DeviceMem split_counters_buf(static_cast<std::size_t>(batch) * nhead *
+                                          ck_tile::kMaxClusterWorkgroups * sizeof(int32_t));
+    split_counters_buf.SetZero();
     ck_tile::DeviceMem lse_buf(lse_host.get_element_space_size_in_bytes());
     ck_tile::DeviceMem max_logits_buf(max_logits_host.get_element_space_size_in_bytes());
     ck_tile::DeviceMem o_buf(o_host.get_element_space_size_in_bytes());
@@ -1223,9 +1900,20 @@ fwd_result fmha_fwd_run(mode_enum mode,
     ck_tile::DeviceMem block_table_buf(block_table_host.get_element_space_size_in_bytes());
     ck_tile::DeviceMem cache_batch_idx_buf(cache_batch_idx_host.get_element_space_size_in_bytes());
 
-    q_buf.ToDevice(q_host.data());
-    k_buf.ToDevice(k_host.data());
-    v_buf.ToDevice(v_host.data());
+    if(dynamic_q)
+        q_buf.ToDevice(q_in_host.data());
+    else
+        q_buf.ToDevice(q_host.data());
+    if(kv_vectorized)
+    {
+        k_buf.ToDevice(to_vectorized_k(k_host, i_perm).data());
+        v_buf.ToDevice(to_vectorized_v(v_host, i_perm).data());
+    }
+    else
+    {
+        k_buf.ToDevice(k_host.data());
+        v_buf.ToDevice(v_host.data());
+    }
     sink_buf.ToDevice(sink_host.data());
     knew_buf.ToDevice(knew_host.data());
     vnew_buf.ToDevice(vnew_host.data());
@@ -1310,6 +1998,10 @@ fwd_result fmha_fwd_run(mode_enum mode,
         }
         std::cout << "]";
     };
+    if(kv_vectorized)
+        print_vec("vectorized s_k", seqlen_ks);
+    if(dynamic_q)
+        std::cout << ", q_fill:" << dynq.q_fill;
 
     if(has_group_padding)
     {
@@ -1372,6 +2064,15 @@ fwd_result fmha_fwd_run(mode_enum mode,
             {
                 traits.has_dropout = (p_drop > 0.0f);
                 traits.qscale_type = qscale.type;
+            }
+            else if constexpr(std::is_same_v<fmha_fwd_splitkv_traits,
+                                             std::decay_t<decltype(traits)>>)
+            {
+                traits.qscale_type = qscale.type;
+                traits.kv_memory_layout =
+                    kv_vectorized
+                        ? ck_tile::BlockAttentionKVCacheMemoryLayoutEnum::VECTORIZED_LAYOUT
+                        : ck_tile::BlockAttentionKVCacheMemoryLayoutEnum::LINEAR_LAYOUT;
             }
             else if constexpr(std::is_same_v<fmha_fwd_pagedkv_traits,
                                              std::decay_t<decltype(traits)>>)
@@ -1477,7 +2178,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
         const ck_tile::index_t batch_stride_o_acc =
             (pack_gqa_nhead_ * num_splits * pack_gqa_seqlen_q_ * hdim_v);
         const ck_tile::index_t batch_stride_o = (pack_gqa_nhead_ * pack_gqa_seqlen_q_ * hdim_v);
-        const ck_tile::index_t batch_stride_block_table = (max_num_page_blocks / batch);
+        const ck_tile::index_t batch_stride_block_table = block_table_cols;
         const ck_tile::index_t batch_stride_q_descale   = num_block_scale_q * nhead;
         const ck_tile::index_t batch_stride_k_descale   = num_block_scale_kv * nhead_k;
         const ck_tile::index_t batch_stride_v_descale   = num_block_scale_kv * nhead_k;
@@ -1731,8 +2432,9 @@ fwd_result fmha_fwd_run(mode_enum mode,
             }
             else if constexpr(std::is_same_v<fmha_fwd_splitkv_args, std::decay_t<decltype(args)>>)
             {
-                args.lse_acc_ptr = lse_acc_buf.GetDeviceBuffer();
-                args.o_acc_ptr   = o_acc_buf.GetDeviceBuffer();
+                args.lse_acc_ptr        = lse_acc_buf.GetDeviceBuffer();
+                args.o_acc_ptr          = o_acc_buf.GetDeviceBuffer();
+                args.split_counters_ptr = split_counters_buf.GetDeviceBuffer();
 
                 args.block_table_ptr =
                     (0 < page_block_size ? block_table_buf.GetDeviceBuffer() : nullptr);
@@ -1744,6 +2446,20 @@ fwd_result fmha_fwd_run(mode_enum mode,
                     (use_cache_batch_idx ? cache_batch_idx_buf.GetDeviceBuffer() : nullptr);
 
                 args.num_splits = num_splits;
+                // fp8 static quant is not used here
+                args.scale_p = 1.f;
+                args.scale_o = 1.f;
+                if(qscale.type == quant_scale_enum::pertensor)
+                {
+                    args.q_descale_ptr = q_descale_buf.GetDeviceBuffer();
+                    args.k_descale_ptr = k_descale_buf.GetDeviceBuffer();
+                    args.v_descale_ptr = v_descale_buf.GetDeviceBuffer();
+                }
+                else if(dynamic_q)
+                {
+                    args.k_descale_ptr = k_descale_buf.GetDeviceBuffer();
+                    args.v_descale_ptr = v_descale_buf.GetDeviceBuffer();
+                }
                 // the kernel reads each group's seqlen_q, so the grid and the head merging
                 // choice need the longest one rather than the total
                 if(mode == mode_enum::group)
@@ -1767,6 +2483,18 @@ fwd_result fmha_fwd_run(mode_enum mode,
                     ((mode == mode_enum::batch && use_kvcache) || 0 <= k_paddings_[0]
                          ? seqlen_k_buf.GetDeviceBuffer()
                          : nullptr);
+                if(kv_vectorized)
+                {
+                    // the vectorized pool is (pages, nhead_k, ...) whatever i_perm says, one
+                    // page * hdim block per (page, head) for K and V alike; stride_k / stride_v
+                    // are not read
+                    args.nhead_stride_k = page_block_size * hdim_q;
+                    args.nhead_stride_v = page_block_size * hdim_v;
+                    args.batch_stride_k = nhead_k * page_block_size * hdim_q;
+                    args.batch_stride_v = nhead_k * page_block_size * hdim_v;
+                    // the kernel takes the lengths from seqlen_k_ptr
+                    args.seqlen_k = kv.host_seqlen_k < 0 ? max_seqlen_k : kv.host_seqlen_k;
+                }
             }
             else if constexpr(std::is_same_v<fmha_fwd_pagedkv_args, std::decay_t<decltype(args)>>)
             {
@@ -1877,7 +2605,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
     auto run_fwd = [&](const ck_tile::stream_config& sc) {
 #if CK_TILE_FMHA_FWD_BATCH_PREFILL_API
         // batch_prefill: group mode + paged KV, tested against the same CPU reference
-        if(1 == num_splits && use_kvcache && mode == mode_enum::group)
+        if(1 == num_splits && use_kvcache && mode == mode_enum::group && !force_split)
         {
             fmha_batch_prefill_traits bp_traits;
             init_traits(bp_traits);
@@ -1891,7 +2619,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
         }
 #endif // CK_TILE_FMHA_FWD_BATCH_PREFILL_API
 #if CK_TILE_FMHA_FWD_PAGEDKV_API
-        if(1 == num_splits && use_kvcache && !requires_splitkv_page_support)
+        if(1 == num_splits && use_kvcache && !force_split && !requires_splitkv_page_support)
         {
             fmha_fwd_pagedkv_traits fmha_pagedkv_traits;
             init_traits(fmha_pagedkv_traits);
@@ -1910,7 +2638,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
         }
 #endif // CK_TILE_FMHA_FWD_PAGEDKV_API
 #if CK_TILE_FMHA_FWD_SPLITKV_API
-        if(1 < num_splits || use_kvcache)
+        if(1 < num_splits || use_kvcache || force_split)
         {
             fmha_fwd_splitkv_traits fmha_splitkv_traits;
             init_traits(fmha_splitkv_traits);
@@ -1930,9 +2658,46 @@ fwd_result fmha_fwd_run(mode_enum mode,
         return fmha_fwd(fmha_traits, fmha_args, sc);
     };
 
+    // all-one bytes are a NaN in bf16, fp16 and fp32
+    constexpr uint8_t nan_byte = 0xff;
+    if(force_split)
+    {
+        // the split-kv workspace starts as NaN, so a split that leaves its rows unwritten shows
+        o_acc_buf.SetBytePattern(nan_byte);
+        lse_acc_buf.SetBytePattern(nan_byte);
+    }
+    if(kv_vectorized)
+    {
+        // a graph replay: the same splits and workspace with other lengths, nothing of which
+        // may reach the validated run
+        if(!vectorized_warm_seqlen_ks.empty())
+        {
+            seqlen_k_buf.ToDevice(vectorized_warm_seqlen_ks.data());
+            if(run_fwd(ck_tile::stream_config{stream_config.stream_id_, false, 0}) < 0.0f)
+            {
+                std::cout << ", not supported yet" << std::flush << std::endl;
+                return fwd_result::no_instance;
+            }
+            HIP_CHECK_ERROR(hipDeviceSynchronize());
+            seqlen_k_buf.ToDevice(seqlen_ks.data());
+            // O and the LSE must come from the validated run; the workspace keeps what the
+            // replay left, so its NaN check covers only the rows the replay did not write
+            o_buf.SetBytePattern(nan_byte);
+            lse_buf.SetBytePattern(nan_byte);
+        }
+        // the kernel takes every length from seqlen_k_ptr
+        std::vector<ck_tile::index_t> device_seqlen_ks(batch);
+        seqlen_k_buf.FromDevice(device_seqlen_ks.data());
+        if(device_seqlen_ks != seqlen_ks)
+        {
+            std::cerr << "seqlen_k on the device differs from s_k" << std::endl;
+            return fwd_result::failure;
+        }
+    }
+
     float fwd_ave_time = -1.0f;
 #if CK_TILE_FMHA_ENABLE_HEAD_GROUPING
-    const bool allow_head_grouping = !i_perm && !use_kvcache && (num_splits <= 1) &&
+    const bool allow_head_grouping = !i_perm && !use_kvcache && (num_splits <= 1) && !force_split &&
                                      !need_append_kvcache &&
                                      (mode == mode_enum::batch || mode == mode_enum::group);
 
@@ -2028,6 +2793,39 @@ fwd_result fmha_fwd_run(mode_enum mode,
                   << gb_per_sec << " GB/s" << std::flush;
     }
 
+    // The calls as a serving stack issues them: captured once into a HIP graph and replayed.
+    hipStream_t graph_stream  = nullptr;
+    hipGraphExec_t graph_exec = nullptr;
+    if(0 < splitkv.graph_calls)
+    {
+        HIP_CHECK_ERROR(hipStreamCreate(&graph_stream));
+        HIP_CHECK_ERROR(hipStreamBeginCapture(graph_stream, hipStreamCaptureModeGlobal));
+        for(int i = 0; i < splitkv.graph_calls; ++i)
+            run_fwd(ck_tile::stream_config{graph_stream, false, 0});
+        hipGraph_t graph = nullptr;
+        HIP_CHECK_ERROR(hipStreamEndCapture(graph_stream, &graph));
+        HIP_CHECK_ERROR(hipGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
+        HIP_CHECK_ERROR(hipGraphDestroy(graph));
+        if(stream_config.time_kernel_)
+        {
+            const int replays =
+                std::max(1, stream_config.nrepeat_ / std::max(1, splitkv.graph_calls));
+            for(int i = 0; i < 3; ++i)
+                HIP_CHECK_ERROR(hipGraphLaunch(graph_exec, graph_stream));
+            HIP_CHECK_ERROR(hipStreamSynchronize(graph_stream));
+            const auto t0 = std::chrono::steady_clock::now();
+            for(int i = 0; i < replays; ++i)
+                HIP_CHECK_ERROR(hipGraphLaunch(graph_exec, graph_stream));
+            HIP_CHECK_ERROR(hipStreamSynchronize(graph_stream));
+            const double us =
+                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0)
+                    .count() /
+                (static_cast<double>(replays) * splitkv.graph_calls);
+            std::cout << std::fixed << ", graph:" << std::setprecision(2) << us << " us"
+                      << std::flush;
+        }
+    }
+
     bool pass = true;
     if(do_validation == 0)
     {
@@ -2100,6 +2898,158 @@ fwd_result fmha_fwd_run(mode_enum mode,
         lse_buf.FromDevice(lse_host.data());
         max_logits_buf.FromDevice(max_logits_host.data());
         randval_buf.FromDevice(randval_host.data());
+#if CK_TILE_FMHA_FWD_SPLITKV_API
+        if(kv_vectorized && kv.diff_linear)
+        {
+            // the linear split-kv kernel on the same fp8 bytes, descales and splits: O and LSE
+            // must match, bit for bit or up to the rounding of P (the paged instances take a
+            // main loop of their own)
+            const ck_tile::index_t linear_seqlen_k = std::max(1, max_seqlen_k);
+            ck_tile::HostTensor<KDataType> k_linear({batch, nhead_k, linear_seqlen_k, hdim_q});
+            ck_tile::HostTensor<VDataType> v_linear({batch, nhead_k, linear_seqlen_k, hdim_v});
+            k_linear.SetZero();
+            v_linear.SetZero();
+            for(ck_tile::index_t wb = 0; wb < batch; ++wb)
+                for(ck_tile::index_t h = 0; h < nhead_k; ++h)
+                    for(ck_tile::index_t s = 0; s < seqlen_ks[wb]; ++s)
+                    {
+                        const int32_t page          = block_table_host(wb, s / page_block_size);
+                        const ck_tile::index_t slot = s % page_block_size;
+                        for(ck_tile::index_t d = 0; d < hdim_q; ++d)
+                            k_linear(wb, h, s, d) = paged_at(k_host, page, h, slot, d);
+                        for(ck_tile::index_t d = 0; d < hdim_v; ++d)
+                            v_linear(wb, h, s, d) = paged_at(v_host, page, h, slot, d);
+                    }
+            ck_tile::DeviceMem k_linear_buf(k_linear.get_element_space_size_in_bytes());
+            ck_tile::DeviceMem v_linear_buf(v_linear.get_element_space_size_in_bytes());
+            ck_tile::DeviceMem o_linear_buf(o_host.get_element_space_size_in_bytes());
+            ck_tile::DeviceMem lse_linear_buf(lse_host.get_element_space_size_in_bytes());
+            k_linear_buf.ToDevice(k_linear.data());
+            v_linear_buf.ToDevice(v_linear.data());
+
+            fmha_fwd_splitkv_traits linear_traits;
+            init_traits(linear_traits);
+            linear_traits.kv_memory_layout =
+                ck_tile::BlockAttentionKVCacheMemoryLayoutEnum::LINEAR_LAYOUT;
+            fmha_fwd_splitkv_args linear_args;
+            init_args(linear_args);
+            linear_args.k_ptr                    = k_linear_buf.GetDeviceBuffer();
+            linear_args.v_ptr                    = v_linear_buf.GetDeviceBuffer();
+            linear_args.o_ptr                    = o_linear_buf.GetDeviceBuffer();
+            linear_args.lse_ptr                  = lse_linear_buf.GetDeviceBuffer();
+            linear_args.block_table_ptr          = nullptr;
+            linear_args.batch_stride_block_table = 0;
+            linear_args.page_block_size          = 0;
+            // the lengths still come from seqlen_k_ptr
+            linear_args.seqlen_k       = linear_seqlen_k;
+            linear_args.stride_k       = hdim_q;
+            linear_args.stride_v       = hdim_v;
+            linear_args.nhead_stride_k = linear_seqlen_k * hdim_q;
+            linear_args.nhead_stride_v = linear_seqlen_k * hdim_v;
+            linear_args.batch_stride_k = nhead_k * linear_seqlen_k * hdim_q;
+            linear_args.batch_stride_v = nhead_k * linear_seqlen_k * hdim_v;
+            const ck_tile::stream_config linear_stream_config{
+                stream_config.stream_id_, false, stream_config.log_level_};
+            const float linear_time =
+                fmha_fwd_splitkv(linear_traits, linear_args, linear_stream_config);
+
+            std::string diff_result = "no_instance";
+            bool same               = false;
+            if(0.0f <= linear_time)
+            {
+                HIP_CHECK_ERROR(hipDeviceSynchronize());
+                ck_tile::HostTensor<ODataType> o_linear(o_host.get_lengths());
+                ck_tile::HostTensor<LSEDataType> lse_linear(lse_host.get_lengths());
+                o_linear_buf.FromDevice(o_linear.data());
+                lse_linear_buf.FromDevice(lse_linear.data());
+                const bool same_o = std::memcmp(o_linear.data(),
+                                                o_host.data(),
+                                                o_host.get_element_space_size_in_bytes()) == 0;
+                const bool same_lse =
+                    !lse || std::memcmp(lse_linear.data(),
+                                        lse_host.data(),
+                                        lse_host.get_element_space_size_in_bytes()) == 0;
+                same        = same_o && same_lse;
+                diff_result = same ? "same" : "differ";
+                // The paged and the linear instances take different pipelines. Both round P to
+                // fp8, the paged one against the row max of a share of the keys (its warps run
+                // tiles of their own from three tiles on), so the two outputs differ by that
+                // rounding: a few hundredths of the largest output, and the same LSE, where keys
+                // read from a wrong page would change both.
+                if(!same)
+                {
+                    const auto close = [](const auto& x, const auto& y, double part) {
+                        double largest = 0;
+                        for(std::size_t i = 0; i < x.mData.size(); ++i)
+                            largest = std::max<double>(
+                                largest, std::abs(ck_tile::type_convert<float>(x.mData[i])));
+                        bool ok = true;
+                        for(std::size_t i = 0; i < x.mData.size(); ++i)
+                        {
+                            const double a = ck_tile::type_convert<float>(x.mData[i]);
+                            const double b = ck_tile::type_convert<float>(y.mData[i]);
+                            ok &= a == b || std::abs(a - b) <= part * largest;
+                        }
+                        return ok;
+                    };
+                    if(close(o_linear, o_host, 4e-2) && (!lse || close(lse_linear, lse_host, 1e-3)))
+                    {
+                        same        = true;
+                        diff_result = "close";
+                    }
+                }
+            }
+            std::cout << ", vectorized_diff:" << diff_result << std::flush;
+            pass &= same;
+        }
+        if(dynq.diff_pt)
+        {
+            // the per-tensor kernel on the host-quantized Q with the rows' one scale for the Q
+            // descale, the same K, V, descales and splits: O and LSE must match bit for bit
+            ck_tile::DeviceMem q_pt_buf(q_host.get_element_space_size_in_bytes());
+            ck_tile::DeviceMem q_descale_pt_buf(sizeof(float));
+            ck_tile::DeviceMem o_pt_buf(o_host.get_element_space_size_in_bytes());
+            ck_tile::DeviceMem lse_pt_buf(lse_host.get_element_space_size_in_bytes());
+            q_pt_buf.ToDevice(q_host.data());
+            q_descale_pt_buf.ToDevice(q_scale_host.data());
+
+            fmha_fwd_splitkv_traits pt_traits;
+            init_traits(pt_traits);
+            pt_traits.qscale_type = quant_scale_enum::pertensor;
+            fmha_fwd_splitkv_args pt_args;
+            init_args(pt_args);
+            pt_args.q_ptr         = q_pt_buf.GetDeviceBuffer();
+            pt_args.q_descale_ptr = q_descale_pt_buf.GetDeviceBuffer();
+            pt_args.o_ptr         = o_pt_buf.GetDeviceBuffer();
+            pt_args.lse_ptr       = lse_pt_buf.GetDeviceBuffer();
+            const float pt_time   = fmha_fwd_splitkv(
+                pt_traits,
+                pt_args,
+                ck_tile::stream_config{stream_config.stream_id_, false, stream_config.log_level_});
+
+            std::string diff_result = "no_instance";
+            bool same               = false;
+            if(0.0f <= pt_time)
+            {
+                HIP_CHECK_ERROR(hipDeviceSynchronize());
+                ck_tile::HostTensor<ODataType> o_pt(o_host.get_lengths());
+                ck_tile::HostTensor<LSEDataType> lse_pt(lse_host.get_lengths());
+                o_pt_buf.FromDevice(o_pt.data());
+                lse_pt_buf.FromDevice(lse_pt.data());
+                const bool same_o = std::memcmp(o_pt.data(),
+                                                o_host.data(),
+                                                o_host.get_element_space_size_in_bytes()) == 0;
+                const bool same_lse =
+                    !lse || std::memcmp(lse_pt.data(),
+                                        lse_host.data(),
+                                        lse_host.get_element_space_size_in_bytes()) == 0;
+                same        = same_o && same_lse;
+                diff_result = same ? "same" : "differ";
+            }
+            std::cout << ", dynq_diff:" << diff_result << std::flush;
+            pass &= same;
+        }
+#endif
 
         constexpr bool supports_qscale = std::is_same_v<DataTypeConfig, FmhaFwdFp8> ||
                                          std::is_same_v<DataTypeConfig, FmhaFwdFp8Bf16>;
@@ -2114,7 +3064,15 @@ fwd_result fmha_fwd_run(mode_enum mode,
                 scale_s_host = scale_s * q_descale_host(0) * k_descale_host(0);
                 scale_o_host = v_descale_host(0);
             }
+            else if(dynamic_q)
+            {
+                // each row's Q dequant scale (q_scale_host) joins after the gemm
+                scale_s_host = scale_s * k_descale_host(0);
+                scale_o_host = v_descale_host(0);
+            }
         }
+        // dynamic Q: O against the unquantized bf16 Q, recorded only
+        double dynq_bf16q_err = 0;
 
         auto p_compute_element_func = ck_tile::identity{};
 
@@ -2412,6 +3370,23 @@ fwd_result fmha_fwd_run(mode_enum mode,
                     [&](auto idx, auto value) {
                         return value * scale_s * q_descale_host(wb, std::get<0>(idx)) *
                                k_descale_host(wb, std::get<0>(idx) / nr);
+                    });
+            }
+            else if(dynamic_q)
+            {
+                ck_tile::reference_batched_quant_gemm<QDataType,
+                                                      KDataType,
+                                                      SaccDataType,
+                                                      SMPLComputeDataType>(
+                    q_host_ref,
+                    k_host_ref,
+                    s_host_ref,
+                    ck_tile::idx_identity{},
+                    ck_tile::idx_identity{},
+                    [&](auto idx, auto value) {
+                        return value * scale_s_host *
+                               q_scale_host(
+                                   b_idx, std::get<0>(idx), std::get<1>(idx) + query_offset);
                     });
             }
             else
@@ -2864,7 +3839,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
                     have_absmag = true;
                 }
             }
-            else if(qscale.type == quant_scale_enum::pertensor && !(p_drop > 0))
+            else if((qscale.type == quant_scale_enum::pertensor || dynamic_q) && !(p_drop > 0))
             {
                 // Same reasoning as the mx branch above: quantizing P on the host makes the
                 // reference *less* precise than the device. The kernel quantizes exp(s - m),
@@ -2926,6 +3901,54 @@ fwd_result fmha_fwd_run(mode_enum mode,
             else if(o_perm) o_host_result.ForEach([&](auto& self, auto idx) { self(idx) = o_host(b_idx, idx[0], idx[1] + query_offset, idx[2]); });
             else       o_host_result.ForEach([&](auto& self, auto idx) { self(idx) = o_host(b_idx, idx[1] + query_offset, idx[0], idx[2]); });
             // clang-format on
+            if constexpr(std::is_same_v<DataTypeConfig, FmhaFwdFp8Bf16>)
+            {
+                if(dynamic_q)
+                {
+                    ck_tile::HostTensor<ck_tile::bf16_t> q_in_ref({nhead, real_seqlen_q, hdim_q});
+                    q_in_ref.ForEach([&](auto& self, auto i) {
+                        self(i) = i_perm ? q_in_host(b_idx, i[0], i[1] + query_offset, i[2])
+                                         : q_in_host(b_idx, i[1] + query_offset, i[0], i[2]);
+                    });
+                    ck_tile::HostTensor<SMPLComputeDataType> s_bf16q(s_host_ref.get_lengths());
+                    ck_tile::reference_batched_gemm<ck_tile::bf16_t,
+                                                    KDataType,
+                                                    SaccDataType,
+                                                    SMPLComputeDataType>(
+                        q_in_ref,
+                        k_host_ref,
+                        s_bf16q,
+                        ck_tile::identity{},
+                        ck_tile::identity{},
+                        ck_tile::scales(scale_s_host));
+                    // the mask of the quantized reference
+                    s_bf16q.ForEach([&](auto& self, auto i) {
+                        if(std::isinf(masked_s_host_ref(i)))
+                            self(i) = masked_s_host_ref(i);
+                    });
+                    ck_tile::HostTensor<SMPLComputeDataType> p_bf16q(s_bf16q.get_lengths());
+                    ck_tile::reference_batched_softmax<SMPLComputeDataType,
+                                                       SMPLComputeDataType,
+                                                       SMPLComputeDataType>(
+                        s_bf16q, p_bf16q, p_compute_element_func);
+                    ck_tile::HostTensor<OaccDataType> o_bf16q(o_host_ref.get_lengths());
+                    ck_tile::reference_batched_gemm<SMPLComputeDataType,
+                                                    VDataType,
+                                                    OaccDataType,
+                                                    OaccDataType>(p_bf16q,
+                                                                  v_host_ref,
+                                                                  o_bf16q,
+                                                                  ck_tile::identity{},
+                                                                  ck_tile::identity{},
+                                                                  ck_tile::scales{scale_o_host});
+                    o_host_result.ForEach([&](auto& self, auto i) {
+                        dynq_bf16q_err = std::max(
+                            dynq_bf16q_err,
+                            std::abs(static_cast<double>(ck_tile::type_convert<float>(self(i))) -
+                                     o_bf16q(i)));
+                    });
+                }
+            }
             // For the quantized paths two derived checks replace this one.
             auto stock_check = [&] {
                 auto [rtol, atol] = get_elimit<DataTypeConfig>(init_method);
@@ -3028,7 +4051,71 @@ fwd_result fmha_fwd_run(mode_enum mode,
             }
         }
 
+        if(dynamic_q)
+            std::cout << ", dynq_bf16q_err:" << dynq_bf16q_err << std::flush;
+
+        // a split-kv workspace row left unwritten shows as NaN in O, a nondeterministic run as a
+        // difference
+        for(int i_rerun = 0; pass && i_rerun < splitkv.rerun; ++i_rerun)
+        {
+            o_buf.SetBytePattern(nan_byte);
+            lse_buf.SetBytePattern(nan_byte);
+            o_acc_buf.SetBytePattern(nan_byte);
+            lse_acc_buf.SetBytePattern(nan_byte);
+            if(run_fwd(ck_tile::stream_config{stream_config.stream_id_, false, 0}) < 0.0f)
+            {
+                pass = false;
+                break;
+            }
+            ck_tile::HostTensor<ODataType> o_rerun(o_host.get_lengths());
+            ck_tile::HostTensor<LSEDataType> lse_rerun(lse_host.get_lengths());
+            o_buf.FromDevice(o_rerun.data());
+            lse_buf.FromDevice(lse_rerun.data());
+            const bool same_o = std::memcmp(o_rerun.data(),
+                                            o_host.data(),
+                                            o_host.get_element_space_size_in_bytes()) == 0;
+            const bool same_lse =
+                !lse || std::memcmp(lse_rerun.data(),
+                                    lse_host.data(),
+                                    lse_host.get_element_space_size_in_bytes()) == 0;
+            if(!(same_o && same_lse))
+                std::cerr << "rerun " << i_rerun + 1 << ": O or LSE differs from the validated run"
+                          << std::endl;
+            pass &= same_o && same_lse;
+        }
+
+        // a replay of the captured graph, as the reruns above
+        if(pass && graph_exec != nullptr)
+        {
+            o_buf.SetBytePattern(nan_byte);
+            lse_buf.SetBytePattern(nan_byte);
+            o_acc_buf.SetBytePattern(nan_byte);
+            lse_acc_buf.SetBytePattern(nan_byte);
+            HIP_CHECK_ERROR(hipGraphLaunch(graph_exec, graph_stream));
+            HIP_CHECK_ERROR(hipStreamSynchronize(graph_stream));
+            ck_tile::HostTensor<ODataType> o_graph(o_host.get_lengths());
+            ck_tile::HostTensor<LSEDataType> lse_graph(lse_host.get_lengths());
+            o_buf.FromDevice(o_graph.data());
+            lse_buf.FromDevice(lse_graph.data());
+            const bool same_o = std::memcmp(o_graph.data(),
+                                            o_host.data(),
+                                            o_host.get_element_space_size_in_bytes()) == 0;
+            const bool same_lse =
+                !lse || std::memcmp(lse_graph.data(),
+                                    lse_host.data(),
+                                    lse_host.get_element_space_size_in_bytes()) == 0;
+            std::cout << ", graph_replay:" << (same_o && same_lse ? "same" : "differ")
+                      << std::flush;
+            pass &= same_o && same_lse;
+        }
+
         std::cout << ", valid:" << (pass ? "y" : "n") << std::flush << std::endl;
+    }
+
+    if(graph_exec != nullptr)
+    {
+        HIP_CHECK_ERROR(hipGraphExecDestroy(graph_exec));
+        HIP_CHECK_ERROR(hipStreamDestroy(graph_stream));
     }
 
     if(json)
@@ -3040,6 +4127,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
              : qscale.type == quant_scale_enum::kv_blockscale ? "kv_blockscale"
              : qscale.type == quant_scale_enum::perhead       ? "perhead"
              : qscale.type == quant_scale_enum::mx            ? "mx"
+             : qscale.type == quant_scale_enum::dynamic_q     ? "dynq"
                                                               : "unknown");
         dump_fmha_fwd_json_results(*json,
                                    data_type,

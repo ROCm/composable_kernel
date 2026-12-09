@@ -55,7 +55,9 @@ auto create_args(int argc, char* argv[])
                 "  kvbs or 3, Q per-tensor, K/V per-page block scale\n"
                 "  mx or 4, microscaling (mxfp8, mxfp8bf16 and mxfp4;\n"
                 "           fp8 and fp8bf16 run as mxfp8 and mxfp8bf16)\n"
-                "  ph or 5, per-head scale")
+                "  ph or 5, per-head scale\n"
+                "  dynq or 6, bf16 Q quantized per row in the kernel, K/V per-tensor\n"
+                "           (fp8bf16 split-kv)")
         .insert("logits_soft_cap", "0", "attention logits soft capping value.")
         .insert("iperm",
                 "1",
@@ -125,8 +127,57 @@ auto create_args(int argc, char* argv[])
                 "Batch-mode only: per-batch effective seqlen for KV (exclude PAD).\n"
                 "Comma-separated list of length 'b'. If empty, no override.")
         .insert("init_sink", "0", "value to init the output tensor sink value for validation")
+        .insert("pack_gqa", "1", "1: enable Pack-GQA (fold GQA Q heads into seqlen for non-causal)")
+        .insert("kv_layout",
+                "linear",
+                "paged K/V layout:\n"
+                "  linear, b*h*s*d or b*s*h*d pages\n"
+                "  vectorized (or vec5d), VECTORIZED_LAYOUT pages, sglang's 5D shuffle\n"
+                "  (page_block_size=64), through the split-kv api, s_k one length per sequence\n"
+                "  (the last one repeats)")
         .insert(
-            "pack_gqa", "1", "1: enable Pack-GQA (fold GQA Q heads into seqlen for non-causal)");
+            "dump_vec5d",
+            "",
+            "file prefix: with kv_layout=vectorized, write the paged and vectorized K/V, the block "
+            "table and a meta json, then exit")
+        .insert(
+            "bt_width", "0", "kv_layout=vectorized: block table row width, 0 = longest s_k's pages")
+        .insert("bt_fill",
+                "poison",
+                "kv_layout=vectorized: block table entries past a sequence\n"
+                "  poison, a page of NaN\n"
+                "  fault, a page id outside the pool")
+        .insert("tail_fill",
+                "nan",
+                "kv_layout=vectorized: slots past s_k in a last page, zero|finite|nan")
+        .insert(
+            "vectorized_warm_sk",
+            "",
+            "kv_layout=vectorized: first run once with these lengths, same splits and workspace")
+        .insert(
+            "vectorized_host_sk", "-1", "kv_layout=vectorized: args.seqlen_k, -1 = the longest s_k")
+        .insert("vectorized_diff",
+                "0",
+                "kv_layout=vectorized, v=1: rerun on linear K/V, O and LSE must agree up to the "
+                "rounding of P")
+        .insert("rerun",
+                "0",
+                "v=1: rerun this many times on NaN outputs and split-kv workspace, each run "
+                "bitwise equal to the validated one")
+        .insert("graph",
+                "0",
+                "capture this many calls into a HIP graph and print the time of a replayed "
+                "call; with v=1 a replay must be bitwise equal to the validated run")
+        .insert("q_fill",
+                "init",
+                "qscale=dynq: the bf16 Q rows,\n"
+                "  init|spike|range|zero|tiny|round|overshoot|ftz|const (see dynq_fill_q_row)")
+        .insert("q_zero_heads", "", "qscale=dynq: Q heads filled with 0, comma-separated")
+        .insert("k_descale", "0", "qscale=pt|dynq: the K descale, 0 = the runner's")
+        .insert("dynq_diff",
+                "0",
+                "qscale=dynq, v=1: rerun per-tensor on the host-quantized Q, O and LSE must be "
+                "bitwise equal (q_fill=spike)");
 
     bool result = arg_parser.parse(argc, argv);
     return std::make_tuple(result, arg_parser);
@@ -172,6 +223,25 @@ auto run(const ck_tile::ArgParser& arg_parser)
     uint32_t seed                    = arg_parser.get_uint32("seed");
     int init_sink_value              = arg_parser.get_int("init_sink");
     int pack_gqa                     = arg_parser.get_int("pack_gqa");
+    fmha_fwd_kv_options kv;
+    kv.layout = arg_parser.get_str("kv_layout");
+    if(kv.layout == "vec5d") // sglang's name for the layout
+        kv.layout = "vectorized";
+    kv.dump_vec5d    = arg_parser.get_str("dump_vec5d");
+    kv.bt_width      = arg_parser.get_int("bt_width");
+    kv.bt_fill       = arg_parser.get_str("bt_fill");
+    kv.tail_fill     = arg_parser.get_str("tail_fill");
+    kv.warm_seqlen_k = arg_parser.get_int_vec("vectorized_warm_sk");
+    kv.host_seqlen_k = arg_parser.get_int("vectorized_host_sk");
+    kv.diff_linear   = arg_parser.get_bool("vectorized_diff");
+    fmha_fwd_splitkv_options splitkv;
+    splitkv.rerun       = arg_parser.get_int("rerun");
+    splitkv.graph_calls = arg_parser.get_int("graph");
+    fmha_fwd_dynq_options dynq;
+    dynq.q_fill     = arg_parser.get_str("q_fill");
+    dynq.zero_heads = arg_parser.get_int_vec("q_zero_heads");
+    dynq.k_descale  = arg_parser.get_float("k_descale");
+    dynq.diff_pt    = arg_parser.get_bool("dynq_diff");
 
     ck_tile::stream_config stream_config{nullptr,
                                          true,
@@ -223,7 +293,10 @@ auto run(const ck_tile::ArgParser& arg_parser)
                                         stream_config,
                                         json,
                                         nullptr,
-                                        store_max_logits);
+                                        store_max_logits,
+                                        kv,
+                                        splitkv,
+                                        dynq);
 }
 
 int main(int argc, char* argv[])
