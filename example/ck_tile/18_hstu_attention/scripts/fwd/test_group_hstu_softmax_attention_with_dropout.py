@@ -11,7 +11,6 @@ original shell script (see main() for details).
 """
 
 import argparse
-import os
 import subprocess
 import sys
 
@@ -65,9 +64,8 @@ def run_special(exe_prefix, ndist, **kwargs):
 
 
 # EXE-level extra flags placed immediately after the binary path (before -v=1).
-# Training mirrors `Training=${TEST_HSTU_FWD_TRAINING:-0}` in the shell script.
-TRAINING = os.environ.get("TEST_HSTU_FWD_TRAINING", "0")
-EXE_PREFIX = [EXE, "-softmax=1", f"-training={TRAINING}", "-p_drop=0.2"]
+# Dropout with softmax requires training (LSE is stored), so -training=1 is fixed.
+EXE_PREFIX = [EXE, "-softmax=1", "-training=1", "-p_drop=0.2"]
 
 SEQLENS = "300,300,290,280,310,308,312"
 

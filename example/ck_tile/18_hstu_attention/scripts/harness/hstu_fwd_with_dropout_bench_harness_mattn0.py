@@ -7,8 +7,8 @@ functionality and argument list:
     bench_jagged_causal_mattn0_full0.py [use_softmax]
 
 The optional positional argument use_softmax defaults to 0, matching the
-original shell script. The environment variable TEST_HSTU_FWD_TRAINING
-controls the -training flag value (default 0).
+original shell script. Softmax runs use -training=1, since dropout with
+softmax requires training.
 """
 
 import argparse
@@ -43,7 +43,7 @@ def main():
 
     binary = f"{BUILD}/bin/tile_example_hstu_attention_fwd"
     if args.use_softmax == 1:
-        exe_prefix = [binary, "-p_drop=0.2", "-softmax=1"]
+        exe_prefix = [binary, "-p_drop=0.2", "-softmax=1", "-training=1"]
     else:
         exe_prefix = [binary, "-p_drop=0.2"]
 

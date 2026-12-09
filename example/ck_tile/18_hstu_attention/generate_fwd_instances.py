@@ -90,6 +90,12 @@ MODE_GROUP_OR_NOT_MAP = {
 }
 
 
+def is_valid_combination(use_softmax: bool, store_lse: bool, has_dropout: bool) -> bool:
+    # With softmax, dropout is only used in training, which always stores LSE,
+    # so (use_softmax, !store_lse, has_dropout) is never dispatched
+    return not (use_softmax and has_dropout and not store_lse)
+
+
 def create_forward_instances(instance_dir: Path, headdims: List) -> None:
     for mode in ["batched", "jagged", "group"]:
         for dtype in ["fp16", "bf16"]:
@@ -101,6 +107,10 @@ def create_forward_instances(instance_dir: Path, headdims: List) -> None:
                 ]:
                     for has_bias in [False]:
                         for has_dropout in [True, False]:
+                            if not is_valid_combination(
+                                use_softmax, store_lse, has_dropout
+                            ):
+                                continue
                             for max_k in headdims:
                                 fname = HSTU_FORWARD_INSTANCE_FNAME.format(
                                     mode=mode,
@@ -165,6 +175,10 @@ def create_forward_instances_ref(instance_dir: Path, headdims: List) -> None:
                                     (True, True),
                                     (False, False),
                                 ]:
+                                    if not is_valid_combination(
+                                        use_softmax, store_lse, has_dropout
+                                    ):
+                                        continue
                                     forward_instance = (
                                         HSTU_FORWARD_INSTANCE_TEMPLATE.format(
                                             extern="extern ",

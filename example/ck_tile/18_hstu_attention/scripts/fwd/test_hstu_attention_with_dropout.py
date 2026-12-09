@@ -9,12 +9,11 @@ into a single script:
 All arguments are optional positional arguments and default to 0. When
 use_softmax is 1, the executable is invoked with -softmax=1.
 
-The training mode is read from the TEST_HSTU_FWD_TRAINING environment variable
-(default 0), matching the original shell scripts.
+Softmax runs use -training=1 (dropout with softmax requires training); the
+no-softmax runs use -training=0.
 """
 
 import argparse
-import os
 import subprocess
 import sys
 
@@ -58,10 +57,8 @@ def main():
     attn_scale = args.attn_scale
     ndist = args.norm_dist
 
-    training = os.environ.get("TEST_HSTU_FWD_TRAINING", "0")
-
     if args.use_softmax == 1:
-        exe_prefix = [EXE, "-p_drop=0.2",  "-softmax=1", f"-training={training}"]
+        exe_prefix = [EXE, "-p_drop=0.2",  "-softmax=1", "-training=1"]
     else:
         exe_prefix = [EXE, "-p_drop=0.2", f"-training=0"]
 

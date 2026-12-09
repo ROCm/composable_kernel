@@ -11,13 +11,12 @@ used by hdim64 + softmax.
 
 The optional positional argument defaults to 0. When use_softmax is 1, the
 executable is invoked with -softmax=1. The attention scale, norm dist
-and dtype are hardcoded to match the original shell scripts. The training flag
-is read from the TEST_HSTU_FWD_TRAINING environment variable (default 0). The
+and dtype are hardcoded to match the original shell scripts. Softmax runs use
+-training=1 since dropout with softmax requires training. The
 body sweeps hdim over 96 then 64, running the 14 test cases for each.
 """
 
 import argparse
-import os
 import subprocess
 import sys
 
@@ -55,11 +54,9 @@ def main():
                         help="use softmax (default: 0)")
     args = parser.parse_args()
 
-    training = os.environ.get("TEST_HSTU_FWD_TRAINING", "0")
-
     # EXE-level flags applied right after the binary path (see original .sh).
     if args.use_softmax == 1:
-        exe_flags = ["-p_drop=0.2", "-softmax=1", f"-training={training}"]
+        exe_flags = ["-p_drop=0.2", "-softmax=1", "-training=1"]
     else:
         exe_flags = ["-p_drop=0.2", "-softmax=0"]
 

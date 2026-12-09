@@ -66,7 +66,7 @@ def main():
     training = os.environ.get("TEST_HSTU_FWD_TRAINING", "0")
 
     if args.use_softmax == 1:
-        exe = [BIN, "-softmax=1", f"-training={training}", "-p_drop=0.2"]
+        exe = [BIN, "-softmax=1", "-training=1", "-p_drop=0.2"]
     else:
         exe = [BIN, f"-training={training}", "-p_drop=0.2"]
 

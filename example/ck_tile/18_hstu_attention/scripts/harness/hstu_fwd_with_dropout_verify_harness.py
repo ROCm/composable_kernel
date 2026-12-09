@@ -55,7 +55,7 @@ def main():
     ndist = args.norm_dist
 
     if args.use_softmax == 1:
-        exe_prefix = [EXE, "-p_drop=0.2", "-softmax=1"]
+        exe_prefix = [EXE, "-p_drop=0.2", "-softmax=1", "-training=1"]
     else:
         exe_prefix = [EXE, "-p_drop=0.2"]
 

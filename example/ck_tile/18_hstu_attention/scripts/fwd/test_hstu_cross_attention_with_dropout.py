@@ -8,8 +8,9 @@ functionality and argument list:
 
 USE_SOFTMAX is an optional positional argument and defaults to 0, matching the
 original shell script. When USE_SOFTMAX==1, -softmax=1 is added to the EXE
-prefix. The EXE prefix always ends with -p_drop=0.2. The Training value is read
-from the TEST_HSTU_FWD_TRAINING environment variable (default 0).
+prefix. The EXE prefix always ends with -p_drop=0.2. Softmax runs always
+use -training=1 (dropout with softmax requires training); otherwise the
+Training value is read from TEST_HSTU_FWD_TRAINING (default 0).
 """
 
 import argparse
@@ -54,7 +55,7 @@ def main():
     training = os.environ.get("TEST_HSTU_FWD_TRAINING", "0")
 
     if args.use_softmax == 1:
-        exe = [BINARY, "-softmax=1", f"-training={training}", "-p_drop=0.2"]
+        exe = [BINARY, "-softmax=1", "-training=1", "-p_drop=0.2"]
     else:
         exe = [BINARY, f"-training={training}", "-p_drop=0.2"]
 
