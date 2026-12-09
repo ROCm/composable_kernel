@@ -27,6 +27,7 @@ enum struct WmmaInstr
     wmma_f32_16x16x16_bf8f8_gfx12,
     wmma_f32_16x16x16_bf8bf8_gfx12,
     // gfx125x
+    wmma_f32_16x16x4_f32_gfx12,
     wmma_f16_16x16x32_f16_gfx12,
     wmma_bf16_16x16x32_bf16_gfx12,
     wmma_f32_16x16x32_f16_gfx12,
@@ -637,6 +638,49 @@ struct wmma_type<WmmaInstr::wmma_bf16_16x16x32_bf16_gfx12,
         }
     }
 };
+
+template <index_t WaveSize>
+struct wmma_type<WmmaInstr::wmma_f32_16x16x4_f32_gfx12,
+                 WaveSize,
+                 typename std::enable_if_t<WaveSize == 32 || WaveSize == 64>>
+{
+    static constexpr index_t m_per_wmma = 16;
+    static constexpr index_t n_per_wmma = 16;
+    static constexpr index_t k_per_wmma = 4;
+    static constexpr index_t k_per_blk  = 2;
+
+    static constexpr index_t acc_data_size            = 4;
+    static constexpr index_t acc_pack_number          = 1;
+    static constexpr index_t num_thread_per_subgroups = n_per_wmma;
+
+    // Wave mode dependent propety
+    static constexpr index_t wave_size = Number<WaveSize>{};
+
+    // * num_acc_vgprs_per_wave alone M direction
+    // * num_subgroups alone M direction
+    static constexpr index_t num_acc_vgprs_per_wave = m_per_wmma * n_per_wmma / wave_size;
+    static constexpr index_t num_subgroups          = wave_size / num_thread_per_subgroups;
+
+    template <index_t MPerWmma, index_t NPerWmma, class FloatA, class FloatB, class FloatC>
+    __device__ void run(const FloatA& a, const FloatB& b, FloatC& reg_c) const
+    {
+        static_assert(wave_size == 32, "only support wave32 for gfx12 wmma");
+        if constexpr(wave_size == 32)
+        {
+#if defined(__gfx125__)
+            intrin_wmma_f32_16x16x4_f32<MPerWmma, NPerWmma>::Run(a, b, reg_c);
+#else
+#if defined(__HIP_DEVICE_COMPILE__)
+            static_assert(sizeof(FloatA) == 0, "FP32 WMMA is only supported on gfx125x");
+#endif
+            ignore = a;
+            ignore = b;
+            ignore = reg_c;
+#endif
+        }
+    }
+};
+
 // A-swizzled
 template <index_t WaveSize>
 struct wmma_type<WmmaInstr::wmma_f32_16x16x32_f16_gfx12,
@@ -909,6 +953,12 @@ struct WmmaSelector
     static constexpr auto GetWmma();
 
     template <>
+    constexpr auto GetWmma<float, float, float, 16, 16>()
+    {
+        return WmmaInstr::wmma_f32_16x16x4_f32_gfx12;
+    }
+
+    template <>
     constexpr auto GetWmma<half_t, half_t, float, 16, 16>()
     {
 #if defined(__gfx120__) || defined(__gfx117__)
@@ -1024,10 +1074,11 @@ struct WmmaSelector
 
         static_assert(selected_wmma.m_per_wmma == 16, "WRONG! WMMA_M must equal to 16");
 #if defined(__gfx125__)
-        // on gfx125x k_per_wmma could be 32 or 64
-        // static_assert(selected_wmma.k_per_wmma == 32, "WRONG! WMMA_M must equal to 32");
+        // on gfx125x k_per_wmma could be 4, 32 or 64
 #else
-        static_assert(selected_wmma.k_per_wmma == 16, "WRONG! WMMA_M must equal to 16");
+        // FP32 (k_per_wmma = 4) is only valid on gfx125x and is rejected in wmma_type::run
+        static_assert(selected_wmma.k_per_wmma == 16 || is_same<src_type_a, float>::value,
+                      "WRONG! k_per_wmma must equal to 16");
 #endif
         static_assert(selected_wmma.wave_size * selected_wmma.num_acc_vgprs_per_wave *
                               selected_wmma.acc_data_size * selected_wmma.acc_pack_number ==
@@ -1159,8 +1210,10 @@ struct WmmaGemm
     __device__ void Run(const FloatA& p_a_wave, const FloatB& p_b_wave, FloatC& p_c_thread) const
     {
         static_assert(
-            (is_same<src_type_a, half_t>::value && is_same<src_type_b, half_t>::value &&
+            (is_same<src_type_a, float>::value && is_same<src_type_b, float>::value &&
              is_same<dst_type, float>::value) ||
+                (is_same<src_type_a, half_t>::value && is_same<src_type_b, half_t>::value &&
+                 is_same<dst_type, float>::value) ||
                 (is_same<src_type_a, bhalf_t>::value && is_same<src_type_b, bhalf_t>::value &&
                  is_same<dst_type, float>::value) ||
                 (is_same<src_type_a, half_t>::value && is_same<src_type_b, half_t>::value &&

@@ -331,6 +331,12 @@ bool profile_grouped_conv_bwd_data_impl(int do_verification,
             valid_instances++;
             std::string op_name = op_ptr->GetTypeString();
 
+            // Clear the output so an instance that does not write it cannot pass by reusing the
+            // result of a previous instance. This is not needed for kernel correctness but
+            // it is for testing purpose to catch other issues (such as kernel invoked but not
+            // compiled).
+            in_device_buf.SetZero();
+
             auto invoker_ptr = op_ptr->MakeInvokerPointer();
 
             // Run first instance twice to get proper time

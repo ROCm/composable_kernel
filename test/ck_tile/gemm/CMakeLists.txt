@@ -219,11 +219,16 @@ if(GPU_TARGETS MATCHES "gfx94|gfx95|gfx90a|gfx11|gfx12")
                 test_gemm_pipeline_comp_tdm_v3_bf16_large_wmma.cpp)
             add_gtest_executable(test_ck_tile_gemm_pipeline_comp_tdm_v3_unaligned_mnk_wmma
                 test_gemm_pipeline_comp_tdm_v3_unaligned_mnk_wmma.cpp)
+            # The read-ahead K loop (Policy::kReadAhead), fp8: even / odd / partial K tile counts,
+            # split-K, with and without kReadAheadAnyK (SMOKE_TEST).
+            add_gtest_executable(test_ck_tile_gemm_pipeline_comp_tdm_v3_readahead_wmma
+                test_gemm_pipeline_comp_tdm_v3_readahead_wmma.cpp)
             foreach(test_target test_ck_tile_gemm_pipeline_comp_tdm_v3_wmma
                                 test_ck_tile_gemm_pipeline_comp_tdm_v3_longk_wmma
                                 test_ck_tile_gemm_pipeline_comp_tdm_v3_bf16_wmma
                                 test_ck_tile_gemm_pipeline_comp_tdm_v3_bf16_large_wmma
-                                test_ck_tile_gemm_pipeline_comp_tdm_v3_unaligned_mnk_wmma)
+                                test_ck_tile_gemm_pipeline_comp_tdm_v3_unaligned_mnk_wmma
+                        test_ck_tile_gemm_pipeline_comp_tdm_v3_readahead_wmma)
                 target_compile_options(${test_target} PRIVATE ${EXAMPLE_GEMM_COMPILE_OPTIONS})
                 # Re-enable, for these targets only, the post-RA machine scheduler that the top-level
                 # CMakeLists turns off (-enable-post-misched=0; the later option wins). It issues the
@@ -232,11 +237,13 @@ if(GPU_TARGETS MATCHES "gfx94|gfx95|gfx90a|gfx11|gfx12")
                 target_compile_options(${test_target} PRIVATE "SHELL:-mllvm -enable-post-misched=1")
                 ck_tile_restrict_archs(${test_target} "^gfx125")
             endforeach()
-            # Fails if a compiler change makes the comp_tdm_v3 kernels use scratch.
+            # Fails if a compiler change makes the comp_tdm_v3 kernels use scratch (for read-ahead:
+            # the block-B order spills with the CShuffle epilogue and, unhoisted, with
+            # kReadAheadAnyK, so those pairs are not in the test).
             get_filename_component(_llvm_bin_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
             find_program(CK_LLVM_OBJDUMP llvm-objdump HINTS "${_llvm_bin_dir}" NO_DEFAULT_PATH)
             find_program(CK_LLVM_READELF llvm-readelf HINTS "${_llvm_bin_dir}" NO_DEFAULT_PATH)
-            foreach(_v3_suffix "" "_bf16")
+            foreach(_v3_suffix "" "_bf16" "_readahead")
                 set(_v3_binary test_ck_tile_gemm_pipeline_comp_tdm_v3${_v3_suffix}_wmma)
                 set(_v3_check test_ck_tile_gemm_pipeline_comp_tdm_v3${_v3_suffix}_resources)
                 if(TARGET ${_v3_binary} AND CK_LLVM_OBJDUMP AND CK_LLVM_READELF)
@@ -328,7 +335,8 @@ if(GPU_TARGETS MATCHES "gfx94|gfx95|gfx90a|gfx11|gfx12")
                         test_ck_tile_gemm_pipeline_comp_tdm_v3_longk_wmma
                         test_ck_tile_gemm_pipeline_comp_tdm_v3_bf16_wmma
                         test_ck_tile_gemm_pipeline_comp_tdm_v3_bf16_large_wmma
-                        test_ck_tile_gemm_pipeline_comp_tdm_v3_unaligned_mnk_wmma)
+                        test_ck_tile_gemm_pipeline_comp_tdm_v3_unaligned_mnk_wmma
+                        test_ck_tile_gemm_pipeline_comp_tdm_v3_readahead_wmma)
         if(TEST ${test_target})
             set_property(TEST ${test_target} APPEND PROPERTY LABELS "CK_TILE_GEMM_TESTS")
             list(APPEND CK_TILE_GEMM_TEST_TARGETS ${test_target})

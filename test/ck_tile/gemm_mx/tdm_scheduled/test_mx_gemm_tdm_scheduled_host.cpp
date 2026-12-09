@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -302,7 +303,7 @@ TEST(MxGemmTdmScheduledHost, TailHandlerPicksTheVariantOfTheTileCount)
 }
 
 /// The code of a GetUnsupportedReason result: "ok" for nullptr, the reason whose message it is,
-/// else the message (a shape path the traits lack).
+/// the parity_cases.py TRAIT_REASONS code of a shape trait the instance lacks, else the message.
 const char* reason_code_of(const char* why)
 {
     if(why == nullptr)
@@ -313,6 +314,17 @@ const char* reason_code_of(const char* why)
         if(std::string(why) == ck_tile::mx_tdm_scheduled_reason_message(reason))
             return ck_tile::mx_tdm_scheduled_reason_code(reason);
     }
+    static constexpr std::pair<const char*, const char*> trait_reasons[] = {
+        {"needs an EdgeM instance", "needs_edge_m"},
+        {"needs an EdgeN instance", "needs_edge_n"},
+        {"needs a WideA instance", "needs_wide_a"},
+        {"needs a WideB instance", "needs_wide_b"},
+        {"needs a WideD instance", "needs_wide_d"},
+        {"is not the instance's TailSteps", "needs_tail_steps"},
+    };
+    for(const auto& [message, code] : trait_reasons)
+        if(std::string(why).find(message) != std::string::npos)
+            return code;
     return why;
 }
 

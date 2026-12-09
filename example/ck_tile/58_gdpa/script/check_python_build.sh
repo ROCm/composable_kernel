@@ -22,7 +22,17 @@ export PIP_BREAK_SYSTEM_PACKAGES=1
 
 export GPU_ARCHS=${GPU_ARCHS:-gfx1250}
 export MAX_JOBS=${MAX_JOBS:-$(nproc)}
-export CK_TILE_GDPA_CMAKE_ARGS="-DGDPA_FWD_INSTANCE_FILTER=gdpa_fwd_d128_bf16_group_*_qloop_*"
+# One kernel instance; a filter that selects none would leave the bindings unchecked.
+FILTER="gdpa_fwd_d128_bf16_group_*_stream_*"
+BLOBS=$(mktemp)
+"$PYTHON" "$SCRIPT_DIR/../generate.py" --targets "${GPU_ARCHS//;/,}" --list_blobs "$BLOBS" --filter "$FILTER"
+if ! grep -q 'gdpa_fwd_d128_' "$BLOBS"; then
+    echo "check_python_build.sh: the instance filter '$FILTER' selects no kernel" >&2
+    rm -f "$BLOBS"
+    exit 1
+fi
+rm -f "$BLOBS"
+export CK_TILE_GDPA_CMAKE_ARGS="-DGDPA_FWD_INSTANCE_FILTER=$FILTER"
 "$PYTHON" -m pip install --user --no-build-isolation --no-deps -v "$PYTHON_DIR"
 
 # Python loads extensions with RTLD_NOW, so this also reports unresolved symbols.

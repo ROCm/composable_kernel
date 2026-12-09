@@ -9,6 +9,33 @@
 
 namespace ck_tile {
 
+namespace detail {
+// A TDM pipeline's block GEMM: Policy::GetBlockGemm<Problem>(), or GetBlockGemm<Problem, true>()
+// (the fp8 16x16x128 WMMA with 16-byte per-lane K chunks) for a policy that declares
+// kWmmaK1PerLane16 and kReadAhead (comp_tdm_v3's) with either set. A policy's flags are not
+// visible inside its own static member functions, hence the pipeline-side selection.
+template <typename Policy, typename = void>
+struct tdm_wmma_k16 : std::false_type
+{
+};
+template <typename Policy>
+struct tdm_wmma_k16<Policy,
+                    std::void_t<decltype(Policy::kWmmaK1PerLane16), decltype(Policy::kReadAhead)>>
+    : std::bool_constant<Policy::kWmmaK1PerLane16 || Policy::kReadAhead>
+{
+};
+template <typename Policy, typename Problem, bool = tdm_wmma_k16<Policy>::value>
+struct tdm_block_gemm
+{
+    using type = remove_cvref_t<decltype(Policy::template GetBlockGemm<Problem>())>;
+};
+template <typename Policy, typename Problem>
+struct tdm_block_gemm<Policy, Problem, true>
+{
+    using type = remove_cvref_t<decltype(Policy::template GetBlockGemm<Problem, true>())>;
+};
+} // namespace detail
+
 //  A Tile Window: global memory
 //  B Tile Window: global memory
 //  C Distributed tensor: register
@@ -218,7 +245,7 @@ struct GemmPipelineAgBgCrCompTDMV1 : public BaseGemmPipelineAgBgCrCompTDM<Proble
     static constexpr index_t BPackedSize =
         ck_tile::numeric_traits<remove_cvref_t<BDataType>>::PackedSize;
 
-    using BlockGemm = remove_cvref_t<decltype(Policy::template GetBlockGemm<Problem>())>;
+    using BlockGemm = typename detail::tdm_block_gemm<Policy, Problem>::type;
     using I0        = number<0>;
     using I1        = number<1>;
     using I2        = number<2>;

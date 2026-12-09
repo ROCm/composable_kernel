@@ -25,13 +25,37 @@ int main(int argc, char* argv[])
                 "\"-s_k=s0,s1,s2...\" one a batch")
         .insert("d", "128", "head dim of q, k and v")
         .insert("scale", "1", "scale factor of S = scale * Q K^T")
-        .insert("act", "fast_gelu", "activation, P = act(S): fast_gelu")
-        .insert("rms_norm", "0", "1: O = RMSNorm(O) over a query row's every head (mega kernel)")
-        .insert("q_residual", "0", "1: O + Q before the RMS norm (with -rms_norm=1)")
-        .insert("layernorm", "0", "1: Q = LayerNorm(Q) over a row's heads (with -rms_norm=1)")
+        .insert("act",
+                "fast_gelu",
+                "activation, P = act(S): fast_gelu, raw, gelu, gelu_approx, leaky_relu, relu, "
+                "fast_gelu_bf16, silu, fast_silu, hardswish, relu_square")
+        .insert("act_heads", "", "an activation a query head: \"-act_heads=relu,silu,...\"")
+        .insert("out_scale", "1", "P = act(S) * out_scale")
+        .insert("mask",
+                "0",
+                "0: no mask, 1: top-left(same as 't'), 2:bottom-right(same as 'b')\n"
+                "'t', top-left causal mask, 'b', bottom-r causal mask\n"
+                "'t:l,r', top-left sliding window attn(swa) with FA style left & right size\n"
+                "'b:l,r', bottom-r sliding window attn(swa) with FA style left & right size\n"
+                "'xt:window_size', xformer style masking from top-left, window_size negative is "
+                "causal, positive is swa\n"
+                "'xb:window_size', xformer style masking from bottom-r, window_size negative is "
+                "causal, positive is swa")
+        .insert("prenorm",
+                "0",
+                "1: the pre-norm block in the kernel, O = RMSNorm(GDPA(LN(Q), K, V) + LN(Q)), "
+                "each norm over a query row's every head")
         .insert("norm_weights", "0", "1: the norms take weights (the layer norm a bias too)")
-        .insert("norm_residual", "0", "a residual added past the RMS norm, 1: a tensor, 2: Q")
+        .insert("prenorm_residual", "0", "1: O = Q + RMSNorm(...), the pre-norm block's residual")
         .insert("norm_eps", "1e-5", "eps of the norms")
+        .insert("q_enc",
+                "0",
+                "Q encoding tables added to Q in the kernel (0 to 5): random rows and buckets, "
+                "every other table with a row a head")
+        .insert("kv_share",
+                "0",
+                "group mode, batches on shared keys: n > 0, every n batches in a row take one "
+                "batch of keys; n < 0, batch b takes key batch b modulo ceil(b / |n|)")
         .insert("prec", "bf16", "data type: fp16/bf16")
         .insert("init", "nf", "init method. uf: uniform floats, ui: uniform integers, nf: normal")
         .insert("seed", "11939", "random seed of the inputs")
@@ -43,21 +67,33 @@ int main(int argc, char* argv[])
         return -1;
 
     gdpa_fwd_problem problem;
-    problem.mode          = arg_parser.get_int("mode") == 0 ? mode_enum::batch : mode_enum::group;
-    problem.batch         = arg_parser.get_int("b");
-    problem.nhead_q       = arg_parser.get_int("h");
-    problem.nhead_k       = arg_parser.get_int("h_k");
-    problem.seqlen_q      = arg_parser.get_int_vec("s");
-    problem.seqlen_k      = arg_parser.get_int_vec("s_k");
-    problem.hdim          = arg_parser.get_int("d");
-    problem.scale         = arg_parser.get_float("scale");
-    problem.activation    = arg_parser.get_str("act");
-    problem.rms_norm      = arg_parser.get_bool("rms_norm");
-    problem.q_residual    = arg_parser.get_bool("q_residual");
-    problem.layernorm     = arg_parser.get_bool("layernorm");
-    problem.norm_weights  = arg_parser.get_bool("norm_weights");
-    problem.norm_residual = arg_parser.get_int("norm_residual");
-    problem.norm_eps      = arg_parser.get_float("norm_eps");
+    problem.mode       = arg_parser.get_int("mode") == 0 ? mode_enum::batch : mode_enum::group;
+    problem.batch      = arg_parser.get_int("b");
+    problem.nhead_q    = arg_parser.get_int("h");
+    problem.nhead_k    = arg_parser.get_int("h_k");
+    problem.seqlen_q   = arg_parser.get_int_vec("s");
+    problem.seqlen_k   = arg_parser.get_int_vec("s_k");
+    problem.hdim       = arg_parser.get_int("d");
+    problem.scale      = arg_parser.get_float("scale");
+    problem.activation = arg_parser.get_str("act");
+    {
+        // (a comma-separated list of names)
+        std::string names = arg_parser.get_str("act_heads");
+        for(std::size_t at = 0; !names.empty() && at <= names.size();)
+        {
+            const std::size_t comma = std::min(names.find(',', at), names.size());
+            problem.head_activations.push_back(names.substr(at, comma - at));
+            at = comma + 1;
+        }
+    }
+    problem.out_scale        = arg_parser.get_float("out_scale");
+    problem.mask             = mask_info::decode(arg_parser.get_str("mask"));
+    problem.prenorm          = arg_parser.get_bool("prenorm");
+    problem.norm_weights     = arg_parser.get_bool("norm_weights");
+    problem.prenorm_residual = arg_parser.get_bool("prenorm_residual");
+    problem.norm_eps         = arg_parser.get_float("norm_eps");
+    problem.q_encodings      = arg_parser.get_int("q_enc");
+    problem.kv_share         = arg_parser.get_int("kv_share");
 
     gdpa_fwd_run_config config;
     config.verify      = arg_parser.get_int("v");

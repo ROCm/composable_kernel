@@ -740,14 +740,20 @@ def build_kernels(configs, **kwargs):
     return [libs[c.kernel_config.name] for c in configs]
 
 
+def built_kernel_key(cfg, lib):
+    """The key two built kernels share iff they are the same kernel: the same .so
+    and the same launch settings."""
+    return str(lib.resolve()), tuple(sorted(getattr(cfg, "launch_env", {}).items()))
+
+
 def unique_built_kernels(configs, lib_paths):
     """Pair configs with their built .so, dropping failed builds and configs
-    that map to an already-seen .so with the same launch settings. Returns
-    (kernels, n_duplicates)."""
+    that map to an already-seen .so with the same launch settings
+    (built_kernel_key). Returns (kernels, n_duplicates)."""
     built = [(cfg, lib) for cfg, lib in zip(configs, lib_paths) if lib is not None]
     seen, kernels = set(), []
     for cfg, lib in built:
-        key = (str(lib.resolve()), tuple(sorted(getattr(cfg, "launch_env", {}).items())))
+        key = built_kernel_key(cfg, lib)
         if key not in seen:
             seen.add(key)
             kernels.append((cfg, lib))

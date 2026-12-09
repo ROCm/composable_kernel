@@ -123,7 +123,8 @@ template <ck_tile::index_t TileM_,
           bool PadMN_                 = false,
           ck_tile::index_t VectorC_   = 0,
           bool TdmEpilogue_           = false,
-          ck_tile::index_t Cluster_   = 1>
+          ck_tile::index_t Cluster_   = 1,
+          bool RebaseE_               = false>
 struct V3Config
 {
     using ADataType                             = ADataType_;
@@ -152,6 +153,9 @@ struct V3Config
     // cluster launch): each A and B tile is loaded once by TDM and multicast to the two
     // workgroups that share it. 1: no cluster.
     static constexpr ck_tile::index_t Cluster = Cluster_;
+    // With TdmEpilogue: TdmEpilogueRebaseE, which rebases each tile's C view at a 64-bit pointer
+    // (C may exceed 2^31 elements).
+    static constexpr bool RebaseE = RebaseE_;
 };
 
 // bf16 instance: warp tile 16x16x32 and the given K tile and A/B layouts.
@@ -240,11 +244,14 @@ struct V3KernelOf
                                          (Config::VectorC != 0 ? Config::VectorC : 1),
                                          1,     // BlockedXDLN_PerWarp
                                          true>; // DoubleSmemBuffer
-    using Epilogue = std::conditional_t<Config::TdmEpilogue,
-                                        ck_tile::TdmEpilogue<EpilogueProblem>,
-                                        ck_tile::CShuffleEpilogue<EpilogueProblem>>;
-    using type     = ck_tile::GemmKernel<Partitioner, Pipeline, Epilogue>;
-    using batched  = ck_tile::BatchedGemmKernel<Partitioner, Pipeline, Epilogue>;
+    using Epilogue =
+        std::conditional_t<Config::TdmEpilogue,
+                           std::conditional_t<Config::RebaseE,
+                                              ck_tile::TdmEpilogueRebaseE<EpilogueProblem>,
+                                              ck_tile::TdmEpilogue<EpilogueProblem>>,
+                           ck_tile::CShuffleEpilogue<EpilogueProblem>>;
+    using type    = ck_tile::GemmKernel<Partitioner, Pipeline, Epilogue>;
+    using batched = ck_tile::BatchedGemmKernel<Partitioner, Pipeline, Epilogue>;
 };
 template <typename Config>
 using V3Kernel = typename V3KernelOf<Config>::type;

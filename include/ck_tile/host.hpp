@@ -34,6 +34,7 @@
 #include "ck_tile/host/reference/reference_blocked_attention.hpp"
 #include "ck_tile/host/reference/reference_elementwise.hpp"
 #include "ck_tile/host/reference/reference_fused_moe.hpp"
+#include "ck_tile/host/reference/reference_gdpa.hpp"
 #include "ck_tile/host/reference/reference_gemm.hpp"
 #include "ck_tile/host/reference/reference_grouped_conv_bwd_data.hpp"
 #include "ck_tile/host/reference/reference_grouped_conv_bwd_weight.hpp"

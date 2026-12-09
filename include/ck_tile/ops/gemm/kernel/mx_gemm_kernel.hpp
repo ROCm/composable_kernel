@@ -484,6 +484,30 @@ struct MxGemmKernel
         return integer_divide_ceil(K, BlockScaleSize * KXdlPackEff);
     }
 
+    template <typename T>
+    using has_scale_packs_k_align = decltype(T::kScalePacksKAlign);
+    // Scale packs per row of the A-scale layout, for the per-M-tile pointer shift: GetScalePacksK,
+    // rounded up to whole K tiles when the pipeline's scale layout holds them
+    // (GemmPipeline::kScalePacksKAlign > 1, e.g. comp_tdm_v3 with kReadAheadAnyK).
+    CK_TILE_HOST_DEVICE static constexpr index_t GetScalePacksKRowStride(index_t K)
+    {
+        if constexpr(is_detected<has_scale_packs_k_align, MxGemmPipeline>{})
+        {
+            if constexpr(MxGemmPipeline::kScalePacksKAlign > 1)
+            {
+                return integer_least_multiple(GetScalePacksK(K), MxGemmPipeline::kScalePacksKAlign);
+            }
+            else
+            {
+                return GetScalePacksK(K);
+            }
+        }
+        else
+        {
+            return GetScalePacksK(K);
+        }
+    }
+
     using KernelArgs = MxGemmKernelArgs<NumATensor, NumBTensor, NumDTensor>;
 
     CK_TILE_HOST static constexpr KernelArgs
@@ -928,7 +952,7 @@ struct MxGemmKernel
             static_for<0, NumATensor, 1>{}([&](auto i) {
                 as_scale_ptr[i] = reinterpret_cast<ScalePtrType>(kargs.as_scale_ptr[i]) +
                                   static_cast<std::ptrdiff_t>(block_idx_m / MXdlPackEff) *
-                                      GetScalePacksK(kargs.K);
+                                      GetScalePacksKRowStride(kargs.K);
             });
 
             kargs.M      = BaseKernel::ClampMToOffsettedTile(kargs.M, block_idx_m);

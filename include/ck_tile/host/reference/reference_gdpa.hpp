@@ -4,6 +4,7 @@
 #pragma once
 
 #include "ck_tile/core.hpp"
+#include "ck_tile/ops/fmha/block/block_attention_activation_enum.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,11 +12,36 @@
 #include <thread>
 #include <vector>
 
+namespace ck_tile {
+
 // gelu with the tanh approximation, what the kernels' FAST_GELU computes
 inline float reference_gdpa_fast_gelu(float x)
 {
     constexpr float c0 = 0.7978845608028654f; // sqrt(2 / pi)
     return 0.5f * x * (1.f + std::tanh(c0 * (x + 0.044715f * x * x * x)));
+}
+
+// The activations by AttentionActivationId (the activations a GDPA pipeline takes at run time);
+// head_activations: one a query head (empty: `activation` for every head).
+inline float reference_gdpa_activation(float x, int32_t id)
+{
+    using Id = ck_tile::AttentionActivationId;
+    switch(static_cast<Id>(id))
+    {
+    case Id::GELU: return 0.5f * x * (1.f + std::erf(x * 0.70710678118654752f));
+    case Id::GELU_APPROX:
+    case Id::FAST_GELU: return reference_gdpa_fast_gelu(x);
+    case Id::FAST_GELU_BF16:
+        return 0.5f * x * (1.f + std::tanh(0.796875f * (x + 0.044715f * x * x * x)));
+    case Id::LEAKY_RELU: return x >= 0.f ? x : 0.01f * x;
+    case Id::RELU: return std::max(x, 0.f);
+    case Id::SILU:
+    case Id::FAST_SILU: return x / (1.f + std::exp(-x));
+    case Id::HARDSWISH: return x * std::min(std::max(x + 3.f, 0.f), 6.f) / 6.f;
+    case Id::RELU_SQUARE: return std::max(x, 0.f) * std::max(x, 0.f);
+    case Id::RAW:
+    default: return x;
+    }
 }
 
 // LayerNorm of each row of x [rows, n] over its n values, with weight and bias [n] (null: 1 and
@@ -52,8 +78,8 @@ std::vector<DataType> reference_gdpa_layernorm(const DataType* x,
 }
 
 // The fused epilogue on o [rows, n] (fp32): o += q_residual (when not null), the RMS norm of
-// each row over its n values with weight [n] (null: 1), then, with post_residual, rounded to
-// DataType and post_residual added.
+// each row over its n values with weight [n] (null: 1), then post_residual added (in fp32:
+// the result is rounded once, by the caller).
 template <typename DataType>
 void reference_gdpa_rms_norm(float* o,
                              const DataType* q_residual,
@@ -78,14 +104,13 @@ void reference_gdpa_rms_norm(float* o,
             const double w = weight ? ck_tile::type_convert<float>(weight[i]) : 1.0;
             o[r * n + i]   = static_cast<float>(o[r * n + i] * rrms * w);
             if(post_residual != nullptr)
-                o[r * n + i] =
-                    ck_tile::type_convert<float>(ck_tile::type_convert<DataType>(o[r * n + i])) +
-                    ck_tile::type_convert<float>(post_residual[r * n + i]);
+                o[r * n + i] += ck_tile::type_convert<float>(post_residual[r * n + i]);
         }
     }
 }
 
-// O = act(scale * Q K^T) V per batch and head, on the host, in fp32: P rounded to the input
+// O = (act(scale * Q K^T) * out_scale) V per batch and head, on the host, in fp32, a query
+// taking the keys of its window (gdpa_fwd_args' mask): P rounded to the input
 // type before P V, as the kernels round it. Q [rows_q, nhead_q, hdim_q], K [rows_k, nhead_k,
 // hdim_q], V [rows_k, nhead_k, hdim_v] and O [rows_q, nhead_q, hdim_v] are row-major, batch b's
 // rows [seqstart_q[b], seqstart_q[b + 1]) of Q and O and [seqstart_k[b], seqstart_k[b + 1]) of
@@ -102,7 +127,13 @@ void reference_gdpa(const DataType* q,
                     int nhead_k,
                     int hdim_q,
                     int hdim_v,
-                    float scale)
+                    float scale,
+                    int32_t activation                           = 3,
+                    const std::vector<int32_t>& head_activations = {},
+                    float out_scale                              = 1.f,
+                    int window_left                              = -1,
+                    int window_right                             = -1,
+                    bool window_bottom_right                     = false)
 {
     const int batch = static_cast<int>(seqstart_q.size()) - 1;
     const int ratio = nhead_q / nhead_k;
@@ -111,6 +142,7 @@ void reference_gdpa(const DataType* q,
     // one (batch, head) at a time on each thread
     auto run = [&](int item) {
         const int b = item / nhead_q, h = item % nhead_q, hk = h / ratio;
+        const int32_t act = head_activations.empty() ? activation : head_activations[h];
         const int q0 = seqstart_q[b], sq = seqstart_q[b + 1] - q0;
         const int k0 = seqstart_k[b], sk = seqstart_k[b + 1] - k0;
         std::vector<float> kf(static_cast<size_t>(sk) * hdim_q);
@@ -132,11 +164,16 @@ void reference_gdpa(const DataType* q,
             std::fill(acc.begin(), acc.end(), 0.f);
             for(int j = 0; j < sk; ++j)
             {
+                // (the mask: key j out of query i's window)
+                const int off = j - (i + (window_bottom_right ? sk - sq : 0));
+                if((window_left >= 0 && off < -window_left) ||
+                   (window_right >= 0 && off > window_right))
+                    continue;
                 float s = 0.f;
                 for(int d = 0; d < hdim_q; ++d)
                     s += qf[d] * kf[j * hdim_q + d];
-                const float p =
-                    to_float(ck_tile::type_convert<DataType>(reference_gdpa_fast_gelu(scale * s)));
+                const float p = to_float(ck_tile::type_convert<DataType>(
+                    reference_gdpa_activation(scale * s, act) * out_scale));
                 for(int d = 0; d < hdim_v; ++d)
                     acc[d] += p * vf[j * hdim_v + d];
             }
@@ -156,3 +193,5 @@ void reference_gdpa(const DataType* q,
     for(auto& t : threads)
         t.join();
 }
+
+} // namespace ck_tile

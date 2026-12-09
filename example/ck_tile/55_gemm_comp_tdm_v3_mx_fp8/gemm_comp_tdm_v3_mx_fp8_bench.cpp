@@ -19,6 +19,13 @@
 //                              CShuffle is padded (kPadM, kPadN) and also runs split-K.
 //   -k_batch  N                split K into N ranges added into C atomically (CShuffle only; C is
 //                              zeroed before every launch, inside the timed loop).
+//   -read_ahead 1              instead of the above: comp_tdm_v3's read-ahead K loop
+//                              (Policy::kReadAhead), 256x256x256 with warps 2x2x1 and a 16x16x128
+//                              warp tile, 4x4 workgroup clusters, bf16 C and the TDM epilogue, with
+//                              the settings tuned for large MX FP8 GEMMs (ReadAheadPolicy). The
+//                              scales are staged in LDS (Policy::kMxScaleLds) and laid out on the
+//                              host by ck_tile::mx_scale_swizzle_comp_tdm_v3. K must span an even
+//                              number of 256-deep K tiles.
 //
 // Modes (-mode=):
 //   verify-sparse  A and B elements nonzero with probability sqrt(16 / K), each -2, -1, 1 or 2;
@@ -82,6 +89,23 @@ constexpr int kScale = 32; // K elements per scale
 
 constexpr ck_tile::index_t kWarpK = 128;
 
+// -read_ahead=1: the read-ahead K loop with the settings tuned for large MX FP8 GEMMs on gfx1250:
+// the MX scales staged in LDS and two M (N) iterations' scale words per register, cluster
+// barriers with an early signal, A and B read in halves with the last reads of a buffer 8 WMMAs
+// into the second half, and an L2 prefetch 6 K tiles ahead.
+struct ReadAheadPolicy : ck_tile::GemmPipelineAgBgCrCompTDMV3Policy
+{
+    [[maybe_unused]] static constexpr bool kMxScaleLds                   = true;
+    [[maybe_unused]] static constexpr bool kReadAhead                    = true;
+    [[maybe_unused]] static constexpr bool kReadAheadCluster             = true;
+    [[maybe_unused]] static constexpr bool kReadAheadClusterEarly        = true;
+    [[maybe_unused]] static constexpr bool kReadAheadBlockB              = false;
+    [[maybe_unused]] static constexpr bool kReadAheadSplitA              = true;
+    [[maybe_unused]] static constexpr ck_tile::index_t kReadAheadLateAt  = 8;
+    [[maybe_unused]] static constexpr bool kReadAheadPackScales          = true;
+    [[maybe_unused]] static constexpr ck_tile::index_t kReadAheadGl2Dist = 6;
+};
+
 // One compiled kernel per (tile, epilogue, C type, cluster). The configuration follows the
 // gfx1250 MX gtests (test_mx_gemm_pipeline_util.hpp): transposed C for row-major C and a square
 // warp tile, and an unpacked C tile for the CShuffle epilogue (comp_tdm_v3's block GEMM does not
@@ -95,7 +119,8 @@ template <ck_tile::index_t TileM,
           bool TdmEpi,
           typename CDataType_,
           ck_tile::index_t WarpTile = 16,
-          ck_tile::index_t Cluster  = 1>
+          ck_tile::index_t Cluster  = 1,
+          typename Policy           = ck_tile::GemmPipelineAgBgCrCompTDMV3Policy>
 struct Instance
 {
     using CDataType                          = CDataType_;
@@ -144,7 +169,7 @@ struct Instance
                                                            ScaleDataType,
                                                            ScaleDataType,
                                                            kScale>;
-    using Pipeline        = ck_tile::GemmPipelineAgBgCrCompTDMV3<Problem>;
+    using Pipeline        = ck_tile::GemmPipelineAgBgCrCompTDMV3<Problem, Policy>;
     using EpilogueProblem = ck_tile::CShuffleEpilogueProblem<ADataType,
                                                              BDataType,
                                                              ck_tile::tuple<>,
@@ -367,10 +392,34 @@ int run(const ck_tile::ArgParser& arg, const std::string& bench_name)
     const HostOperand a = make_operand(p.M, pad_m, p.K, sparse, sigma, seed, 0);
     const HostOperand b = make_operand(p.N, pad_n, p.K, sparse, sigma, seed, 1);
     std::vector<ScaleDataType> sa_dev(a.raw.size()), sb_dev(b.raw.size());
-    ck_tile::preShuffleScaleBuffer_gfx1250<ScaleDataType, kScale, true>(
-        a.raw.data(), sa_dev.data(), pad_m, ks, Inst::kWarpM);
-    ck_tile::preShuffleScaleBuffer_gfx1250<ScaleDataType, kScale, true>(
-        b.raw.data(), sb_dev.data(), pad_n, ks, Inst::kWarpN);
+    if constexpr(Inst::Pipeline::kMxScaleSwizzled)
+    {
+        // the read-ahead loop's layout (scales staged in LDS), whole K tiles per row block
+        using BW = typename Inst::TileShape::BlockWarps;
+        sa_dev   = ck_tile::mx_scale_swizzle_comp_tdm_v3(a.raw.data(),
+                                                       pad_m,
+                                                       ks,
+                                                       Inst::kTileM,
+                                                       BW::at(ck_tile::number<0>{}),
+                                                       Inst::kWarpM,
+                                                       Inst::TileShape::kK,
+                                                       Inst::Pipeline::kMxScaleLdsActive);
+        sb_dev   = ck_tile::mx_scale_swizzle_comp_tdm_v3(b.raw.data(),
+                                                       pad_n,
+                                                       ks,
+                                                       Inst::kTileN,
+                                                       BW::at(ck_tile::number<1>{}),
+                                                       Inst::kWarpN,
+                                                       Inst::TileShape::kK,
+                                                       Inst::Pipeline::kMxScaleLdsActive);
+    }
+    else
+    {
+        ck_tile::preShuffleScaleBuffer_gfx1250<ScaleDataType, kScale, true>(
+            a.raw.data(), sa_dev.data(), pad_m, ks, Inst::kWarpM);
+        ck_tile::preShuffleScaleBuffer_gfx1250<ScaleDataType, kScale, true>(
+            b.raw.data(), sb_dev.data(), pad_n, ks, Inst::kWarpN);
+    }
     std::printf("host fill (%s, seed %llu): %.1f s\n",
                 sparse ? "sparse" : "rand",
                 static_cast<unsigned long long>(seed),
@@ -681,6 +730,19 @@ int dispatch_epilogue(const ck_tile::ArgParser& arg, const std::string& name)
 
 int dispatch(const ck_tile::ArgParser& arg)
 {
+    if(arg.get_int("read_ahead") != 0)
+    {
+        if(arg.get_str("c_dtype") != "bf16" || arg.get_str("epilogue") != "tdm" ||
+           arg.get_int("k_batch") != 1)
+        {
+            std::printf("-read_ahead=1 needs -c_dtype=bf16 -epilogue=tdm -k_batch=1\n");
+            return 2;
+        }
+        return run<Instance<256, 256, 256, 2, 2, true, ck_tile::bf16_t, 16, 4, ReadAheadPolicy>>(
+            arg,
+            "ck_comp_tdm_v3_mxfp8_e8m0x32_rcr_cbf16_256x256x256_w2x2x1_wt16x16x128_tdm_cl4x4_"
+            "readahead");
+    }
     const std::string c    = arg.get_str("c_dtype");
     const std::string tile = arg.get_str("tile");
     const std::string wt   = tile == "256x256x256" ? "32x32x128" : "16x16x128";
@@ -713,6 +775,7 @@ int main(int argc, char* argv[])
         .insert(
             "cluster", "1x1", "1x1 | 2x2 (256x256x256 only): workgroup cluster with TDM multicast")
         .insert("k_batch", "1", "split K into this many atomically added ranges (CShuffle only)")
+        .insert("read_ahead", "0", "1: the read-ahead K loop demo instance (see the header)")
         .insert("mode", "verify-sparse", "verify-sparse | verify-rand | peak | sustained")
         .insert("data", "rand", "input data for peak/sustained: rand | sparse")
         .insert("seed", "12345", "RNG seed for the inputs")

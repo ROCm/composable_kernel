@@ -18,6 +18,11 @@
 //   -cluster  1x1 | 2x2         256x256x256 only: launch 2x2 workgroup clusters, each A and B
 //                               tile loaded once by TDM and multicast to the two workgroups that
 //                               share it (ClusterTileGemmShape, GemmClusterTilePartitioner).
+//   -read_ahead 1              instead of the above: comp_tdm_v3's read-ahead K loop
+//                              (Policy::kReadAhead), 256x256x256 with warps 2x2x1 and a 16x16x128
+//                              warp tile, 4x4 workgroup clusters and the TDM epilogue, with the
+//                              settings tuned for large FP8 GEMMs (ReadAheadPolicy). K must span
+//                              an even number of 256-deep K tiles.
 // TDM clips every A/B box to the real extent, so M and N need not be multiples of the tile;
 // Kernel::IsSupportedArgument decides which M, N, K and k_batch an instance takes.
 //
@@ -74,6 +79,18 @@ using ALayout     = ck_tile::tensor_layout::gemm::RowMajor;
 using BLayout     = ck_tile::tensor_layout::gemm::ColumnMajor;
 using CLayout     = ck_tile::tensor_layout::gemm::RowMajor;
 
+// -read_ahead=1: the read-ahead K loop with the settings tuned for large FP8 GEMMs on gfx1250:
+// cluster barriers with an early signal, all of the next K atom's B read at once (block B order),
+// and an L2 prefetch 6 K tiles ahead with its setup computed once before the K loop.
+struct ReadAheadPolicy : ck_tile::GemmPipelineAgBgCrCompTDMV3Policy
+{
+    [[maybe_unused]] static constexpr bool kReadAhead                    = true;
+    [[maybe_unused]] static constexpr bool kReadAheadCluster             = true;
+    [[maybe_unused]] static constexpr bool kReadAheadClusterEarly        = true;
+    [[maybe_unused]] static constexpr ck_tile::index_t kReadAheadGl2Dist = 6;
+    [[maybe_unused]] static constexpr bool kReadAheadGl2Hoist            = true;
+};
+
 // One compiled kernel per (tile, epilogue, cluster). The CShuffle epilogue needs kPadM/kPadN for a
 // partial C tile; TDM clips the A/B boxes and the C store, so its instances are unpadded. With
 // Cluster > 1 the workgroups launch in Cluster x Cluster clusters.
@@ -86,7 +103,8 @@ template <ck_tile::index_t TileM,
           ck_tile::index_t WarpN,
           ck_tile::index_t WarpK,
           bool TdmEpi,
-          ck_tile::index_t Cluster = 1>
+          ck_tile::index_t Cluster = 1,
+          typename Policy          = ck_tile::GemmPipelineAgBgCrCompTDMV3Policy>
 struct Instance
 {
     static constexpr bool kPad     = !TdmEpi;
@@ -117,7 +135,7 @@ struct Instance
                                               TileShape,
                                               Traits,
                                               ck_tile::GemmPipelineScheduler::Intrawave>;
-    using Pipeline        = ck_tile::GemmPipelineAgBgCrCompTDMV3<Problem>;
+    using Pipeline        = ck_tile::GemmPipelineAgBgCrCompTDMV3<Problem, Policy>;
     using EpilogueProblem = ck_tile::CShuffleEpilogueProblem<ADataType,
                                                              BDataType,
                                                              ck_tile::tuple<>,
@@ -688,6 +706,16 @@ int dispatch_tile(const ck_tile::ArgParser& arg, const std::string& name)
 
 int dispatch(const ck_tile::ArgParser& arg)
 {
+    if(arg.get_int("read_ahead") != 0)
+    {
+        if(arg.get_str("epilogue") != "tdm" || arg.get_int("k_batch") != 1)
+        {
+            std::printf("-read_ahead=1 needs -epilogue=tdm -k_batch=1\n");
+            return 2;
+        }
+        return run<Instance<256, 256, 256, 2, 2, 16, 16, 128, true, 4, ReadAheadPolicy>>(
+            arg, "ck_comp_tdm_v3_fp8_bf16_rcr_256x256x256_w2x2x1_wt16x16x128_tdm_cl4x4_readahead");
+    }
     // The default (256x256x256, CShuffle, no split-K) keeps the name it had as the only instance.
     const std::string tile = arg.get_str("tile");
     const std::string epi  = arg.get_str("epilogue");
@@ -722,6 +750,7 @@ int main(int argc, char* argv[])
         .insert(
             "cluster", "1x1", "1x1 | 2x2 (256x256x256 only): workgroup cluster with TDM multicast")
         .insert("k_batch", "1", "split K into this many atomically added ranges (CShuffle only)")
+        .insert("read_ahead", "0", "1: the read-ahead K loop demo instance (see the header)")
         .insert("mode", "peak", "verify-int | verify-rand | peak | sustained")
         .insert("data", "rand", "input data for peak/sustained: rand | int")
         .insert("seed", "12345", "RNG seed for the inputs")

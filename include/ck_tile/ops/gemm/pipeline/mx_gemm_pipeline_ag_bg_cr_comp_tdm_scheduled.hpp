@@ -20,16 +20,6 @@
 
 namespace ck_tile {
 
-namespace mx_tdm_scheduled {
-
-// The GL2 prefetch's cache policy: th:TH_LOAD_NT | scope:SCOPE_SE (the enum has it on gfx12 only).
-#if defined(__gfx12__)
-inline constexpr auto kGl2PrefetchCoherence = amd_buffer_coherence_enum::SE_NT;
-#else
-inline constexpr auto kGl2PrefetchCoherence = amd_buffer_coherence_enum::coherence_default;
-#endif
-} // namespace mx_tdm_scheduled
-
 /// The K loop's tile-count dispatch, on the host as flatmm's: tile t uses LDS buffer t % 2 and
 /// the loop runs tile pairs, so a whole-tile count has one tile besides the pairs
 /// (TailNumber::One) or none (Two). The caller instantiates the kernel whose Problem::TailNum
@@ -335,7 +325,7 @@ struct MxGemmPipelineAgBgCrCompTDMScheduled
         if(need.wide_d && !Traits::kWideD)
             return "D's offsets pass 2^31: needs a WideD instance";
         if(need.tail_steps != Traits::kTailSteps)
-            return "the K tail (K mod tile_k, in 128-wide K steps) is not the instance's TailSteps";
+            return "the K tail (K mod tile_k, in WMMA K steps) is not the instance's TailSteps";
         if(Problem::TailNum != TailNumber::Full && Base::GetTailNumber(K) != Problem::TailNum)
             return "the loop's K tile count's parity is not the instance's TailNum "
                    "(the base's TailHandler picks it)";
@@ -810,7 +800,7 @@ struct MxGemmPipelineAgBgCrCompTDMScheduled
                             first = false;
                         }
                     });
-                    amd_global_prefetch<mx_tdm_scheduled::kGl2PrefetchCoherence>(pointer);
+                    amd_global_prefetch<kGl2PrefetchCoherence>(pointer);
                 });
             }
             else

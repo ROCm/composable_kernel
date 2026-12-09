@@ -146,4 +146,12 @@ enum struct amd_buffer_coherence_enum
 #endif
 };
 
+// The global L2 prefetch's cache policy: th:TH_LOAD_NT | scope:SCOPE_SE (the enum has it on gfx12
+// only). Used by the TDM pipelines' global_prefetch of upcoming A/B (and MX scale) tiles.
+#if defined(__gfx12__)
+inline constexpr auto kGl2PrefetchCoherence = amd_buffer_coherence_enum::SE_NT;
+#else
+inline constexpr auto kGl2PrefetchCoherence = amd_buffer_coherence_enum::coherence_default;
+#endif
+
 } // namespace ck_tile

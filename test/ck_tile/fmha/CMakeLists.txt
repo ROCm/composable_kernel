@@ -147,9 +147,17 @@ endfunction()
 
 add_gtest_fwd(${TEST_NAME}_fwd)
 add_gtest_bwd(${TEST_NAME}_bwd)
+# When the ck_tile FMHA example changes, script/dependency-parser/smart_build_ci.sh
+# selects the ninja target `${TEST_NAME}` to build and `${TEST_NAME}` as the ctest
+# regex to run. That regex is unanchored, so it matches every test named
+# `${TEST_NAME}_*`; a matched test the umbrella does not build reports Not Run.
+# Keep the umbrella a superset of what the regex matches.
 add_custom_target(${TEST_NAME} DEPENDS ${TEST_NAME}_fwd ${TEST_NAME}_bwd
     test_ck_tile_fmha_fwd_workgroup_mapping
     test_ck_tile_fmha_qr_tdm_simplified_ratio_mask)
+if(TARGET test_ck_tile_fmha_fwd_splitkv_gfx1100)
+    add_dependencies(${TEST_NAME} test_ck_tile_fmha_fwd_splitkv_gfx1100)
+endif()
 
 set(FMHA_QR_TDM_TEST_TARGETS)
 if(SUPPORTED_GPU_TARGETS MATCHES "gfx125")
@@ -199,6 +207,7 @@ if(SUPPORTED_GPU_TARGETS MATCHES "gfx125")
         test_ck_tile_fmha_qr_tdm_progressive_k_lds
         test_ck_tile_fmha_qr_tdm_causal_mapping
         test_ck_tile_fmha_qr_tdm_row_reduce)
+    add_dependencies(${TEST_NAME} ${FMHA_QR_TDM_TEST_TARGETS})
 endif()
 
 # Scheduled FMHA tests share the existing FMHA gate and umbrella.
@@ -217,6 +226,8 @@ if(SUPPORTED_GPU_TARGETS MATCHES "gfx125")
             get_test_property(${target} LABELS common_labels)
             set_tests_properties(${target} PROPERTIES
                 LABELS "${common_labels};${TEST_NAME};CK_TILE_FMHA_TESTS")
+            # The ctest name matches `-R ${TEST_NAME}`; see the note at the umbrella above.
+            add_dependencies(${TEST_NAME} ${target})
             set(FMHA_QR_TDM_SCHED_TEST_TARGETS
                 ${FMHA_QR_TDM_SCHED_TEST_TARGETS} ${target} PARENT_SCOPE)
         endif()
@@ -424,12 +435,6 @@ get_test_property(test_ck_tile_fmha_reference LABELS FMHA_REFERENCE_COMMON_LABEL
 set_tests_properties(test_ck_tile_fmha_reference PROPERTIES
     LABELS "${FMHA_REFERENCE_COMMON_LABELS};${TEST_NAME};CK_TILE_FMHA_TESTS")
 list(APPEND FMHA_QR_TDM_SCHED_TEST_TARGETS test_ck_tile_fmha_reference)
-# script/dependency-parser/smart_build_ci.sh force-builds the ninja target
-# `${TEST_NAME}` and runs `ctest -R ${TEST_NAME}` whenever the ck_tile FMHA
-# example changes. That regex is unanchored, so it also selects this test;
-# without the edge below the binary is never built and ctest reports Not Run.
-# Keep the umbrella a superset of what the regex matches.
-add_dependencies(${TEST_NAME} test_ck_tile_fmha_reference)
 
 # Host test of the simplified attention mask's edge-tile check for partial query tiles.
 add_gtest_executable(test_ck_tile_fmha_mask_edge_tile test_fmha_mask_edge_tile.cpp)

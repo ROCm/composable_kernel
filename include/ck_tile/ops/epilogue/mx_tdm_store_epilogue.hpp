@@ -59,24 +59,7 @@ struct MxTdmStoreEpilogue : MxTdmStoreEpilogueBase<Pipeline, Shape>
     {
         if constexpr(Pipeline::Traits::kWideD)
         {
-            using View = remove_cvref_t<decltype(out_dram_window.get_bottom_tensor_view())>;
-            static_assert(numeric_traits<typename View::DataType>::PackedSize == 1,
-                          "E's rows are addressed in elements");
-            const auto& view   = out_dram_window.get_bottom_tensor_view();
-            const auto origin  = out_dram_window.get_window_origin();
-            const auto lengths = detail::tdm_real_lengths(view.get_tensor_descriptor());
-            const index_t row0 = origin[number<0>{}];
-            const index_t stride =
-                view.get_tensor_descriptor().calculate_offset(make_multi_index(1, 0));
-            // The tile's rows only: the rows past the end of E stay clipped.
-            const index_t rows = min(lengths[number<0>{}] - row0, index_t{Shape::kM});
-            auto rebased = make_naive_tensor_view<address_space_enum::global, View::DstInMemOp>(
-                view.get_buffer_view().p_data_ + static_cast<long_index_t>(row0) * stride,
-                make_tuple(rows, lengths[number<1>{}]),
-                make_tuple(stride, 1));
-            auto window = make_tile_window(rebased,
-                                           make_tuple(number<Shape::kM>{}, number<Shape::kN>{}),
-                                           {0, origin[number<1>{}]});
+            auto window = impl::tdm_rebase_window_rows(out_dram_window);
             return Base::operator()(window, o_acc_tile, ds_dram_windows, p_smem);
         }
         else
