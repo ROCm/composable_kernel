@@ -252,18 +252,15 @@ struct DeviceGroupedConvBwdDataMultipleD_Wmma_CShuffle
               input_right_pads_{input_right_pads},
               k_batch_{split_k}
         {
-            stride_overflow             = stride_overflow_in;
-            bool image_covered_dilation = true;
-            bool image_covered_strides  = true;
-            for(index_t d = 0; d < NDimSpatial; d++)
-            {
-                // If dilation and stride is not equal to  the we will have some empty places
-                image_covered_dilation &=
-                    conv_filter_dilations[d] == 1 || conv_filter_strides[d] == 1;
-                // If stride is larger than windows size then we will have some empty places
-                image_covered_strides &= conv_filter_strides[d] <= b_g_k_c_xs_lengths[d + I3];
-            }
-            bwd_needs_zero_out = k_batch_ > 1 || !image_covered_dilation || !image_covered_strides;
+            stride_overflow = stride_overflow_in;
+            // E must be pre-zeroed only if split-K accumulates into it or some of its pixels
+            // are not written by any of the GEMMs.
+            bwd_needs_zero_out =
+                k_batch_ > 1 || !IsBwdDataImageFullyWritten<NDimSpatial>(b_g_k_c_xs_lengths,
+                                                                         e_g_n_c_wis_lengths,
+                                                                         conv_filter_strides,
+                                                                         conv_filter_dilations,
+                                                                         input_left_pads);
             e_space_size_bytes =
                 ck::accumulate_n<long_index_t>(
                     e_g_n_c_wis_lengths.begin(), NDimSpatial + I3, 1, std::multiplies<>()) *

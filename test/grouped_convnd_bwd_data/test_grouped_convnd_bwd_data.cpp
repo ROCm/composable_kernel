@@ -1,6 +1,7 @@
 // Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
 // SPDX-License-Identifier: MIT
 
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <initializer_list>
@@ -12,7 +13,7 @@
 #include "profiler/profile_grouped_conv_bwd_data_impl.hpp"
 #include "ck/host_utility/device_prop.hpp"
 
-static ck::index_t param_mask     = 0xffffff;
+static uint64_t param_mask        = ~uint64_t{0}; // run all cases by default
 static ck::index_t instance_index = -1;
 
 template <typename Tuple>
@@ -42,7 +43,7 @@ class TestGroupedConvndBwdData : public ::testing::Test
         {
             for(size_t i = 0; i < conv_params.size(); i++)
             {
-                if((param_mask & (1 << i)) == 0)
+                if(((param_mask >> i) & 1) == 0)
                 {
                     continue;
                 }
@@ -137,6 +138,20 @@ TYPED_TEST(TestGroupedConvndBwdData2d, Test2D)
         {2, 2, 2, 32, 32, {2, 2}, {12, 12}, {3, 3}, {1, 1}, {0, 0}, {0, 0}});
     this->conv_params.push_back(
         {2, 2, 2, 32, 32, {2, 2}, {12, 12}, {2, 2}, {2, 2}, {0, 0}, {0, 0}});
+    // Left edge pixel is not written by any GEMM (tile index would be negative).
+    this->conv_params.push_back({2, 1, 1, 16, 16, {2, 2}, {1, 1}, {2, 2}, {3, 3}, {1, 1}, {2, 2}});
+    // stride == dilation == 2 with a larger filter: only even padded coordinates are written.
+    this->conv_params.push_back(
+        {2, 1, 2, 32, 32, {3, 3}, {14, 14}, {2, 2}, {2, 2}, {1, 1}, {1, 1}});
+    // stride > filter with asymmetric padding.
+    this->conv_params.push_back(
+        {2, 1, 2, 32, 32, {2, 2}, {13, 13}, {3, 3}, {1, 1}, {1, 1}, {0, 0}});
+    // Gap in a single dim only (W: stride 4 > filter 3), H is fully written.
+    this->conv_params.push_back(
+        {2, 1, 2, 16, 32, {3, 3}, {16, 17}, {1, 4}, {1, 1}, {1, 0}, {1, 0}});
+    // gcd(stride, dilation) = 2 with stride 4: only residues 0 and 2 mod 4 have a GEMM.
+    this->conv_params.push_back(
+        {2, 2, 1, 16, 16, {3, 3}, {20, 20}, {4, 4}, {2, 2}, {2, 2}, {2, 2}});
     this->conv_params.push_back(
         {2, 1, 6, 448, 896, {1, 1}, {118, 182}, {2, 2}, {1, 1}, {0, 0}, {0, 0}});
     this->conv_params.push_back({2, 1, 1, 1, 32, {8, 8}, {16, 16}, {1, 1}, {1, 1}, {1, 1}, {1, 1}});
@@ -177,6 +192,12 @@ TYPED_TEST(TestGroupedConvndBwdData3d, Test3D)
         {3, 1, 1, 64, 3, {3, 3, 3}, {4, 16, 16}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}});
     this->conv_params.push_back(
         {3, 1, 1, 1, 1, {3, 3, 3}, {4, 16, 16}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}});
+    // Gaps in 3D: stride > filter in every dim.
+    this->conv_params.push_back(
+        {3, 1, 1, 16, 16, {2, 2, 2}, {9, 9, 9}, {3, 3, 3}, {1, 1, 1}, {0, 0, 0}, {0, 0, 0}});
+    // Gap in a single dim only (W: stride 4 > filter 3), D and H are fully written.
+    this->conv_params.push_back(
+        {3, 1, 2, 16, 16, {3, 3, 3}, {6, 6, 10}, {1, 1, 4}, {1, 1, 1}, {1, 1, 1}, {1, 1, 0}});
     this->template Run<3>();
 }
 int main(int argc, char** argv)
@@ -185,7 +206,7 @@ int main(int argc, char** argv)
     if(argc == 1) {}
     else if(argc == 3)
     {
-        param_mask     = strtol(argv[1], nullptr, 0);
+        param_mask     = strtoull(argv[1], nullptr, 0);
         instance_index = atoi(argv[2]);
     }
     else

@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <array>
+
 #include "ck/utility/common_header.hpp"
 #include "ck/tensor_operation/gpu/device/tensor_layout.hpp"
 
@@ -312,6 +314,90 @@ constexpr static auto UnpackDataType()
         // if no, return Type
         return Type{};
     }
+}
+
+// Bwd data is split (see transform_conv_bwd_data_to_gemm_v1.hpp) into one GEMM per tile index
+// i in [0, stride / gcd(stride, dilation)) in each spatial dim. A GEMM is only launched if it has
+// filter taps, i.e. i < filter_len.
+//
+// Let t = p + left_pad be the padded coordinate of input pixel p, and let
+//     r = t - i * dilation.
+//   - If r >= 0 and r is a multiple of stride, GEMM i writes pixel p.
+//   - If r < 0, or r is not a multiple of stride, GEMM i does not write pixel p.
+// r < 0 matters near the left edge: the tile index r / stride would be negative, so that tile
+// does not exist. Example: stride 2, dilation 3, left_pad 1, GEMM i = 1, pixel p = 0: t = 1,
+// r = 1 - 3 = -2, so GEMM 1 does not write pixel 0 even though r is a multiple of stride.
+//
+// Pixel p counts as "written" if at least one GEMM writes it, even if no filter tap reaches it
+// (the GEMM then writes zero). Pixel p counts as "not written" if no GEMM writes it; then E must
+// be zeroed beforehand, or p keeps its old value.
+//
+// The function returns true if every pixel of this dim is written, and false if at least one
+// pixel of this dim is not written.
+//
+// Spatial dims are independent: pixel (x, y, z) is written if its coordinate is written in every
+// dim, and is not written if its coordinate is not written in at least one dim (see
+// IsBwdDataImageFullyWritten).
+//
+// Args: in_len is the input image length in this dim (not the output length).
+template <typename IndexType>
+constexpr bool IsBwdDataDimFullyWritten(IndexType in_len,
+                                        IndexType filter_len,
+                                        IndexType stride,
+                                        IndexType dilation,
+                                        IndexType left_pad)
+{
+    const IndexType y_tilde   = stride / math::gcd(stride, dilation);
+    const IndexType num_gemms = y_tilde < filter_len ? y_tilde : filter_len;
+    // Once t >= (num_gemms - 1) * dilation, whether t is written depends only on t % stride, so
+    // the pattern repeats with period `stride`. Checking the first
+    // (num_gemms - 1) * dilation + stride padded coordinates (or the whole image if shorter) is
+    // enough, independent of the image size.
+    const IndexType period_end = (num_gemms - 1) * dilation + stride;
+    const IndexType num_pixels = in_len < period_end ? in_len : period_end;
+
+    for(IndexType p = 0; p < num_pixels; ++p)
+    {
+        const IndexType t = p + left_pad;
+        bool written      = false;
+        for(IndexType i = 0; i < num_gemms; ++i)
+        {
+            const IndexType offset = i * dilation;
+            if(t >= offset && (t - offset) % stride == 0)
+            {
+                written = true;
+                break;
+            }
+        }
+        if(!written)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Lengths are in [G, N, K/C, spatial...] layout, spatial dims start at index 3.
+template <index_t NDimSpatial, typename IndexType>
+constexpr bool
+IsBwdDataImageFullyWritten(const std::array<IndexType, NDimSpatial + 3>& b_g_k_c_xs_lengths,
+                           const std::array<IndexType, NDimSpatial + 3>& e_g_n_c_wis_lengths,
+                           const std::array<IndexType, NDimSpatial>& conv_filter_strides,
+                           const std::array<IndexType, NDimSpatial>& conv_filter_dilations,
+                           const std::array<IndexType, NDimSpatial>& input_left_pads)
+{
+    for(index_t d = 0; d < NDimSpatial; ++d)
+    {
+        if(!IsBwdDataDimFullyWritten<IndexType>(e_g_n_c_wis_lengths[d + 3],
+                                                b_g_k_c_xs_lengths[d + 3],
+                                                conv_filter_strides[d],
+                                                conv_filter_dilations[d],
+                                                input_left_pads[d]))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace device
