@@ -612,8 +612,32 @@ struct BlockFmhaBwdPipelineTdmPolicy : BlockFmhaBwdPipelineDefaultPolicy
     // The dV accumulator is kN0 x headdim and does not shrink with kM0, so below
     // a kM0 floor the same work pays more LDS round trips than registers save.
     // headdim 256 takes a lower floor because its only tile is kM0 32.
+    //
+    // headdim 64 (Q/K and V) uses the reduced-VGPR path below and, where it
+    // fits, two blocks per CU (a 512-VGPR budget). The variants measured to
+    // spill at that budget -- dbias with dropout or with the deterministic dQ
+    // split -- keep one block per CU (kD64TwoBlocks) but still take the
+    // reduced-VGPR path, which measured faster for them (up to ~2x with
+    // unmasked dropout) than the register-resident one.
+    template <typename Problem>
+    static constexpr bool kD64ReducedVgpr =
+        Problem::BlockFmhaShape::kQKHeaddim == 64 && Problem::BlockFmhaShape::kVHeaddim == 64;
+    template <typename Problem>
+    static constexpr bool kD64TwoBlocks =
+        kD64ReducedVgpr<Problem> &&
+        !(Problem::kHasBiasGrad && (Problem::FmhaDropout::IsDropout || Problem::kIsDeterministic));
+    // Under that budget the variants whose live set still does not fit --
+    // elementwise bias, a stored randval tile, and unmasked dropout -- move dV
+    // to LDS as well.
+    template <typename Problem>
+    static constexpr bool kDVToLdsForD64ReducedVgpr =
+        kD64ReducedVgpr<Problem> &&
+        (Problem::BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS ||
+         Problem::FmhaDropout::IsStoreRandval ||
+         (!Problem::FmhaMask::IsMasking && Problem::FmhaDropout::IsDropout));
     template <typename Problem>
     static constexpr bool kDVInReg =
+        !kDVToLdsForD64ReducedVgpr<Problem> &&
         Problem::BlockFmhaShape::kM0 >= (Problem::BlockFmhaShape::kVHeaddim >= 256 ? 32 : 64);
 
     // dV accumulator: [kN0, kVHeaddim] fp32.
