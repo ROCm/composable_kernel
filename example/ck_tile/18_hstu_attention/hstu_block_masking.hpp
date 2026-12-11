@@ -652,14 +652,14 @@ struct HstuCrossAttentionBlockMaskNoLocal
     {
         if constexpr(kUseCausal)
         {
-            index_t i_tile_right  = i_tile_left + (TileWidth - 1);
-            index_t i_tile_bottom = i_tile_top + (TileHeight - 1);
+            index_t i_tile_right = i_tile_left + (TileWidth - 1);
 
-            // assume num_target > 0 with high probability, don't check whether num_target
-            // is 0; so if num_target is 0, IsTokenPairInsideMask() will be called for the
-            // bottom tile
-            if(i_tile_bottom >= max_q_uih_len || i_tile_right > i_tile_top + diff_q_kv_len ||
-               i_tile_right >= seqlen_k)
+            // A target row (row >= max_q_uih_len) clamps to row_id == max_row_id, which equals
+            // max_col_id, and every kv column (col < seqlen_k, col_id < max_col_id) is inside the
+            // mask for it, so the tile's bottom does not matter: only tiles that cross the
+            // (shifted) diagonal or reach beyond seqlen_k need per-element checking. Rows beyond
+            // seqlen_q (padding) are never stored, so treating them as inside is harmless.
+            if(i_tile_right > i_tile_top + diff_q_kv_len || i_tile_right >= seqlen_k)
                 return false;
 
             return true;
@@ -787,13 +787,15 @@ struct HstuSelfAttentionBlockMaskNoLocal
     {
         if constexpr(kUseCausal)
         {
-            index_t i_tile_right  = i_tile_left + (TileWidth - 1);
-            index_t i_tile_bottom = i_tile_top + (TileHeight - 1);
+            index_t i_tile_right = i_tile_left + (TileWidth - 1);
 
-            // assume num_target > 0 with high probability, don't check whether num_target
-            // is 0; so if num_target is 0, IsTokenPairInsideMask() will be called for the
-            // bottom tile
-            if(i_tile_bottom >= max_uih_len || i_tile_right > i_tile_top || i_tile_right >= seqlen)
+            // A target row (row >= max_uih_len) clamps to row_id == max_id and sees every
+            // history column (col < max_uih_len, col_id < max_id), so the tile's bottom does
+            // not matter: only tiles that reach the target columns, or that cross the diagonal,
+            // need per-element checking. Rows beyond seqlen (padding) are never stored, so
+            // treating them as inside is harmless. max_uih_len <= seqlen also covers the
+            // "i_tile_right >= seqlen" case.
+            if(i_tile_right > i_tile_top || i_tile_right >= max_uih_len)
                 return false;
 
             return true;
