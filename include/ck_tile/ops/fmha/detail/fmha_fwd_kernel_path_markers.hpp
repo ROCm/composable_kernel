@@ -24,6 +24,9 @@ template <typename T>
 using has_tdm_affine_dram_path = decltype(T::kUsesTdmAffineDramPath);
 
 template <typename T>
+using has_batch_local_causal_order = decltype(T::kUsesBatchLocalCausalOrder);
+
+template <typename T>
 struct kernel_path_off_by_default : std::false_type
 {
 };
@@ -40,6 +43,17 @@ template <typename T, template <typename> class Fallback = kernel_path_off_by_de
 inline constexpr bool uses_tdm_affine_dram_path_v = []() {
     if constexpr(is_detected<has_tdm_affine_dram_path, T>::value)
         return static_cast<bool>(T::kUsesTdmAffineDramPath);
+    else
+        return Fallback<T>::value;
+}();
+
+// Opt-in marker for pipelines that use batch-local causal workgroup order
+// (Path::BatchCausal). Subclasses that change Pipeline::name (e.g. qr_tdm_pingpong)
+// fail closed unless they declare kUsesBatchLocalCausalOrder = true.
+template <typename T, template <typename> class Fallback = kernel_path_off_by_default>
+inline constexpr bool uses_batch_local_causal_order_v = []() {
+    if constexpr(is_detected<has_batch_local_causal_order, T>::value)
+        return static_cast<bool>(T::kUsesBatchLocalCausalOrder);
     else
         return Fallback<T>::value;
 }();

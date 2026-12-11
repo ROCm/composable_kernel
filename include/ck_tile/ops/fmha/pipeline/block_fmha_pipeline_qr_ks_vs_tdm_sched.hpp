@@ -113,7 +113,9 @@ struct BlockFmhaPipelineQRKSVSTdmSched
     static constexpr bool kUsesUntransposedVKernelPath = true;
     static constexpr bool kUsesTdmAffineDramPath       = true;
     static constexpr bool kUsesFixedSegmentedLdsArena  = true;
-    static constexpr index_t kBlockPerCu               = Policy::kBlockPerCu;
+    static constexpr bool kUsesBatchLocalCausalOrder =
+        Geometry::kHeadDimQK == 64 || Geometry::kHeadDimQK == 128;
+    static constexpr index_t kBlockPerCu = Policy::kBlockPerCu;
     // Q is staged in the K1 slot so Q, K0 and V0 load together.
     static constexpr bool kOverlapQKVPrologue =
         Geometry::kHeadDimQK == 128 && Geometry::kN == 128 &&

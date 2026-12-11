@@ -3,7 +3,9 @@
 
 #include "example/ck_tile/01_fmha/fmha_fwd.hpp"
 #include "ck_tile/host/device_memory.hpp"
+#include "ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_pingpong.hpp"
 #include "ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_sched.hpp"
+#include "ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_sched_fp8.hpp"
 
 #include "gtest/gtest.h"
 
@@ -228,6 +230,112 @@ static_assert(!kSupportsXcdCausal<GeometryEligibilityPipeline<128, 128, 128, tru
 static_assert(
     !kSupportsXcdCausal<ck_tile::BlockFmhaPipelineQRKSVSTdm<
         MappingProblem<128, true, false, bf16_t, BlockAttentionBiasEnum::NO_BIAS, false, 128>>>);
+
+using PingPongMappingProblem = ck_tile::BlockFmhaPipelineProblem<
+    bf16_t,
+    bf16_t,
+    bf16_t,
+    float,
+    float,
+    bf16_t,
+    uint8_t,
+    float,
+    bf16_t,
+    float,
+    bf16_t,
+    ck_tile::TileFmhaShape<ck_tile::sequence<64, 64, 32, 128, 32, 128>,
+                           ck_tile::sequence<4, 1, 1>,
+                           ck_tile::sequence<16, 16, 32>,
+                           ck_tile::sequence<4, 1, 1>,
+                           ck_tile::sequence<16, 16, 32>,
+                           true>,
+    false,
+    ck_tile::ComposedAttention<0>,
+    ck_tile::SimplifiedGenericAttentionMask<true>,
+    false,
+    ck_tile::TileFmhaTraits<false,
+                            false,
+                            false,
+                            false,
+                            false,
+                            BlockAttentionBiasEnum::NO_BIAS,
+                            false,
+                            false,
+                            false,
+                            BlockAttentionQuantScaleEnum::NO_SCALE,
+                            -1,
+                            false,
+                            false>,
+    false,
+    false>;
+
+using PingPongMappingKernel = ck_tile::FmhaFwdKernel<
+    ck_tile::BlockFmhaPipelineQRKSVSTdmPingPong<PingPongMappingProblem>,
+    ck_tile::Default2DEpilogue<ck_tile::Default2DEpilogueProblem<float, bf16_t, false, false>>>;
+
+static_assert(MappingKernel<64, true>::kUseBatchLocalCausalOrder);
+static_assert(!PingPongMappingKernel::kUseBatchLocalCausalOrder);
+static_assert(ScheduledMappingKernel::kUseBatchLocalCausalOrder);
+
+struct FutureQrTdmSubclassProbe : MappingKernel<64, true>::FmhaPipeline
+{
+    static constexpr const char* name = "qr_tdm_future_variant";
+};
+
+using FutureQrTdmSubclassKernel = ck_tile::FmhaFwdKernel<
+    FutureQrTdmSubclassProbe,
+    ck_tile::Default2DEpilogue<ck_tile::Default2DEpilogueProblem<float, bf16_t, false, false>>>;
+
+// Subclasses of BlockFmhaPipelineQRKSVSTdm that inherit kUsesLdsArena = true must fail closed
+// unless they explicitly opt into kUsesBatchLocalCausalOrder = true.
+static_assert(ck_tile::detail::uses_qr_tdm_lds_arena_v<FutureQrTdmSubclassProbe>);
+static_assert(!FutureQrTdmSubclassKernel::kUseBatchLocalCausalOrder);
+
+using Fp8GlobalCausalProblem = ck_tile::BlockFmhaPipelineProblem<
+    ck_tile::fp8_t,
+    ck_tile::fp8_t,
+    ck_tile::fp8_t,
+    float,
+    float,
+    bf16_t,
+    uint8_t,
+    float,
+    ck_tile::fp8_t,
+    float,
+    bf16_t,
+    ck_tile::TileFmhaShape<ck_tile::sequence<128, 128, 128, 128, 128, 128>,
+                           ck_tile::sequence<4, 1, 1>,
+                           ck_tile::sequence<16, 16, 128>,
+                           ck_tile::sequence<4, 1, 1>,
+                           ck_tile::sequence<16, 16, 128>,
+                           true>,
+    false,
+    ck_tile::ComposedAttention<0>,
+    ck_tile::SimplifiedGenericAttentionMask<true>,
+    false,
+    ck_tile::TileFmhaTraits<true,
+                            true,
+                            false,
+                            false,
+                            false,
+                            BlockAttentionBiasEnum::NO_BIAS,
+                            false,
+                            false,
+                            false,
+                            BlockAttentionQuantScaleEnum::PERTENSOR,
+                            2,
+                            false,
+                            false>,
+    false,
+    false>;
+
+using GlobalCausalMappingKernel = ck_tile::FmhaFwdKernel<
+    ck_tile::BlockFmhaPipelineQRKSVSTdmSchedFp8<Fp8GlobalCausalProblem>,
+    ck_tile::Default2DEpilogue<ck_tile::Default2DEpilogueProblem<float, bf16_t, false, false>>>;
+
+static_assert(ck_tile::detail::uses_global_causal_order_v<GlobalCausalMappingKernel::FmhaPipeline>);
+static_assert(!ck_tile::detail::uses_global_causal_order_v<MappingKernel<128, true>::FmhaPipeline>);
+static_assert(!GlobalCausalMappingKernel::kUseBatchLocalCausalOrder);
 
 template <typename Kernel>
 __global__ void capture_mapping(typename Kernel::Kargs args, int* output)
@@ -821,6 +929,155 @@ TEST(QrTdmCausalMapping, ScheduledFiniteLeftGqaRetainsItsFallbacks)
               expected_batch_local(batches, tiles));
     EXPECT_EQ(capture_scheduled(false, tiles, 2, 0, batches, 127, mask),
               expected_head_major_xcd_segments(batches, tiles));
+}
+
+template <typename Kernel, int TileM>
+std::vector<int> capture_custom_kernel(int heads,
+                                       int batches,
+                                       int tiles,
+                                       int left             = -1,
+                                       int variable_lengths = 0,
+                                       ck_tile::GenericAttentionMaskEnum mask_type =
+                                           ck_tile::GenericAttentionMaskEnum::MASK_FROM_TOP_LEFT,
+                                       int hdim_q          = 128,
+                                       int hdim_v          = 128,
+                                       int seqlen_override = 0,
+                                       int ratio           = 1)
+{
+    typename Kernel::Kargs args{};
+    args.hdim_q         = hdim_q;
+    args.hdim_v         = hdim_v;
+    args.nhead_ratio_qk = ratio;
+    args.seqlen_q = args.seqlen_k = seqlen_override > 0 ? seqlen_override : tiles * TileM;
+    args.stride_q                 = hdim_q;
+    args.nhead_stride_q           = args.seqlen_q * hdim_q;
+    args.window_size_left         = left;
+    args.window_size_right        = 0;
+    args.mask_type                = mask_type;
+    const auto grid               = Kernel::GridSize(batches, heads, args.seqlen_q, args.hdim_v);
+    const size_t total_blocks =
+        static_cast<size_t>(grid.x) * static_cast<size_t>(grid.y) * static_cast<size_t>(grid.z);
+    EXPECT_EQ(total_blocks, static_cast<size_t>(batches) * heads * tiles);
+    std::vector<int> actual(total_blocks * 4);
+    ck_tile::DeviceMem device(actual.size() * sizeof(int));
+    if(variable_lengths == 1)
+        args.cu_seqlen_q_ptr = static_cast<int*>(device.GetDeviceBuffer());
+    if(variable_lengths == 2)
+        args.cu_seqlen_k_ptr = static_cast<int*>(device.GetDeviceBuffer());
+    hipLaunchKernelGGL(capture_mapping<Kernel>,
+                       grid,
+                       dim3(32),
+                       0,
+                       0,
+                       args,
+                       static_cast<int*>(device.GetDeviceBuffer()));
+    EXPECT_EQ(hipGetLastError(), hipSuccess);
+    device.FromDevice(actual.data());
+    return actual;
+}
+
+std::vector<int> expected_global_causal_order(int batches, int heads, int tiles)
+{
+    const ck_tile::FmhaFwdWorkgroupGrid grid{heads, tiles, batches, 1, false};
+    const int total = batches * heads * tiles;
+    std::vector<int> expected(total * 4);
+    for(int l = 0; l < total; ++l)
+    {
+        const int head  = l % heads;
+        const int rest  = l / heads;
+        const auto tile = ck_tile::MapFmhaFwdGlobalCausalWorkgroup(
+            grid, ck_tile::FmhaFwdWorkgroup{head, rest % tiles, rest / tiles});
+        expected[4 * l + 0] = tile.q_tile;
+        expected[4 * l + 1] = tile.v_tile;
+        expected[4 * l + 2] = tile.head;
+        expected[4 * l + 3] = tile.batch;
+    }
+    return expected;
+}
+
+std::vector<int> expected_bhsd_head_major_order(int batches, int heads, int tiles, int xcds)
+{
+    const int total = batches * heads * tiles;
+    std::vector<int> logical(total * 4);
+    int idx = 0;
+    for(int b = 0; b < batches; ++b)
+        for(int h = 0; h < heads; ++h)
+            for(int q = tiles - 1; q >= 0; --q, ++idx)
+            {
+                logical[4 * idx + 0] = q;
+                logical[4 * idx + 1] = 0;
+                logical[4 * idx + 2] = h;
+                logical[4 * idx + 3] = b;
+            }
+    if(xcds == 0)
+        return logical;
+    std::vector<int> physical(logical.size());
+    int source = 0;
+    for(int xcd = 0; xcd < xcds; ++xcd)
+        for(int slot = xcd; slot < total; slot += xcds, ++source)
+            for(int coord = 0; coord < 4; ++coord)
+                physical[4 * slot + coord] = logical[4 * source + coord];
+    return physical;
+}
+
+TEST(QrTdmCausalMapping, GlobalCausalThresholdAndVarlenThroughKernel)
+{
+    if(!ck_tile::is_gfx125_supported())
+        GTEST_SKIP();
+    const int xcds      = compiled_xcd_count();
+    constexpr int heads = 2;
+    const auto mask     = ck_tile::GenericAttentionMaskEnum::MASK_FROM_TOP_LEFT;
+    for(int left : {-1, 127})
+    {
+        SCOPED_TRACE(left);
+        // BH = 512 <= 512 keeps GlobalCausal even when K+V = 272 MiB > 256 MiB.
+        EXPECT_EQ((capture_custom_kernel<GlobalCausalMappingKernel, 128>(heads, 256, 17, left)),
+                  expected_global_causal_order(256, heads, 17));
+        // BH = 513 > 512 with K+V = 272.5 MiB > 256 MiB falls through to BhsdXcd when xcds > 0.
+        const auto expected_513 = xcds > 0 ? expected_bhsd_head_major_order(513, 1, 17, xcds)
+                                           : expected_global_causal_order(513, 1, 17);
+        EXPECT_EQ((capture_custom_kernel<GlobalCausalMappingKernel, 128>(1, 513, 17, left)),
+                  expected_513);
+        // nQ = 2 <= 2 keeps GlobalCausal even when BH = 4098 > 512 and K+V = 256.1 MiB > 256 MiB.
+        EXPECT_EQ((capture_custom_kernel<GlobalCausalMappingKernel, 128>(heads, 2049, 2, left)),
+                  expected_global_causal_order(2049, heads, 2));
+        // Exact K+V = 256 MiB (BH = 2048, S = 512, D128 FP8) keeps GlobalCausal.
+        EXPECT_EQ((capture_custom_kernel<GlobalCausalMappingKernel, 128>(heads, 1024, 4, left)),
+                  expected_global_causal_order(1024, heads, 4));
+        // K+V = 256 MiB + 128 KiB (BH = 2049, S = 512, D128 FP8) falls through to BhsdXcd.
+        const auto expected_over = xcds > 0 ? expected_bhsd_head_major_order(2049, 1, 4, xcds)
+                                            : expected_global_causal_order(2049, 1, 4);
+        EXPECT_EQ((capture_custom_kernel<GlobalCausalMappingKernel, 128>(1, 2049, 4, left)),
+                  expected_over);
+        // LBSS 532 D128 (BH = 2560, S = 532, K+V = 332.5 MiB > 256 MiB) falls through to BhsdXcd.
+        const auto expected_lbss = xcds > 0 ? expected_bhsd_head_major_order(1280, heads, 5, xcds)
+                                            : expected_global_causal_order(1280, heads, 5);
+        EXPECT_EQ((capture_custom_kernel<GlobalCausalMappingKernel, 128>(
+                      heads, 1280, 5, left, 0, mask, 128, 128, 532, 1)),
+                  expected_lbss);
+        // Same LBSS 532 grid at D64 (K+V = 166.2 MiB <= 256 MiB) stays on GlobalCausal.
+        EXPECT_EQ((capture_custom_kernel<GlobalCausalMappingKernel, 128>(
+                      heads, 1280, 5, left, 0, mask, 64, 64, 532, 1)),
+                  expected_global_causal_order(1280, heads, 5));
+        // Same 7168-WG grid (BH = 1792, S = 512): D128 (224 MiB) stays on GlobalCausal,
+        // while D192/V128 (280 MiB > 256 MiB) falls through to BhsdXcd.
+        EXPECT_EQ((capture_custom_kernel<GlobalCausalMappingKernel, 128>(
+                      heads, 896, 4, left, 0, mask, 128, 128, 512, 1)),
+                  expected_global_causal_order(896, heads, 4));
+        const auto expected_d192 = xcds > 0 ? expected_bhsd_head_major_order(896, heads, 4, xcds)
+                                            : expected_global_causal_order(896, heads, 4);
+        EXPECT_EQ((capture_custom_kernel<GlobalCausalMappingKernel, 128>(
+                      heads, 896, 4, left, 0, mask, 192, 128, 512, 1)),
+                  expected_d192);
+        // GQA ratio = 2 halves unique K+V: BH = 2560, S = 532, D128 has unique K+V = 166.2 MiB
+        // <= 256 MiB and stays on GlobalCausal.
+        EXPECT_EQ((capture_custom_kernel<GlobalCausalMappingKernel, 128>(
+                      heads, 1280, 5, left, 0, mask, 128, 128, 532, 2)),
+                  expected_global_causal_order(1280, heads, 5));
+        // Varlen cannot reach BhsdXcd, so it stays on GlobalCausal (never unremapped HeadMajor).
+        EXPECT_EQ((capture_custom_kernel<GlobalCausalMappingKernel, 128>(heads, 1280, 5, left, 1)),
+                  expected_global_causal_order(1280, heads, 5));
+    }
 }
 
 } // namespace
