@@ -6,20 +6,23 @@
 #include "ck/utility/common_header.hpp"
 #include "ck/tensor_description/tensor_descriptor.hpp"
 #include "ck/tensor_description/tensor_descriptor_helper.hpp"
+#include "ck/tensor_description/multi_index_transform_helper.hpp"
 #include "ck/tensor_operation/gpu/device/tensor_layout.hpp"
 #include "ck/tensor_operation/gpu/device/convolution_forward_specialization.hpp"
+#include "ck/tensor_operation/operator_transform/conv_custom_input_descriptor.hpp"
 
 namespace ck {
 namespace tensor_operation {
 
 template <index_t NDimSpatial,
           device::ConvolutionForwardSpecialization ConvForwardSpecialization,
-          bool SplitN              = false,
-          typename ADataType       = float,
-          typename CDataType       = float,
-          index_t NumGroupsToMerge = 1,
-          typename IndexType       = index_t,
-          bool CTranspose          = false>
+          bool SplitN                       = false,
+          typename ADataType                = float,
+          typename CDataType                = float,
+          index_t NumGroupsToMerge          = 1,
+          typename IndexType                = index_t,
+          bool CTranspose                   = false,
+          bool CustomTensorTransformFwdData = false>
 struct TransformConvFwdToGemm
 {
     private:
@@ -101,7 +104,48 @@ struct TransformConvFwdToGemm
     }
 
     public:
+    // true when MakeADescriptorWithCustomTransform_M_K can be used: the A descriptor is then built
+    // by ConvFwdDataImplicitGemmInTransform instead of the pad / embed / merge chain.
+    static constexpr bool UseCustomTransformA =
+        CustomTensorTransformFwdData &&
+        ConvForwardSpecialization == device::ConvolutionForwardSpecialization::Default &&
+        std::is_same_v<IndexType, index_t> && NumGroupsToMerge == 1 && !CTranspose;
+
     __host__ __device__ constexpr TransformConvFwdToGemm() {}
+
+    // The custom transform (UseCustomTransformA) needs the first spatial lower coordinates and the
+    // offsets of the poisoned coordinates to stay in range, see IsConvInputTransformRangeSupported.
+    // m_padded and k_padded are the padded GEMM lengths of the A descriptor.
+    __host__ bool IsCustomTransformPaddingRangeSupported(index_t m_padded, index_t k_padded) const
+    {
+        // the (depth, height, width) values of a quantity, without the leading dimensions that the
+        // convolution does not have (their members are 1)
+        const auto spatial = [](auto depth, auto height, auto width) {
+            const long_index_t all[3] = {static_cast<long_index_t>(depth),
+                                         static_cast<long_index_t>(height),
+                                         static_cast<long_index_t>(width)};
+            Array<long_index_t, NDimSpatial> values{};
+            for(index_t d = 0; d < NDimSpatial; ++d)
+            {
+                values(d) = all[3 - NDimSpatial + d];
+            }
+            return values;
+        };
+        return IsConvInputTransformRangeSupported<NDimSpatial>(
+            N_,
+            C_,
+            spatial(Di_, Hi_, Wi_),
+            spatial(Z_, Y_, X_),
+            spatial(Do_, Ho_, Wo_),
+            spatial(ConvStrideD_, ConvStrideH_, ConvStrideW_),
+            spatial(ConvDilationD_, ConvDilationH_, ConvDilationW_),
+            spatial(InLeftPadD_, InLeftPadH_, InLeftPadW_),
+            m_padded,
+            k_padded,
+            NStrideTensorA_,
+            spatial(DiStride_, HiStride_, WiStride_),
+            CStrideTensorA_);
+    }
 
     template <typename TransformConvFwdToGemmBase>
     __host__ __device__
@@ -1328,6 +1372,68 @@ struct TransformConvFwdToGemm
                        make_pass_through_transform(C_)),
             make_tuple(Sequence<0, 1>{}, Sequence<2>{}),
             make_tuple(Sequence<0>{}, Sequence<1>{}));
+    }
+
+    // A descriptor [GemmM, GemmK] built by ConvFwdDataImplicitGemmInTransform
+    // (UseCustomTransformA). The GEMM is padded to multiples of MPerBlock x KPerBlock (MNKPadding)
+    // and the padding rows / columns are reported as invalid by the transform itself, so the GEMM
+    // padder (right-pad transforms and their compares) must not be applied on top.
+    __host__ __device__ auto MakeADescriptorWithCustomTransform_M_K(index_t m_per_block,
+                                                                    index_t k_per_block) const
+    {
+        static_assert(UseCustomTransformA);
+        if constexpr(NDimSpatial == 1)
+        {
+            return make_conv_custom_input_m_k_descriptor<1>(
+                N_,
+                C_,
+                make_multi_index(Wi_),
+                make_multi_index(X_),
+                make_multi_index(Wo_),
+                make_multi_index(ConvStrideW_),
+                make_multi_index(ConvDilationW_),
+                make_multi_index(InLeftPadW_),
+                NStrideTensorA_,
+                make_multi_index(WiStride_),
+                CStrideTensorA_,
+                math::integer_least_multiple(N_ * Wo_, m_per_block),
+                math::integer_least_multiple(X_ * C_, k_per_block));
+        }
+        else if constexpr(NDimSpatial == 2)
+        {
+            return make_conv_custom_input_m_k_descriptor<2>(
+                N_,
+                C_,
+                make_multi_index(Hi_, Wi_),
+                make_multi_index(Y_, X_),
+                make_multi_index(Ho_, Wo_),
+                make_multi_index(ConvStrideH_, ConvStrideW_),
+                make_multi_index(ConvDilationH_, ConvDilationW_),
+                make_multi_index(InLeftPadH_, InLeftPadW_),
+                NStrideTensorA_,
+                make_multi_index(HiStride_, WiStride_),
+                CStrideTensorA_,
+                math::integer_least_multiple(N_ * Ho_ * Wo_, m_per_block),
+                math::integer_least_multiple(Y_ * X_ * C_, k_per_block));
+        }
+        else
+        {
+            static_assert(NDimSpatial == 3);
+            return make_conv_custom_input_m_k_descriptor<3>(
+                N_,
+                C_,
+                make_multi_index(Di_, Hi_, Wi_),
+                make_multi_index(Z_, Y_, X_),
+                make_multi_index(Do_, Ho_, Wo_),
+                make_multi_index(ConvStrideD_, ConvStrideH_, ConvStrideW_),
+                make_multi_index(ConvDilationD_, ConvDilationH_, ConvDilationW_),
+                make_multi_index(InLeftPadD_, InLeftPadH_, InLeftPadW_),
+                NStrideTensorA_,
+                make_multi_index(DiStride_, HiStride_, WiStride_),
+                CStrideTensorA_,
+                math::integer_least_multiple(N_ * Do_ * Ho_ * Wo_, m_per_block),
+                math::integer_least_multiple(Z_ * Y_ * X_ * C_, k_per_block));
+        }
     }
 
     template <typename BLayout,

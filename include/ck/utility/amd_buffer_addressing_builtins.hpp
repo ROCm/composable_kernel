@@ -1277,6 +1277,111 @@ __device__ void amd_async_load_global_to_lds(const T* global_base_ptr,
 #endif
 }
 
+namespace async_load_detail {
+
+// What the two async loads with oob checks (a per-lane bool or a wave lane mask for the validity)
+// have in common: the vector type, the immediate offset of the instruction and the operands that
+// are computed from the pointers.
+template <typename T, index_t NumElemsPerThread, index_t static_dst_offset>
+struct Setup
+{
+    static constexpr auto bytes_per_thread = sizeof(T) * NumElemsPerThread;
+    using dst_vector_t = typename vector_type_maker_t<T, NumElemsPerThread>::type;
+
+    // The offset of the instruction is 16 bit, so if the static_dst_offset is too large, it is
+    // limited (in elements) and the rest is added to the LDS pointer
+    static constexpr index_t offset_limit = 1 << 16; // 65536
+    static constexpr uint32_t static_dst_offset_ =
+        math::min(static_dst_offset, static_cast<index_t>(offset_limit / sizeof(T) - 1));
+    // the immediate offset in bytes
+    static constexpr uint32_t imm_offset = static_dst_offset_ * sizeof(T);
+
+    struct Operands
+    {
+        uint32_t lds_address;    // VGPR: the LDS address of the thread
+        uint32_t global_voffset; // VGPR: the offset in the global buffer, in bytes
+        uint64_t global_address; // SGPR pair: the base of the global buffer
+    };
+
+    static __device__ Operands MakeOperands(const T* global_base_ptr,
+                                            const index_t global_offset,
+                                            T* lds_base_ptr,
+                                            const index_t lds_offset)
+    {
+        __attribute__((address_space(1))) const T* global_ptr =
+            reinterpret_cast<__attribute__((address_space(1))) T*>(
+                reinterpret_cast<uintptr_t>(global_base_ptr));
+        __attribute__((address_space(3))) T* lds_ptr =
+            reinterpret_cast<__attribute__((address_space(3))) T*>(reinterpret_cast<uintptr_t>(
+                lds_base_ptr + lds_offset + (static_dst_offset - static_dst_offset_)));
+        return {static_cast<uint32_t>(reinterpret_cast<uint64_t>(lds_ptr)),
+                static_cast<uint32_t>((global_offset - static_dst_offset_) * sizeof(T)),
+                reinterpret_cast<uint64_t>(global_ptr)};
+    }
+};
+
+} // namespace async_load_detail
+
+// Inline assembly of the async loads with oob checks. Everything they use is an argument:
+//   SUF: the access size suffix (b8, b32, ...), SAVE: the SGPR that keeps exec, OPS: the Operands,
+//   IMM: the immediate offset (in bytes), ZERO: the value the lanes that are not valid store to LDS
+//   and VALID: the validity (a VGPR flag, or a wave lane mask for the masked variant).
+#define CK_ASYNC_LOAD_ASM(SUF, SAVE, OPS, IMM, VALID, ZERO)                   \
+    asm volatile("s_mov_b32 %0, exec_lo\n\t"                                  \
+                 "v_cmpx_le_u32  1, %5\n\t"                                   \
+                 "global_load_async_to_lds_" SUF " %1, %2, %3, offset:%4\n\t" \
+                 "s_not_b32 exec_lo, exec_lo\n\t"                             \
+                 "ds_store_" SUF " %1 %6, offset:%4\n\t"                      \
+                 "s_mov_b32 exec_lo %0"                                       \
+                 : "=&s"(SAVE)                                                \
+                 : "v"(OPS.lds_address),                                      \
+                   "v"(OPS.global_voffset),                                   \
+                   "s"(OPS.global_address),                                   \
+                   "n"(IMM),                                                  \
+                   "v"(static_cast<uint32_t>(VALID ? 1 : 0)),                 \
+                   "v"(ZERO)                                                  \
+                 : "memory", "scc")
+
+#define CK_ASYNC_LOAD_MASKED_ASM(SUF, SAVE, OPS, IMM, VALID, ZERO)            \
+    asm volatile("s_and_saveexec_b32 %0, %5\n\t"                              \
+                 "global_load_async_to_lds_" SUF " %1, %2, %3, offset:%4\n\t" \
+                 "s_and_not1_b32 exec_lo, %0, %5\n\t"                         \
+                 "ds_store_" SUF " %1 %6, offset:%4\n\t"                      \
+                 "s_mov_b32 exec_lo %0"                                       \
+                 : "=&s"(SAVE)                                                \
+                 : "v"(OPS.lds_address),                                      \
+                   "v"(OPS.global_voffset),                                   \
+                   "s"(OPS.global_address),                                   \
+                   "n"(IMM),                                                  \
+                   "s"(VALID),                                                \
+                   "v"(ZERO)                                                  \
+                 : "memory", "scc")
+
+// Selects the assembly ASM by the number of bytes per thread (BYTES) and passes it the arguments
+// that follow
+#define CK_ASYNC_LOAD_BY_SIZE(BYTES, ASM, ...)                               \
+    if constexpr(BYTES == 1)                                                 \
+    {                                                                        \
+        ASM("b8", __VA_ARGS__);                                              \
+    }                                                                        \
+    else if constexpr(BYTES == 4)                                            \
+    {                                                                        \
+        ASM("b32", __VA_ARGS__);                                             \
+    }                                                                        \
+    else if constexpr(BYTES == 8)                                            \
+    {                                                                        \
+        ASM("b64", __VA_ARGS__);                                             \
+    }                                                                        \
+    else if constexpr(BYTES == 16)                                           \
+    {                                                                        \
+        ASM("b128", __VA_ARGS__);                                            \
+    }                                                                        \
+    else                                                                     \
+    {                                                                        \
+        static_assert(BYTES == 1 || BYTES == 4 || BYTES == 8 || BYTES == 16, \
+                      "bytes_per_thread must be 1, 4, 8, or 16");            \
+    }
+
 template <typename T,
           index_t NumElemsPerThread,
           index_t static_dst_offset,
@@ -1298,101 +1403,52 @@ __device__ void amd_async_load_global_to_lds_assembly(const T* global_base_ptr,
     //    is the case for GEMM and convolution.
     //  - because on inline assembly for both global_load_async_to_lds and ds_store,
     //    we need to explicitly wait for both asynccnt and dscnt
-    constexpr auto bytes_per_thread = sizeof(T) * NumElemsPerThread;
+    using setup = async_load_detail::Setup<T, NumElemsPerThread, static_dst_offset>;
 
-    using dst_vector_type = vector_type_maker_t<T, NumElemsPerThread>;
-    using dst_vector_t    = typename dst_vector_type::type;
-
-    // offset is 16 bit so if the static_dst_offset is too large, we limit it and shift lds_ptr
-    // further
-    constexpr index_t offset_limit = 1 << 16; // 65536
-    constexpr uint32_t static_dst_offset_ =
-        math::min(static_dst_offset, static_cast<index_t>(offset_limit / sizeof(T) - 1));
-
-    __attribute__((address_space(1))) const T* global_ptr =
-        reinterpret_cast<__attribute__((address_space(1))) T*>(
-            reinterpret_cast<uintptr_t>(global_base_ptr));
-    __attribute__((address_space(3))) T* lds_ptr =
-        reinterpret_cast<__attribute__((address_space(3))) T*>(reinterpret_cast<uintptr_t>(
-            lds_base_ptr + lds_offset + (static_dst_offset - static_dst_offset_)));
-
+    const auto operands =
+        setup::MakeOperands(global_base_ptr, global_offset, lds_base_ptr, lds_offset);
     uint32_t save_exec;
 
-    if constexpr(bytes_per_thread == 1)
-    {
-        asm volatile("s_mov_b32 %0, exec_lo\n\t"
-                     "v_cmpx_le_u32  1, %5\n\t"
-                     "global_load_async_to_lds_b8 %1, %2, %3, offset:%4\n\t"
-                     "s_not_b32 exec_lo, exec_lo\n\t"
-                     "ds_store_b8 %1 %6, offset:%4\n\t"
-                     "s_mov_b32 exec_lo %0"
-                     : "=&s"(save_exec)
-                     : "v"(static_cast<uint32_t>(reinterpret_cast<uint64_t>(lds_ptr))),
-                       "v"(static_cast<uint32_t>((global_offset - static_dst_offset_) * sizeof(T))),
-                       "s"(reinterpret_cast<uint64_t>(global_ptr)),
-                       "n"(static_cast<uint32_t>(static_dst_offset_ * sizeof(T))),
-                       "v"(static_cast<uint32_t>(is_src_valid ? 1 : 0)),
-                       "v"(dst_vector_t(0))
-                     : "memory");
-    }
-    else if constexpr(bytes_per_thread == 4)
-    {
-        asm volatile("s_mov_b32 %0, exec_lo\n\t"
-                     "v_cmpx_le_u32  1, %5\n\t"
-                     "global_load_async_to_lds_b32 %1, %2, %3, offset:%4\n\t"
-                     "s_not_b32 exec_lo, exec_lo\n\t"
-                     "ds_store_b32 %1 %6, offset:%4\n\t"
-                     "s_mov_b32 exec_lo %0"
-                     : "=&s"(save_exec)
-                     : "v"(static_cast<uint32_t>(reinterpret_cast<uint64_t>(lds_ptr))),
-                       "v"(static_cast<uint32_t>((global_offset - static_dst_offset_) * sizeof(T))),
-                       "s"(reinterpret_cast<uint64_t>(global_ptr)),
-                       "n"(static_cast<uint32_t>(static_dst_offset_ * sizeof(T))),
-                       "v"(static_cast<uint32_t>(is_src_valid ? 1 : 0)),
-                       "v"(dst_vector_t(0))
-                     : "memory");
-    }
-    else if constexpr(bytes_per_thread == 8)
-    {
-        asm volatile("s_mov_b32 %0, exec_lo\n\t"
-                     "v_cmpx_le_u32  1, %5\n\t"
-                     "global_load_async_to_lds_b64 %1, %2, %3, offset:%4\n\t"
-                     "s_not_b32 exec_lo, exec_lo\n\t"
-                     "ds_store_b64 %1 %6, offset:%4\n\t"
-                     "s_mov_b32 exec_lo %0"
-                     : "=&s"(save_exec)
-                     : "v"(static_cast<uint32_t>(reinterpret_cast<uint64_t>(lds_ptr))),
-                       "v"(static_cast<uint32_t>((global_offset - static_dst_offset_) * sizeof(T))),
-                       "s"(reinterpret_cast<uint64_t>(global_ptr)),
-                       "n"(static_cast<uint32_t>(static_dst_offset_ * sizeof(T))),
-                       "v"(static_cast<uint32_t>(is_src_valid ? 1 : 0)),
-                       "v"(dst_vector_t(0))
-                     : "memory");
-    }
-    else if constexpr(bytes_per_thread == 16)
-    {
-        asm volatile("s_mov_b32 %0, exec_lo\n\t"
-                     "v_cmpx_le_u32  1, %5\n\t"
-                     "global_load_async_to_lds_b128 %1, %2, %3, offset:%4\n\t"
-                     "s_not_b32 exec_lo, exec_lo\n\t"
-                     "ds_store_b128 %1 %6, offset:%4\n\t"
-                     "s_mov_b32 exec_lo %0"
-                     : "=&s"(save_exec)
-                     : "v"(static_cast<uint32_t>(reinterpret_cast<uint64_t>(lds_ptr))),
-                       "v"(static_cast<uint32_t>((global_offset - static_dst_offset_) * sizeof(T))),
-                       "s"(reinterpret_cast<uint64_t>(global_ptr)),
-                       "n"(static_cast<uint32_t>(static_dst_offset_ * sizeof(T))),
-                       "v"(static_cast<uint32_t>(is_src_valid ? 1 : 0)),
-                       "v"(dst_vector_t(0))
-                     : "memory");
-    }
-    else
-    {
-        static_assert(bytes_per_thread == 1 || bytes_per_thread == 4 || bytes_per_thread == 8 ||
-                          bytes_per_thread == 16,
-                      "bytes_per_thread must be 1, 4, 8, or 16");
-    }
+    CK_ASYNC_LOAD_BY_SIZE(setup::bytes_per_thread,
+                          CK_ASYNC_LOAD_ASM,
+                          save_exec,
+                          operands,
+                          setup::imm_offset,
+                          is_src_valid,
+                          typename setup::dst_vector_t(0))
 }
+
+// Same as amd_async_load_global_to_lds_assembly, but the validity is passed as a wave lane mask
+// (one bit per lane, e.g. from __builtin_amdgcn_ballot_w32) instead of a per-lane bool. This avoids
+// materializing the validity as a VGPR flag and comparing it back to exec.
+template <typename T,
+          index_t NumElemsPerThread,
+          index_t static_dst_offset,
+          bool is_uniform_src_ptr          = true,
+          AmdBufferCoherenceEnum coherence = AmdBufferCoherenceEnum::DefaultCoherence>
+__device__ void amd_async_load_global_to_lds_assembly_mask(const T* global_base_ptr,
+                                                           const index_t global_offset,
+                                                           T* lds_base_ptr,
+                                                           const index_t lds_offset,
+                                                           const uint32_t valid_mask)
+{
+    using setup = async_load_detail::Setup<T, NumElemsPerThread, static_dst_offset>;
+
+    const auto operands =
+        setup::MakeOperands(global_base_ptr, global_offset, lds_base_ptr, lds_offset);
+    uint32_t save_exec;
+
+    CK_ASYNC_LOAD_BY_SIZE(setup::bytes_per_thread,
+                          CK_ASYNC_LOAD_MASKED_ASM,
+                          save_exec,
+                          operands,
+                          setup::imm_offset,
+                          valid_mask,
+                          typename setup::dst_vector_t(0))
+}
+#undef CK_ASYNC_LOAD_MASKED_ASM
+#undef CK_ASYNC_LOAD_ASM
+#undef CK_ASYNC_LOAD_BY_SIZE
 
 template <AmdBufferCoherenceEnum coherence = AmdBufferCoherenceEnum::DefaultCoherence,
           typename TdmDesc>

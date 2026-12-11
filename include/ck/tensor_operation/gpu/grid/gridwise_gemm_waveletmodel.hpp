@@ -224,11 +224,6 @@ struct GridwiseGemmLoadWave<TileLoadThreadGroup, 1>
         {
             index_t i = 0;
 
-            // Note: In case of odd num_loop, the last iteration is doing an extra load of A1 and
-            // B1. We force MNKPadding, so all lanes will issue ds_store and fill LDS with 0s. The
-            // math waves will not use this data and go directly to the epilogue which is using LDS
-            // from A0 and B0, so this is safe and it allows to simplify the code and the kernel
-            // invoker.
             do
             {
                 // Load A0, B0. Precompute indices for A1, B1
@@ -246,9 +241,14 @@ struct GridwiseGemmLoadWave<TileLoadThreadGroup, 1>
             } while(i < (num_loop - 2));
         }
 
-        // Load A0, B0. Precompute indices for A1, B1
+        // Load A0, B0. Precompute indices for A1, B1 (if even tail)
+        // Don't move the window past the last tile, its coordinates would leave the domain bounded
+        // by the host checks
         load_bufs(I0);
-        compute_indices();
+        if constexpr(TailNum == TailNumber::Even)
+        {
+            compute_indices();
+        }
 
         block_sync_func();
 
@@ -256,9 +256,8 @@ struct GridwiseGemmLoadWave<TileLoadThreadGroup, 1>
         if constexpr(TailNum == TailNumber::Even)
         {
 
-            // Load A1, B1. Precompute indices for A0, B0
+            // Load A1, B1
             load_bufs(I1);
-            compute_indices();
             block_sync_func();
         }
     }

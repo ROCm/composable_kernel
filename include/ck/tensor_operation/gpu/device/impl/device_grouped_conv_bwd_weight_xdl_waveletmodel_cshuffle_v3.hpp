@@ -369,7 +369,8 @@ struct DeviceGroupedConvBwdWeight_Xdl_WaveletModel_CShuffleV3
                                        NumGroupsToMerge,
                                        ConvBackwardWeightSpecialization,
                                        index_t,
-                                       UseTdm>{};
+                                       UseTdm,
+                                       DirectLoad>{};
 
     template <ck::index_t NDim, typename ck::enable_if<NDim == 1, bool>::type = false>
     static auto GetABCGridDesc()
@@ -586,6 +587,8 @@ struct DeviceGroupedConvBwdWeight_Xdl_WaveletModel_CShuffleV3
               filter_spatial_lengths_{},
               output_spatial_lengths_{},
               conv_filter_strides_{conv_filter_strides},
+              conv_filter_dilations_{conv_filter_dilations},
+              b_g_n_c_wis_strides_{b_g_n_c_wis_strides},
               input_left_pads_{input_left_pads},
               input_right_pads_{input_right_pads}
         {
@@ -737,6 +740,8 @@ struct DeviceGroupedConvBwdWeight_Xdl_WaveletModel_CShuffleV3
         std::array<index_t, NDimSpatial> filter_spatial_lengths_;
         std::array<index_t, NDimSpatial> output_spatial_lengths_;
         std::array<index_t, NDimSpatial> conv_filter_strides_;
+        std::array<index_t, NDimSpatial> conv_filter_dilations_;
+        std::array<index_t, NDimSpatial + 3> b_g_n_c_wis_strides_;
         std::array<index_t, NDimSpatial> input_left_pads_;
         std::array<index_t, NDimSpatial> input_right_pads_;
         long_index_t c_space_size_bytes;
@@ -1128,6 +1133,38 @@ struct DeviceGroupedConvBwdWeight_Xdl_WaveletModel_CShuffleV3
         if(!(arg.Conv_C_ % CBlockTransferScalarPerVector_NWaveNPerXdl == 0))
         {
             return false;
+        }
+
+        // The custom B descriptor reports the GEMM padding through a poison of the first spatial
+        // coordinate. The 2GB checks below are in bytes and do not bound the number of elements
+        // of 8-bit types, so the range of the poison is checked explicitly. With the split-K
+        // offset hack each workgroup indexes only its own N / k_batch batches of the descriptor
+        // (relative to a shifted pointer), so only that part of the domain is bounded.
+        if constexpr(decltype(conv_to_gemm_transformer)::UseCustomTransformB)
+        {
+            if(!decltype(conv_to_gemm_transformer)::IsCustomTransformPaddingRangeSupported(
+                   arg.Conv_N_,
+                   arg.Conv_C_,
+                   arg.input_spatial_lengths_,
+                   arg.filter_spatial_lengths_,
+                   arg.output_spatial_lengths_,
+                   arg.b_g_n_c_wis_strides_,
+                   arg.conv_filter_strides_,
+                   arg.conv_filter_dilations_,
+                   arg.input_left_pads_,
+                   arg.b_grid_desc_k0_n_k1_.GetLength(I0) * arg.b_grid_desc_k0_n_k1_.GetLength(I2),
+                   arg.b_grid_desc_k0_n_k1_.GetLength(I1),
+                   arg.split_k_offset_hack_ ? arg.k_batch_ : 1))
+            {
+                if(ck::EnvIsEnabled(CK_ENV(CK_LOGGING)))
+                {
+                    std::cout << "The lower coordinates or their offsets are out of the range of "
+                                 "the custom transform!"
+                              << " In " << __FILE__ << ":" << __LINE__
+                              << ", in function: " << __func__ << std::endl;
+                }
+                return false;
+            }
         }
 
         constexpr long_index_t TwoGB = (long_index_t{1} << 31);
