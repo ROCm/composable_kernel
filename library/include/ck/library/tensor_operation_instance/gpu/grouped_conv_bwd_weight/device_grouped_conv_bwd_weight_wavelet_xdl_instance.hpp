@@ -117,6 +117,18 @@ using device_grouped_conv_bwd_weight_wavelet_xdl_c_shuffle_instances_part1 = std
     // clang-format on
     >;
 
+template <index_t NDimSpatial,
+          typename ALayout,
+          typename BLayout,
+          typename ELayout,
+          typename DataType,
+          ConvolutionBackwardWeightSpecialization ConvSpec>
+using device_grouped_conv_bwd_weight_wavelet_xdl_c_shuffle_instances_part2 = std::tuple<
+    // clang-format off
+    DeviceGroupedConvBwdWeight_Xdl_WaveletModel_CShuffleV3<NDimSpatial, ALayout, BLayout, ELayout, DataType, DataType, DataType, F32, PassThrough, PassThrough, PassThrough, ConvSpec, 1, 512, 128, 32, 64, 256, 8, 16, 16, 2, 2, S<16, 4, 8>, S<0, 2, 1>, S<0, 2, 1>, 1, 8, 8, 1, S<8, 8, 8>, S<0, 2, 1>, S<0, 2, 1>, 1, 8, 8, 1, 2, 1, S<1, 32, 1, 4>, 8, DataType, DataType, 1, true, true, true>
+    // clang-format on
+    >;
+
 } // namespace instance
 } // namespace device
 } // namespace tensor_operation

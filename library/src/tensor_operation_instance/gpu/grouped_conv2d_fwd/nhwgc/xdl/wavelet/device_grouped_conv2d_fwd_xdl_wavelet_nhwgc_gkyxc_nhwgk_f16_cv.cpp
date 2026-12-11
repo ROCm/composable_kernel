@@ -9,7 +9,7 @@ namespace tensor_operation {
 namespace device {
 namespace instance {
 
-void add_device_grouped_conv2d_fwd_wavelet_xdl_nhwgc_gkyxc_nhwgk_f16_instances_part1(
+void add_device_grouped_conv2d_fwd_wavelet_xdl_nhwgc_gkyxc_nhwgk_f16_cv_instances(
     std::vector<std::unique_ptr<DeviceGroupedConvFwdMultipleABD<2,
                                                                 NHWGC,
                                                                 GKYXC,
@@ -26,6 +26,16 @@ void add_device_grouped_conv2d_fwd_wavelet_xdl_nhwgc_gkyxc_nhwgk_f16_instances_p
     add_device_operation_instances(
         instances,
         device_grouped_conv_fwd_wavelet_xdl_c_shuffle_instances_part1<2,
+                                                                      NHWGC,
+                                                                      GKYXC,
+                                                                      Empty_Tuple,
+                                                                      NHWGK,
+                                                                      F16,
+                                                                      ConvFwdDefault>{});
+
+    add_device_operation_instances(
+        instances,
+        device_grouped_conv_fwd_wavelet_xdl_c_shuffle_instances_part3<2,
                                                                       NHWGC,
                                                                       GKYXC,
                                                                       Empty_Tuple,
