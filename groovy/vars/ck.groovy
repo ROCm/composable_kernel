@@ -825,6 +825,7 @@ def cmake_build(Map conf=[:]){
             export SCCACHE_EXTRAFILES=/tmp/.sccache/rocm_compilers_hash_file
             export SCCACHE_REDIS="redis://${env.CK_SCCACHE}"
             echo "connect = ${env.CK_SCCACHE}" >> ../script/redis-cli.conf
+            export SCCACHE_BASEDIRS="${env.WORKSPACE}"
             export SCCACHE_C_CUSTOM_CACHE_BUSTER="${invocation_tag}"
             echo \$SCCACHE_C_CUSTOM_CACHE_BUSTER
             stunnel ../script/redis-cli.conf
