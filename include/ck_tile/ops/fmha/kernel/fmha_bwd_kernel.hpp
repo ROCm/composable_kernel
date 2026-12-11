@@ -577,8 +577,7 @@ struct FmhaBwdWorkspaceManager
         // Non-deterministic: uses atomic_add -> buffer must start at zero.
         if constexpr(kUsePersistent || !kIsDeterministic)
             return true;
-        // Non-persistent deterministic: uses set, but causal mask may skip some tiles
-        // leaving dq_acc slots unwritten -- zero them out first.
+        // Reached only by QrQtrDor + deterministic, which has no dq_acc (workspace 0).
         return kHasMask;
     }
 
@@ -1994,7 +1993,6 @@ struct FmhaBwdDQDKDVKernel
             {0, 0});
 
         auto dq_dram_window = [&, i_nhead_ = i_nhead]() {
-            constexpr bool kUseKSplit = !kUseQrQtrDorPipeline && kIsDeterministic;
             using DType = std::conditional_t<kUseQrQtrDorPipeline, QGradDataType, AccDataType>;
 
             auto dq_acc_ptr = reinterpret_cast<DType*>(kargs.dq_acc_ptr) + [&]() {
@@ -2025,15 +2023,10 @@ struct FmhaBwdDQDKDVKernel
                 }
             }();
 
-            // kUseKSplit && !kUsePersistent is true only for QrQtrDor+deterministic,
-            // which writes dq directly (not through dq_acc splits) -- use 'set'.
-            // All other deterministic paths are persistent and use 'atomic_add':
-            //   a single CU may process multiple chunks of the same (batch, head, isplit)
-            //   sequentially, so contributions must accumulate rather than overwrite.
-            // Non-deterministic paths also use 'atomic_add' (kUseKSplit=false).
-            constexpr auto DstInMemOp = conditional_expr<(kUseKSplit && !kUsePersistent)>(
-                memory_operation_enum::set, memory_operation_enum::atomic_add);
-            const auto stride_dq_acc = [&]() {
+            // A persistent deterministic CU may revisit a split, so accumulate. QrQtrDor
+            // stores dq once through store_tile, which ignores this.
+            constexpr auto DstInMemOp = memory_operation_enum::atomic_add;
+            const auto stride_dq_acc  = [&]() {
                 if constexpr(kUseQrQtrDorPipeline)
                     return kargs.stride_dq;
                 else if constexpr(!kPadHeadDimQ && !kHasMask &&
