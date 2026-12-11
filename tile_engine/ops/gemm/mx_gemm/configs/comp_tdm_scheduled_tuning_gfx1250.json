@@ -1,9 +1,10 @@
 {
     "_comment": [
         "tuning_config is built as configured: every kernel runs on every problem.",
-        "_pipeline_tuning_config is the same sweep with the shape traits (edge, tail_steps,",
-        "wide) fitted to each problem instead. To use it, rename it to pipeline_tuning_config,",
-        "remove tuning_config, and run mx_gemm_full_benchmark.py with --shape-specialize."
+        "_pipeline_tuning_config is the same sweep with the shape traits (edge_m, edge_n,",
+        "tail_steps, wide_a, wide_b, wide_d) fitted to each problem instead. To use it, rename",
+        "it to pipeline_tuning_config, remove tuning_config, and run mx_gemm_full_benchmark.py",
+        "with --shape-specialize."
     ],
     "tile_config": {
         "tile_m": {"values": [128, 256]},
@@ -31,9 +32,15 @@
         "prefetch_lds_read": {"values": [true, false]},
         "split_b_lds_read": {"values": [true, false]},
         "interleave_lds_regions": {"values": [true, false]},
-        "edge": {"values": [true]},
+        "lds_buffers": {"values": [2, 3]},
+        "group_lds_reads": {"values": [false]},
+        "register_scales": {"values": [false]},
+        "edge_m": {"values": [true]},
+        "edge_n": {"values": [true]},
         "tail_steps": {"values": [0]},
-        "wide": {"values": [false]}
+        "wide_a": {"values": [false]},
+        "wide_b": {"values": [false]},
+        "wide_d": {"values": [false]}
     },
     "_pipeline_tuning_config": {
         "comp_tdm_scheduled": {
@@ -41,7 +48,10 @@
             "gl2_prefetch_distance": {"values": [4, 2, 0]},
             "prefetch_lds_read": {"values": [true, false]},
             "split_b_lds_read": {"values": [true, false]},
-            "interleave_lds_regions": {"values": [true, false]}
+            "interleave_lds_regions": {"values": [true, false]},
+            "lds_buffers": {"values": [2, 3]},
+            "group_lds_reads": {"values": [false]},
+            "register_scales": {"values": [false]}
         }
     },
     "k_block_per_cu": 1

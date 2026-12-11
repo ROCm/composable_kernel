@@ -57,6 +57,42 @@ def pipeline_tuning_config(config):
     return sections
 
 
+#: The C types an MX builder takes: those of the pipelines with an extension, besides the
+#: default; the other MX pipelines write fp16 (and bf16 from fp6, MX_C_DATATYPES_BY_INPUT).
+MX_C_DATATYPES = tuple(
+    dict.fromkeys(
+        (
+            *(
+                c
+                for ext in _validation_utils.load_mx_pipeline_extensions().EXTENSIONS.values()
+                for c in ext.c_datatypes
+            ),
+            "fp16",
+        )
+    )
+)
+#: The C type of an MX kernel when none is given.
+MX_DEFAULT_C_DATATYPE = "fp16"
+#: Input types that take no M or N padding (the TDM V1/V2 6-bit configuration).
+MX_UNPADDED_DATATYPES = ("fp6",)
+
+
+def mx_c_datatype_reason(pipeline, datatype, c_datatype):
+    """Why a pipeline cannot write c_datatype from datatype ("" if it can; None is the default C)."""
+    if c_datatype is None or c_datatype == MX_DEFAULT_C_DATATYPE:
+        return ""
+    if c_datatype not in MX_C_DATATYPES:
+        return f"c_datatype must be one of {MX_C_DATATYPES}, got {c_datatype!r}"
+    extension = mx_pipeline_extension(pipeline)
+    if extension is not None:
+        if c_datatype in extension.c_datatypes:
+            return ""
+        return f"{pipeline} does not write {c_datatype}"
+    if c_datatype in _validation_utils.MX_C_DATATYPES_BY_INPUT.get(datatype, ()):
+        return ""
+    return f"{pipeline} does not write {c_datatype} from {datatype}"
+
+
 class MxGemmKernelBuilder(GemmKernelBuilder):
     def __init__(
         self,
@@ -70,6 +106,7 @@ class MxGemmKernelBuilder(GemmKernelBuilder):
         seed=None,
         tier=None,
         manifest_path=None,
+        c_datatype=None,
     ):
         super().__init__(
             kernel_name_prefix,
@@ -83,9 +120,22 @@ class MxGemmKernelBuilder(GemmKernelBuilder):
             tier=tier,
             manifest_path=manifest_path,
         )
+        # The parent takes only its overrides; an MX C type is checked per pipeline instead
+        # (mx_c_datatype_reason), and kernels of the pipelines that do not write it are dropped.
+        if c_datatype is not None and c_datatype != self._default_c_datatype():
+            if c_datatype not in MX_C_DATATYPES:
+                raise ValueError(
+                    f"c_datatype must be one of {MX_C_DATATYPES}, got {c_datatype!r}"
+                )
+            self.c_datatype = c_datatype
+
         self.pipeline_tuning_config = pipeline_tuning_config(
             getattr(self, "config", None) or {}
         )
+
+    def _takes_c_datatype(self, pipeline):
+        """Whether a pipeline writes this builder's C type."""
+        return not mx_c_datatype_reason(pipeline, self.datatype, self.c_datatype)
 
     def _generate_trait_combinations(self):
         arch = self.gpu_target.split(":", 1)[0]
@@ -95,12 +145,21 @@ class MxGemmKernelBuilder(GemmKernelBuilder):
             for combo in super()._generate_trait_combinations()
             if combo[0] in expected
             and not (arch == "gfx1250" and (combo[5] or combo[6]))  # pad_k, persistent
+            and not (
+                self.datatype in MX_UNPADDED_DATATYPES and (combo[3] or combo[4])
+            )  # pad_m, pad_n
+            and not _validation_utils.mx_datatype_pipeline_reject_reason(
+                combo[0], self.datatype
+            )
         ]
+
+    def _default_c_datatype(self):
+        return MX_DEFAULT_C_DATATYPE
 
     # A pipeline with an extension (mx_pipeline_extensions.py) carries a tuning besides its tile
     # and traits, from its optional section of the sweep's tuning (pipeline_tuning_config(): the
-    # product of its values; the defaults when absent), and its own rules, name suffix and C++ instance. Other pipelines
-    # take no tuning.
+    # product of its values; the defaults when absent), and its own rules, name suffix and C++
+    # instance. Other pipelines take no tuning.
 
     def _pipeline_reject_reason(self, extension, tile_config, tuning):
         return _validation_utils.mx_pipeline_reject_reason(
@@ -131,6 +190,8 @@ class MxGemmKernelBuilder(GemmKernelBuilder):
         expanded = []
         for kernel in kernels:
             pipeline = kernel["trait_combo"][0]
+            if not self._takes_c_datatype(pipeline):
+                continue
             extension = mx_pipeline_extension(pipeline)
             if extension is None:
                 expanded.append({**kernel, "tuning": None})
@@ -152,6 +213,26 @@ class MxGemmKernelBuilder(GemmKernelBuilder):
                 )
         return self._apply_sampling(expanded)
 
+    def populate_problem_check(self, pipeline):
+        """IsSupported(m, n, k) for TDM V1/V2: MxGemmKernel's TDM checks of a problem with 32-value
+        E8M0 scales packed by 4 (they take K tails of row-major A and column-major B), which the
+        dispatcher's bridge calls instead of its own K rules."""
+        if pipeline not in ("comp_tdm", "comp_tdm_v2"):
+            return ""
+        return """
+
+    // Whether the kernel runs an M x N x K problem: MxGemmKernel's TDM checks with 32-value E8M0
+    // scales packed by 4 and the default strides; they take K tails of row-major A and
+    // column-major B.
+    static bool IsSupported(ck_tile::index_t m, ck_tile::index_t n, ck_tile::index_t k)
+    {
+        constexpr bool a_row = std::is_same_v<ALayout, ck_tile::tensor_layout::gemm::RowMajor>;
+        constexpr bool b_row = std::is_same_v<BLayout, ck_tile::tensor_layout::gemm::RowMajor>;
+        return ck_tile::
+            IsMxTdmShapeSupported<ADataType, BDataType, ALayout, BLayout, TileK, 32, 4, true>(
+                m, n, k, a_row ? k : m, b_row ? n : k);
+    }"""
+
     def _generate_kernel_instance(
         self, tile_config, trait_combo, validate=False, tuning=None
     ):
@@ -165,6 +246,9 @@ class MxGemmKernelBuilder(GemmKernelBuilder):
             raise ValueError(
                 f"{pipeline} takes no tuning (tuned: {list(TUNED_PIPELINES)})"
             )
+        reason = mx_c_datatype_reason(pipeline, self.datatype, self.c_datatype)
+        if reason:
+            raise ValueError(reason)
         return super()._generate_kernel_instance(tile_config, trait_combo, validate)
 
     def _generate_extension_instance(self, extension, tile_config, trait_combo, tuning):

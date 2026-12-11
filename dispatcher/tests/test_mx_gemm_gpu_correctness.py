@@ -211,6 +211,10 @@ class TestMxGemmGpu(unittest.TestCase):
                 else:
                     shapes += [(1, 17, bk), (bm - 1, bn + 1, 2 * bk)]
                 shapes += [(bm, bn, 5 * bk), (bm, bn, 8 * bk)]
+                if config.pipeline in ("comp_tdm", "comp_tdm_v2"):
+                    # A K tail with no whole K tile: TDM V1/V2 run any K of whole A and B
+                    # storage elements.
+                    shapes.append((bm, bn, 32))
                 if config.pipeline in (
                     "comp_async",
                     "comp_async_eight_waves",
@@ -257,11 +261,15 @@ class TestMxGemmGpu(unittest.TestCase):
                             f"[mx_gemm/{dtype}/{config.pipeline}] tile={config.tile_m}x{config.tile_n} "
                             f"shape={M}x{N}x{K} seed={seed} max_rel={error:.4e}"
                         )
-            # Unsupported K tails and split-K must be rejected before reshuffling.
-            unsupported = [
-                MxGemmProblem(bm, bn, 32),
-                MxGemmProblem(bm, bn, bk, 2),
-            ]
+            # Unsupported K tails and split-K must be rejected before reshuffling. TDM V1/V2 run
+            # K tails on gfx1250 (checked above).
+            unsupported = [MxGemmProblem(bm, bn, bk, 2)]
+            tdm_k_tails = self.ARCH == "gfx1250" and config.pipeline in (
+                "comp_tdm",
+                "comp_tdm_v2",
+            )
+            if not tdm_k_tails:
+                unsupported.append(MxGemmProblem(bm, bn, 32))
             if self.ARCH == "gfx1250" and config.pipeline == "weight_preshuffle":
                 unsupported.append(MxGemmProblem(bm, 17, bk))
             if self.ARCH == "gfx950" and not config.pad_n:

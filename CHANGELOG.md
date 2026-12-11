@@ -10,10 +10,16 @@ Documentation for Composable Kernel available at [https://rocm.docs.amd.com/proj
 * Added the gfx1250 comp_tdm_v3 pipeline to CK Tile batched GEMM, in the CK Tile dispatcher and the Tile Engine.
 * Added batched Stream-K to the CK Tile dispatcher batched GEMM bridge and its Tile Engine benchmark (`batched_gemm_full_benchmark.py`): Stream-K sweep configs for gfx9 and gfx1250 (compv3, compv4, mem, comp_tdm, comp_tdm_v2, comp_tdm_v3) and the `--reduction-strategy` and `--budget-pct` options.
 * Added `fmha_fwd_args::max_logits_ptr` to the CK Tile FMHA forward: on gfx9, the qr, qr_async, and qr_async_trload pipelines can store the exact per-row max logits next to the LSE.
+* Added FP6 (E2M3) operands to the gfx1250 CK Tile microscaling (MX) GEMM pipeline `comp_tdm_scheduled` (`MxGemmPipelineAgBgCrCompTDMScheduled`). FP6 must be used for both A and B, with the 16x16x128 WMMA and a K tile of 128, 256, or 512. K must be a multiple of 16 and may be smaller than the K tile. FP6 kernels that read ahead from LDS take at most 8 wave repeats along M and N.
+* Added three policy options to the `comp_tdm_scheduled` MX GEMM pipeline: a third LDS buffer (`LdsBuffers`), LDS reads issued in groups between chunks of a K step's WMMAs (`GroupLdsReads`), and E8M0 scales loaded into registers instead of LDS by kernels that read A and B directly (`RegisterScales`).
+* Added FP6 instances for small, memory-bound, medium, and large problems to the gfx1250 `comp_tdm_scheduled` MX GEMM example (`tile_example_gemm_comp_tdm_scheduled_mx_bench`), and bench options that check every output element after the timing (`-v=1`), time over rotating copies of the buffers (`-rotate_mb`), and print the corners of the inputs and the output (`-verbose`).
+* Added FP6 to the CK Tile dispatcher MX GEMM bridge and the Tile Engine MX GEMM benchmark (`mx_gemm_full_benchmark.py`) for the `comp_tdm_scheduled`, `comp_tdm`, and `comp_tdm_v2` pipelines, with FP6 sweep configs for `comp_tdm_scheduled` on compute-bound, memory-bound, and small problems. The bridge and benchmark also gained K tails on `comp_tdm` and `comp_tdm_v2` for every MX type, K padding up to each kernel's own K rule (`--pad-k`), a C type option (`--c-dtype`: fp16, bf16, or fp8 on `comp_tdm_scheduled`; fp16 or bf16 for FP6 on `comp_tdm` and `comp_tdm_v2`), and one sweep key per `comp_tdm_scheduled` shape trait (`edge_m`, `edge_n`, `wide_a`, `wide_b`, `wide_d`).
 
 ### Changed
 
 ### Removed
+
+* Removed the `CK_ENABLE_EXPERT_SCHEDULING` CMake option. Targets whose kernels need the AMDGPU expert scheduling mode set `-mllvm -amdgpu-expert-scheduling-mode` themselves.
 
 ### Optimized
 

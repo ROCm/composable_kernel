@@ -11,7 +11,8 @@ the codegen, mx_gemm_utils and the sweep driver) looks the pipeline up and calls
 never names the pipeline. Pipelines without an extension take no tuning.
 
 In the hooks, tile_config is the tile_engine dict (tile_m ... warp_tile_k), dtypes are the
-tile_engine names (fp4, fp8; fp16 for C) and gpu_target is the base architecture (gfx1250).
+tile_engine names (fp4, fp6, fp8; fp16, bf16, fp8 for C) and gpu_target is the base architecture
+(gfx1250).
 """
 
 import importlib.util
@@ -41,6 +42,10 @@ class MxPipelineExtension:
     pipeline: str = ""
     #: The epilogues the pipeline takes; the first is the default.
     epilogues: Tuple[str, ...] = ()
+    #: The input types (A and B) it takes.
+    datatypes: Tuple[str, ...] = ("fp4", "fp8")
+    #: The C types it writes.
+    c_datatypes: Tuple[str, ...] = ("fp16",)
     #: hipcc flags added to the shared MX GEMM flags.
     compile_flags: Tuple[str, ...] = ()
     #: The keys of its tuning (pipeline_tuning_config section, MxGemmKernelConfig.tuning).
@@ -108,10 +113,12 @@ class TdmScheduledExtension(MxPipelineExtension):
     """comp_tdm_scheduled (MxGemmPipelineAgBgCrCompTDMScheduled): K-major scales, the TDM
     epilogue (MxTdmStoreEpilogue: TdmEpilogue, E through LDS), the cluster and policy knobs as
     a tuning, and shape traits (MxTdmScheduledGemmTraits) fixed at compile time. The rules are
-    mx_tdm_scheduled.py's, which mirrors the C++ GetUnsupportedReason."""
+    mx_tdm_scheduled.py's, which mirrors the C++ GetUnsupportedReasonCode."""
 
     pipeline = "comp_tdm_scheduled"
     epilogues = ("tdm",)
+    datatypes = ("fp4", "fp6", "fp8")
+    c_datatypes = tuple(mx_tdm_scheduled.TE_OUT_DTYPES)
     # As its CMake targets (example 56, tests, tile_engine).
     compile_flags = (
         "-mllvm",
@@ -263,6 +270,13 @@ struct SelectedKernel {{
         ck_tile::GemmTile2DNMajorPartitioner<typename P::BlockGemmShape>,
         P,
         ck_tile::MxTdmStoreEpilogue<P>>;
+
+    // Whether the kernel runs an M x N x K problem: the pipeline's checks of the problem's shape
+    // and of the instance's traits (every tile count: the TailHandler picks the variant).
+    static bool IsSupported(ck_tile::index_t m, ck_tile::index_t n, ck_tile::index_t k)
+    {{
+        return Pipeline::GetUnsupportedReasonCode(m, n, k) == ck_tile::MxTdmScheduledReason::Ok;
+    }}
 
     // The pipeline's TailHandler picks the kernel of the loop's tile count on the host.
     static float launch(const MxGemmHostArgs& args, const ck_tile::stream_config& stream)

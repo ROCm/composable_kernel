@@ -1,10 +1,13 @@
 # MX GEMM bridge
 
 The bridge runs CK-Tile microscaling GEMM with FP8 (OCP E4M3) or packed FP4
-(E2M1) inputs, one E8M0 scale per 32 K elements, FP32 accumulation, and FP16
-output. Layout is RCR: A is stored as `[M, K]`, B as `[N, K]`, and C as `[M, N]`.
+(E2M1) inputs (and packed FP6, E2M3, on the gfx1250 TDM pipelines, see [FP6](#fp6)), one
+E8M0 scale per 32 K elements, FP32 accumulation, and FP16 output (BF16 or FP8 output for
+`comp_tdm_scheduled`, BF16 for FP6 on TDM V1 and V2). Layout is RCR: A is stored as `[M, K]`, B as `[N, K]`, and C as `[M, N]`.
 FP4 stores the even K element in the low nibble and the odd K element in the high
-nibble, so its input storage is `[M, K/2]` and `[N, K/2]` bytes.
+nibble, so its input storage is `[M, K/2]` and `[N, K/2]` bytes. FP6 packs 16 values
+in 12 bytes (`pk_fp6x16_t`), value k of a row at bits 6k to 6k + 5 of its bytes, least
+significant first, so its storage is `[M, 3K/4]` and `[N, 3K/4]` bytes.
 
 The bridge exposes all five pipeline choices in the native MX GEMM selector, and
 on gfx1250 also `comp_tdm_scheduled`, an explicitly scheduled MX GEMM with K-major scales
@@ -54,10 +57,17 @@ tile-distribution, and LDS limits.
 The gfx1250 path uses WMMA and supports revision 0; only `comp_tdm_scheduled` uses
 cluster launch. M and N may include partial tiles subject to the
 weight-preshuffle N alignment; the host pads their scale buffers before
-reshuffling. K must be divisible by both 128 and the selected block tile K,
-except for `comp_tdm_scheduled`, whose shape traits decide.
-Split-K, persistent execution, and K padding are not supported by this bridge's
-gfx1250 path.
+reshuffling. K must be a whole number of A and B storage elements: any K for FP8, an
+even K for FP4, a multiple of 16 for FP6. TDM V1 and V2 (`comp_tdm`, `comp_tdm_v2`) run
+every such K: a K tile may be partial, and K may be shorter than the block tile K. The
+last E8M0 scale of a row covers the K % 32 values left, and the host pads each row's
+scales to whole packs of four with 0x00, a finite scale, as K tails require.
+`comp_tdm_scheduled`'s shape traits decide its K. The other gfx1250 pipelines need K
+divisible by both 128 and the block tile K. A kernel that does not run a K reports it
+unsupported. The sweep takes a problem's K as given and pads it with zeros where a kernel
+needs it (see [Problems](#problems)).
+Split-K, persistent execution, and the kernels' own K padding (`pad_k`) are not supported
+by this bridge's gfx1250 path.
 
 The FP8 32 × 32 warp tile is implemented by four 16 × 16 × 128 WMMA operations.
 The dedicated FP4 32 × 32 specialization uses two scaled 32 × 16 × 128 FP4
@@ -82,24 +92,28 @@ Tile Engine build.
 ## comp_tdm_scheduled
 
 `comp_tdm_scheduled` (`MxGemmPipelineAgBgCrCompTDMScheduled`) is a gfx1250 MX GEMM whose
-loop is scheduled in the source: `E = A @ B^T`, with FP4, FP8 or BF8 inputs and an FP8, FP16 or BF16 E
-(FP8 saturating to ±448). The bridge builds it with one input type (FP4 or FP8) and an
-FP16 E, through the sweep driver `mx_gemm_full_benchmark.py`; the Tile Engine CMake build
-rejects it. Example 56
+loop is scheduled in the source: `E = A @ B^T`, with FP4, FP6, FP8 or BF8 inputs and an FP8, FP16 or BF16 E
+(FP8 saturating to ±448). The bridge builds it with one input type (FP4, FP6 or FP8) and an
+FP16, BF16 or FP8 E (`c_datatype` in the configuration, `--c-dtype` in the sweep driver
+`mx_gemm_full_benchmark.py`; FP16 by default); the Tile Engine CMake build rejects it. The
+other MX pipelines write FP16 only (TDM V1 and V2 also BF16 from FP6), so a sweep with
+another `--c-dtype` leaves their kernels out. Example 56
 (`example/ck_tile/56_gemm_comp_tdm_scheduled_mx`) and the C++ tests cover the rest.
 
 Its epilogue is `tdm` (`MxTdmStoreEpilogue`, a `TdmEpilogue` as for `comp_tdm`): it
 stages the E tile in LDS and stores it with TDM, for any N.
 
 Scales are K-major, `[ceil(K / 128)][MN][4]` E8M0 bytes. The kernel reads the
-scales of one tile with a single TDM box. Callers pass the natural `[MN][K / 32]`
+scales of one tile with a single TDM box, or with `register_scales` loads
+them into registers with buffer loads. Callers pass the natural `[MN][ceil(K / 32)]`
 scales as for the other pipelines; the bridge converts them with
 `ck_tile::mx_scale_to_kmajor` when the generated `SelectedKernel` declares
 `KMajorScales`. The kernel checks the problem itself
 (`IsSupportedArgument` on its `MxGemmKernelArgs`; `GetUnsupportedReason`
 says why): `k_batch` must be 1 and the strides packed, K must be a multiple of
-32, and the K tail, the tile parity and partial M and N tiles must match the
-instance's shape traits.
+32 (of 16 for FP6, where K may also be shorter than `tile_k` and the last scale
+covers the K % 32 values left), and the K tail, the tile count's variant and partial
+M and N tiles must match the instance's shape traits.
 
 A pipeline that needs more than the shared tile and trait configs registers an extension
 (`MxPipelineExtension` in `tile_engine/ops/gemm/mx_gemm/mx_pipeline_extensions.py`): its
@@ -120,27 +134,29 @@ one extension today.
 | `prefetch_lds_read` | `true` | Read K step s+1 from LDS while step s computes |
 | `split_b_lds_read` | `true` | Read B from LDS in two halves (needs `prefetch_lds_read` and an even N repeat) |
 | `interleave_lds_regions` | `true` | Place the A and B components in different 64 KiB LDS segments |
-| `edge` | `true` | Partial M and N tiles (`false` drops the edge code) |
-| `tail_steps` | `0` | K steps (warp tile K, 128) of a K tail after the loop |
-| `wide` | `false` | 64-bit offsets for operands past 2^31 bytes |
+| `lds_buffers` | `2` | K tiles the LDS holds, 2 or 3: tile k refills its buffer with tile k + `lds_buffers` (A and B rows that divide a 256 B GL2 line, 64 or 128 B, need 2) |
+| `group_lds_reads` | `false` | Run a K step's WMMAs in chunks, those of A row and B fragment p after those of rows and fragments 0 .. p - 1 (L order), and read the next K step in groups between the chunks (needs `prefetch_lds_read`, no `split_b_lds_read` and a 16 × 16 warp tile) |
+| `register_scales` | `false` | Load the E8M0 scales from global memory into registers, one K tile ahead, instead of staging them in LDS with the TDM: no scale TDM loads, LDS regions or LDS reads (needs `prefetch_lds_read` and `split_b_lds_read` off, a 16 × 16 warp tile and wave repeats of at most 8) |
+| `edge_m`, `edge_n` | `true` | Partial M or N tiles (`false` drops that edge code) |
+| `tail_steps` | `0` | K tail in 128-wide steps: ceil((K mod `tile_k`) / 128), or 0 when K mod `tile_k` exceeds `tile_k` - 128 (that partial tile runs in the loop) |
+| `wide_a`, `wide_b`, `wide_d` | `false` | 64-bit offsets for A, B or D past 2^31 bytes |
 
-The first five are the tuning knobs; the last three are shape traits fixed at compile
-time (`MxTdmScheduledGemmTraits`). `edge` and `wide` stand for the per-operand traits,
-which can also be set one by one: `edge` sets `edge_m` and `edge_n` (a partial last M or N
-tile), and `wide` sets `wide_a`, `wide_b` and `wide_d` (64-bit offsets for A, B or D and E).
-Setting `edge` or `wide` together with one of its own traits is an error. An edge or wide
-kernel also runs problems without partial tiles or with narrow offsets; `tail_steps` must
-be the problem's: `ceil((K mod tile_k) / 128)`, or `0` when `K mod tile_k` is above
-`tile_k - 128` (the loop then runs that partial tile as one more tile). Every kernel runs
-any K tile count: the pipeline picks the odd or even variant at run time, as the other TDM
-pipelines do.
 
-The kernel name adds the tuning suffix (`_pf<n>`, and `_lp0`, `_hplrnone` and `_lsi0` for
-the three knobs turned off) and the non-default traits: `_noedge` (both edges off),
-`_tail<n>` and `_wide` (all three wide), for example
-`..._256x256x512_2x2x1_32x16x128_c2x2_pf2_noedge`. Settings `edge` and `wide` cannot
-express add `_edgem` or `_edgen` (one edge on) and `_widea`, `_wideb`, `_wided` or a
-combination such as `_widead` (some operands wide).
+The first eight are the tuning knobs; the rest are shape traits fixed at compile time
+(`MxTdmScheduledGemmTraits`), one key per trait. Two aliases, the earlier single traits,
+set several at once: `edge` sets `edge_m` and `edge_n`, and `wide` sets `wide_a`, `wide_b`
+and `wide_d`. Setting `edge` or `wide` together with one of its own traits is an error. An
+edge or wide kernel also runs problems without partial tiles or with narrow offsets;
+`tail_steps` must be the problem's. Every kernel runs any K tile count: the pipeline picks
+the variant at run time (odd or even with 2 LDS buffers, the count modulo 3 with 3), as the
+other TDM pipelines do.
+
+The kernel name adds the C type when it is not FP16 (`_cbf16`, `_cfp8`), the tuning suffix
+(`_pf<n>`; `_lp0`, `_hplrnone` and `_lsi0` for the three knobs turned off; `_lb3` for 3 LDS
+buffers; `_rg` for grouped reads; `_sreg` for register scales) and the non-default traits
+(`_noedge` for both edges off, else `_edgem` or `_edgen` for the one edge on; `_tail<n>`;
+`_wide` for all three operands, else `_wide` and their letters, such as `_widea`), for
+example `..._256x256x512_2x2x1_32x16x128_c2x2_pf2_noedge`.
 
 In the dispatcher, put the keys at the top level of the configuration, or in
 `MxGemmKernelConfig(tuning={...})`:
@@ -185,8 +201,9 @@ With `--shape-specialize`, the sweep driver sets the shape traits from each prob
 (`specialize_configs` and `fit_to_problem` in `python/mx_gemm_shape_fit.py`, calling the
 extension's `fit_to_problem`), for the configs whose pipeline has shape traits only. For
 `comp_tdm_scheduled`, each config gets exactly the edge and wide traits and the
-`tail_steps` the problem needs, and is dropped for a problem it cannot run (a `tile_k`
-above K, or a cluster that does not divide the grid). Problems that need the same traits
+`tail_steps` the problem needs at the K it runs (`storage_k`: FP6 pads K to a multiple
+of 16), and is dropped for a problem it cannot run (a `tile_k` above K for FP4 and FP8, or a
+cluster that does not divide the grid). Problems that need the same traits
 share one kernel, and each problem runs only its own kernels. Configs of other pipelines
 are not touched: they are built and run on every problem as before. The flag and the
 section must agree, and the driver stops before the build otherwise:
@@ -236,6 +253,86 @@ python3 mx_gemm_full_benchmark.py comp_tdm_scheduled_maf_gfx1250.json \
     --arch gfx1250 --dtype fp4 --problems mx_gemm/configs/comp_tdm_scheduled_problems.json \
     --init trig --csv maf.csv
 ```
+
+### FP6
+
+FP6 (`--dtype fp6`, `datatype="fp6"`) runs on the gfx1250 TDM pipelines: `comp_tdm`,
+`comp_tdm_v2` and `comp_tdm_scheduled`. A sweep with FP6 builds only their kernels, and the
+dispatcher refuses FP6 with another pipeline. K is any multiple of 16.
+
+On `comp_tdm` and `comp_tdm_v2`, FP6 takes the 16 × 16 × 128 warp tile, 2 × 2 × 1 warps, a
+block tile K that is a multiple of 128, no `pad_m` or `pad_n`, and an FP16 or BF16 C. Its
+LDS rows are unpadded 12-byte packs. `mx_gemm/configs/default_config_gfx1250.json`, the
+gfx1250 full sweep, builds its FP6 kernels:
+
+```bash
+python3 mx_gemm_full_benchmark.py default_config_gfx1250.json \
+    --arch gfx1250 --dtype fp6 --c-dtype bf16 --verify
+```
+
+On `comp_tdm_scheduled`, these are the values each key takes with FP6 (the policy's rules
+drop combinations that do not build; `mx_gemm/mx_tdm_scheduled.py` holds them). Each
+instance runs one K tail (`tail_steps`), and its cluster must divide the problem's tile grid:
+
+| Key | FP6 values | Limits |
+| --- | --- | --- |
+| `tile_m`, `tile_n` | 16, 32, 64, 128, 256 | a multiple of the waves along it x 16 |
+| `tile_k` | 128, 256, 512 | at 512, 256 x 256 does not fit in LDS |
+| `warp_m` x `warp_n` | 2 x 2, 4 x 1, 1 x 4 | `warp_k` 1 |
+| warp tile | 16 x 16 x 128 | |
+| `cluster_dim` | x, y >= 1, x * y <= 16 | the problem's tile grid divides by it |
+| `gl2_prefetch_distance` | 0, 2 to 8 | |
+| `prefetch_lds_read` | `true`, `false` | `true` needs wave repeats (the WMMA atoms a wave holds along M and along N) of at most 8: at 16 the read-ahead fragments spill inside the K loop |
+| `split_b_lds_read` | `true`, `false` | needs `prefetch_lds_read` and an even N repeat |
+| `interleave_lds_regions` | `true`, `false` | LDS capacity |
+| `lds_buffers` | 2, 3 | LDS capacity (at `tile_k` 512 about half the tiles take 3) |
+| `group_lds_reads` | `true`, `false` | needs `prefetch_lds_read` and no `split_b_lds_read` |
+| `register_scales` | `true`, `false` | needs `prefetch_lds_read` off and wave repeats of at most 8: at 16 a lane holds the scale words of two tiles beside the fragments and accumulators, and the K loop spills |
+| `edge_m`, `edge_n` | `true`, `false` | |
+| `tail_steps` | 0 to `tile_k` / 128 - 1 | ceil((K mod `tile_k`) / 128), or 0 when K mod `tile_k` exceeds `tile_k` - 128 |
+| `wide_a`, `wide_b`, `wide_d` | `true`, `false` | needed past 2^31 bytes |
+
+Three configs build the FP6 kernels that are fastest on the problems they serve, each as
+the product of the values those kernels use, so they build some neighbours of them too:
+
+- `comp_tdm_scheduled_fp6_comp_gfx1250.json`, compute-bound problems (2048 x 2048 x 65536,
+  3072 x 4096 x 65536): 128 x 128 x 512 and 256 x 128 x 512 tiles on 2 x 2 and 4 x 1 waves,
+  clusters 4 x 4 and 2 x 4, GL2 distance 4, read-ahead (B read whole) and direct reads
+  (44 kernels);
+- `comp_tdm_scheduled_fp6_mem_gfx1250.json`, memory-bound problems (49152 x 16 x 32768;
+  65536 x 16 x 65536 with `wide_a`): 128 x 16 x 512 and 256 x 16 x 512 tiles on 4 x 1
+  waves, a 1 x 2 cluster, no GL2 prefetch, direct reads (10 kernels);
+- `comp_tdm_scheduled_fp6_small_gfx1250.json`, small problems, whose time is close to the
+  launch cost (256 x 2048 x 2048 and below): tiles from 16 x 64 x 128 to 128 x 128 x 512,
+  clusters 1 x 1 and 4 x 4, GL2 distance 0, 2 and 4, direct reads with the scales in LDS or
+  in registers, read-ahead with split B or grouped reads, `edge_m` for M below a tile, and
+  `tail_steps` 0 and 3 (4,128 kernels; sample them with `--max-instances`).
+
+A problem with a K tail that no kernel of the config takes runs with `--pad-k kernel` (K padded
+with zeros to the smallest K the kernel runs), with a config that lists its `tail_steps`, or
+with fitting (`--shape-specialize` on a `pipeline_tuning_config`), which gives each kernel the
+problem's K tail; `--pad-k kernel` then pads nothing past whole storage elements.
+The comp and mem configs hold example 56's `maf_fp6`, `medium_fp6`, `mab_fp6`,
+`mab_fp6_t128_lb3` and `mab_fp6_wide`, and the small config its `small_fp6` and `small_fp6_rg` with
+`edge_m`; with `--c-dtype bf16` they write the example's BF16 E. `--init random` gives them
+example 56's FP6 timing data, random E2M3 codes with the exponent's top bit clear and E8M0
+scales between 2^-3 and 2^3, written straight into the packed rows; `grid` inputs and
+`--verify` keep float copies of A and B on the host, so check correctness on small problems.
+With `my_problems.json` holding `{"problems": [{"M": 49152, "N": 16, "K": 32768}]}`:
+
+```bash
+python3 mx_gemm_full_benchmark.py comp_tdm_scheduled_fp6_mem_gfx1250.json \
+    --arch gfx1250 --dtype fp6 --c-dtype bf16 --init random \
+    --problems my_problems.json --csv mem_fp6.csv
+```
+
+Python callers that build their own problems with a K that is not a multiple of 32 pass
+the type's K multiple, whole storage elements (1 for FP8, 2 for FP4, 16 for FP6):
+`MxGemmProblem(M, N, K, k_multiple=k_multiple("fp6"))`. Without it `MxGemmProblem` keeps K
+a multiple of 32. `run_k` pads K: `MxGemmProblem(M, N, 24, k_multiple=16,
+run_k=storage_k(24, "fp6"))` runs K = 32 with zero A and B values past 24 (`make_inputs`
+writes them), and the reference and `flops` stay those of K = 24. A runner's
+`run_k(M, N, K)` gives the smallest K the kernel runs.
 
 ## Run the bridge
 
@@ -332,8 +429,9 @@ used as given.
 | --- | --- |
 | `bridge_ci_config_gfx950.json` | Default on gfx950. Small sweep covering all three gfx950 pipelines. |
 | `bridge_ci_config_gfx1250.json` | Default on gfx1250. Small sweep covering all six gfx1250 pipelines. |
-| `comp_tdm_scheduled_tuning_gfx1250.json` | `comp_tdm_scheduled` with every tuning key listed: a product of the five knobs (270 FP4 kernels). |
+| `comp_tdm_scheduled_tuning_gfx1250.json` | `comp_tdm_scheduled` with every tuning key listed: a product of the tuning knobs (405 FP4 kernels). |
 | `comp_tdm_scheduled_{maf,medium,mab}_gfx1250.json` | The tuned `comp_tdm_scheduled` instance of each problem (1 FP4 kernel each). |
+| `comp_tdm_scheduled_fp6_{comp,mem,small}_gfx1250.json` | FP6 `comp_tdm_scheduled` kernels for compute-bound, memory-bound and small problems (44, 10 and 4,128 kernels; see [FP6](#fp6)). |
 | `default_ci_config.json` | Old-TE CI sweep: `comp_async`, with and without persistence. |
 | `default_config.json` | Old-TE full gfx950 sweep (194 FP4 / 150 FP8 kernels). |
 | `default_config_gfx1250.json` | Old-TE full gfx1250 sweep (64 kernels per input type). |
@@ -405,8 +503,17 @@ file with `--problems`:
 }
 ```
 
-K must be a multiple of the block tile K, and of 128 on gfx1250 (`comp_tdm_scheduled`:
-see its shape traits). On gfx1250,
+A problem's K is taken as given. Each kernel runs it padded with zero A and B values,
+which leave C unchanged: always to whole storage elements (FP6 to a multiple of 16, FP4 to an
+even K; FP8 runs any K), and with `--pad-k kernel` further to the smallest K the kernel runs
+(`dispatcher_mx_run_k` in the library). TDM V1 and V2 run every K the type stores;
+`comp_tdm_scheduled` runs the K its shape traits allow (for FP4 and FP8 a K that is a
+multiple of 32 and at least `tile_k`; the instance's K tail), and its cluster must divide the
+problem's tile grid, which padding K does not change; the other pipelines need K a multiple of
+the block tile K, and of 128 on gfx1250. Without `--pad-k kernel` the kernels that do not run the K are skipped; with
+it they run the padded K and their time includes the padding. A kernel fitted to the problem
+(`--shape-specialize`) runs it at whole storage elements in either mode. TFLOPS and `--verify` use the
+problem's own K, and the CSV column `run_k` gives the K each kernel ran. On gfx1250,
 M/N tails are supported even with `pad_m=pad_n=false`; weight preshuffle also
 requires N divisible by 16. gfx950 retains the bridge's scale-packing and native
 kernel alignment checks. A kernel that rejects a problem shape is
@@ -418,13 +525,15 @@ CSV row.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `configs` (positional) | `bridge_ci_config_<arch>.json` | One or more sweep JSON files. |
-| `--dtype fp4\|fp8` | `fp4` | MXFP4 (E2M1) or MXFP8 (OCP E4M3) inputs. |
+| `--dtype fp4\|fp6\|fp8` | `fp4` | MXFP4 (E2M1), MXFP6 (E2M3; `comp_tdm`, `comp_tdm_v2` and `comp_tdm_scheduled` only) or MXFP8 (OCP E4M3) inputs. |
+| `--c-dtype fp16\|bf16\|fp8` | `fp16` | C type. `comp_tdm_scheduled` writes BF16 and FP8, `comp_tdm` and `comp_tdm_v2` BF16 from FP6; the other kernels are left out then. The reference rounds to the C type. |
 | `--arch` | detected | `gfx950` or `gfx1250`. |
 | `--problems` | `example_problems.json` | Problem shapes. |
 | `--csv` | `mx_gemm_results.csv` | Results file. |
-| `--init grid\|trig` | `grid` | Inputs. `grid`: random values exact in both FP4 and FP8, E8M0 scales between 2^-3 and 2^2. `trig` (FP4 only): example 56's `-data=trig`, the E2M1 code of sin (A) or cos (B) of each element's linear index, scales between 2^-3 and 2^3. Random codes switch more bits and draw more power, so `grid` times slower than `trig` on the same kernel. |
-| `--verify` | off | Compare each result with the numpy microscaled reference. A mismatch is a failure. |
-| `--verify-tol` | `2e-2` | Tolerance for `max\|out - ref\| / max\|ref\|`. |
+| `--pad-k storage\|kernel` | `storage` | The K each kernel runs: the problem's K padded with zeros to whole storage elements, or further to the smallest K the kernel runs (kernels without the problem's K tail then run it too). With `--shape-specialize` the fitted kernels already run the problem's K tail, so `kernel` only changes the configs that are not fitted (pipelines without shape traits). |
+| `--init grid\|trig\|random` | `grid` | Inputs. `grid`: random values exact in FP4, FP6 and FP8, E8M0 scales between 2^-3 and 2^2 (2^-5 and 2^0 for an FP8 C, which saturates at 448). `random` (FP6 only): example 56's FP6 timing data, random E2M3 codes with the exponent's top bit clear, scales between 2^-3 and 2^3. `trig` (FP4 only): example 56's `-data=trig`, the E2M1 code of sin (A) or cos (B) of each element's linear index, scales between 2^-3 and 2^3. Random codes switch more bits and draw more power, so `grid` times slower than `trig` on the same kernel. |
+| `--verify` | off | Compare each result with the numpy microscaled reference: within `--verify-tol`, and for an FP8 C also every element within one E4M3 step of the reference. A mismatch is a failure. |
+| `--verify-tol` | `2e-2` (`0.125` for an FP8 C) | Tolerance for `max\|out - ref\| / max\|ref\|`; for an FP8 C, one E4M3 step at the largest value. |
 | `--devices` | all visible | A count (`4`) or a list of IDs (`0,2,5`; `5,` selects only GPU 5). |
 | `--workers` | 8 | Parallel kernel builds. |
 | `--output-dir` | new temporary directory | Build directory for the generated headers and `.so` files. Reusing it skips kernels that are already built. |
@@ -471,7 +580,8 @@ status:
 | `SKIPPED` | The kernel does not support the problem shape. |
 
 The CSV has the columns `kernel, problem_idx, M, N, K, device, latency_ms,
-tflops, non_zero, max_rel, verified`. The driver exits with 1 if any
+tflops, non_zero, max_rel, verified, run_k`; K is the problem's, `run_k` the padded K the
+kernel ran. The driver exits with 1 if any
 measurement or kernel build failed. To list the fastest kernel per shape:
 
 ```bash
@@ -521,8 +631,9 @@ configurations with the 32 × 32 × 128 warp tile, and two `comp_tdm_scheduled`
 configurations per input type: 34 configurations total. It tests
 partial tiles and one through five and eight K-loop iterations with two seeds,
 varies scales across rows and K blocks, and repeats eight-wave launches to catch
-buffer-reuse races. It checks K-tail/split-K rejection and weight-preshuffle N
-alignment. On gfx950
+buffer-reuse races. It runs a K tail below one K tile on `comp_tdm` and
+`comp_tdm_v2`, and checks that the other pipelines reject that K tail, that every
+pipeline rejects split-K, and weight-preshuffle N alignment. On gfx950
 it tests all three pipelines with FP4 and FP8 over four block-relative shapes
 and two seeds:
 
