@@ -67,8 +67,8 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ_D
         Policy::template GetSGradKTBlockGemmSingleRepN<Problem>();
 
     static constexpr index_t kBlockPerCu = []() {
-        if constexpr(Traits::kBlockPerCuForKernel2 != -1)
-            return Traits::kBlockPerCuForKernel2;
+        if constexpr(Traits::kBlockPerCuForKernel1 != -1)
+            return Traits::kBlockPerCuForKernel1;
         else
         {
             if constexpr(kQKHeaddim <= 128)
