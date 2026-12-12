@@ -159,6 +159,8 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
 
         using Gemm0Combined = decltype(Policy::template GetQKCombinedBlockGemm<Problem>());
 
+        constexpr bool kUseLdsPartitioning = Policy::template UseLdsPartitioning<Problem>();
+
         // ---- Load K and V into registers (register-resident for the entire Q loop) ----
         auto k_tile = load_tile(k_dram_block_window_tmp);
         auto v_tile = load_tile(v_dram_block_window_tmp);
@@ -197,6 +199,8 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
         // ---- LDS setup ----
         // Two LDS regions in order:
         //   [q_lds | do_lds]
+        // With Lds partitioning, do_lds starts at Policy::kLdsPartitionBytes instead of right
+        // after q_lds, so that q_lds and do_lds are located in different Lds partitions
         // q_lds  : complete-buffered [kM0Sub, kQKHeaddim] x m0_loops, invariant view for normal
         // write/read and transposed loading
         // do_lds : complete-buffered [kM0Sub, kVHeaddim] x m0_loops, invariant view for normal
@@ -257,9 +261,13 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
                                sequence<(i_sub + 1) * kK1, kQKHeaddim>{});
         });
 
+        // With Lds partitioning, do_lds starts at the second Lds partition
+        constexpr index_t do_lds_offset =
+            kUseLdsPartitioning ? Policy::kLdsPartitionBytes : q_smem_size * 2;
+
         // do_lds, the same tensor_view for write/read
         QKVDataType* do_lds_ptr =
-            reinterpret_cast<QKVDataType*>(static_cast<char*>(smem_ptr) + q_smem_size * 2);
+            reinterpret_cast<QKVDataType*>(static_cast<char*>(smem_ptr) + do_lds_offset);
         auto do_lds = make_tensor_view<address_space_enum::lds>(
             do_lds_ptr, Policy::template MakeOGradLdsBlockDescriptor<Problem>());
         auto do_lds_monolithic_window_0 = make_tile_window(
@@ -405,7 +413,7 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
 
         auto seqlen_q_curr = seqlen_q_start;
 
-        auto main_loop_func = [&](auto i_buf) {
+        auto main_loop_func = [&](auto i_buf, auto is_even_warp) {
             // =======================================================================
             // Loop 1: Gemm0 (S = Q@K); prefetch Q to LDS
             // Loop 2: Gemm2 (dP = dO@V); prefetch dO to LDS
@@ -418,67 +426,79 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
                 __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
                                                LLVMSchedGroupMask::TRANS);
 
-                // Gemm0: sacc_tile = Q_sub @ K
-                // Gemm2: dpacc_tile = dO_sub @ V
-                if constexpr(i_m0 < m0_loops - 1)
-                {
-                    const auto gemm_0_hook = [&]() {
+                const auto prefetch_q_do_tile = [&]() {
+                    // Prefetch the next Q/dO sub-tiles to LDS in the prologue_hook of Gemm0/Gemm2
+                    if constexpr(i_m0 < m0_loops - 1)
+                    {
                         load_tile_tdm(
                             tdm_config_q, q_lds_windows[i_buf][number<i_m0 + 1>{}], q_dram_window);
                         move_tile_window(q_dram_window, {kM0Sub, 0});
-                    };
-                    gemm_0(sacc_tile, q_lds_windows[i_buf][i_m0], k_tile, gemm_0_hook);
 
-                    const auto gemm_2_hook = [&]() {
                         load_tile_tdm(tdm_config_do,
                                       do_lds_windows[i_buf][number<i_m0 + 1>{}],
                                       do_dram_window);
                         move_tile_window(do_dram_window, {kM0Sub, 0});
-                    };
-                    gemm_2(dpacc_tile, do_lds_windows[i_buf][i_m0], v_tile, gemm_2_hook);
-                }
-                else
-                {
-                    constexpr auto next_buf = number<1 - i_buf>{};
+                    }
+                    else
+                    {
+                        constexpr auto next_buf = number<1 - i_buf>{};
 
-                    const auto gemm_0_hook = [&]() {
                         load_lse_delta();
+
                         load_tile_tdm(
                             tdm_config_q, q_lds_windows[next_buf][number<0>{}], q_dram_window);
                         move_tile_window(q_dram_window, {kM0Sub, 0});
-                    };
-                    gemm_0(sacc_tile, q_lds_windows[i_buf][i_m0], k_tile, gemm_0_hook);
 
-                    const auto gemm_2_hook = [&]() {
                         load_tile_tdm(
                             tdm_config_do, do_lds_windows[next_buf][number<0>{}], do_dram_window);
                         move_tile_window(do_dram_window, {kM0Sub, 0});
-                    };
-                    gemm_2(dpacc_tile, do_lds_windows[i_buf][i_m0], v_tile, gemm_2_hook);
-                }
+                    }
+                };
 
-                auto s_tmp = cast_tile<CompDataType>(sacc_tile);
-                // Place the [kM0Sub, kN0] sub-tile into the combined [kM0, kN0] pcomp_tile by a
-                // direct thread-buffer copy. M (the sub-tiled dim) is the outermost Y-dim of the C
-                // distribution, so sub-tile i_m0 occupies a contiguous thread-buffer block at
-                // offset i_m0 * sacc_tbuf_size. This avoids set_slice_tile, which miscomputes the
-                // write offsets when slicing the register-interleaved M axis of the MFMA C
-                // fragment.
-                constexpr index_t sacc_tbuf_size = decltype(s_tmp)::get_thread_buffer_size();
-                static_for<0, sacc_tbuf_size, 1>{}([&](auto j) {
-                    pcomp_tile.get_thread_buffer()(number<i_m0 * sacc_tbuf_size + j>{}) =
-                        s_tmp.get_thread_buffer()(number<j>{});
-                });
+                // Gemm0: sacc_tile = Q_sub @ K
+                const auto combine_gemm_0_output = [&]() {
+                    auto s_tmp = cast_tile<CompDataType>(sacc_tile);
+                    // Place the [kM0Sub, kN0] sub-tile into the combined [kM0, kN0] pcomp_tile by
+                    // a direct thread-buffer copy. M (the sub-tiled dim) is the outermost Y-dim of
+                    // the C distribution, so sub-tile i_m0 occupies a contiguous thread-buffer
+                    // block at offset i_m0 * sacc_tbuf_size. This avoids set_slice_tile, which
+                    // miscomputes the write offsets when slicing the register-interleaved M axis
+                    // of the MFMA C fragment.
+                    constexpr index_t sacc_tbuf_size = decltype(s_tmp)::get_thread_buffer_size();
+                    static_for<0, sacc_tbuf_size, 1>{}([&](auto j) {
+                        pcomp_tile.get_thread_buffer()(number<i_m0 * sacc_tbuf_size + j>{}) =
+                            s_tmp.get_thread_buffer()(number<j>{});
+                    });
+                };
 
                 // Gemm2: dpacc_tile = dO_sub @ V
-                auto dp_tmp = cast_tile<CompDataType>(dpacc_tile);
-                // Direct thread-buffer copy of the [kM0Sub, kN0] sub-tile into dscomp_tile (see the
-                // pcomp_tile note above for why set_slice_tile is not used).
-                constexpr index_t dpacc_tbuf_size = decltype(dp_tmp)::get_thread_buffer_size();
-                static_for<0, dpacc_tbuf_size, 1>{}([&](auto j) {
-                    dscomp_tile.get_thread_buffer()(number<i_m0 * dpacc_tbuf_size + j>{}) =
-                        dp_tmp.get_thread_buffer()(number<j>{});
-                });
+                const auto combine_gemm_2_output = [&]() {
+                    auto dp_tmp = cast_tile<CompDataType>(dpacc_tile);
+                    // Direct thread-buffer copy of the [kM0Sub, kN0] sub-tile into dscomp_tile
+                    // (see the pcomp_tile note above for why set_slice_tile is not used).
+                    constexpr index_t dpacc_tbuf_size = decltype(dp_tmp)::get_thread_buffer_size();
+                    static_for<0, dpacc_tbuf_size, 1>{}([&](auto j) {
+                        dscomp_tile.get_thread_buffer()(number<i_m0 * dpacc_tbuf_size + j>{}) =
+                            dp_tmp.get_thread_buffer()(number<j>{});
+                    });
+                };
+
+                // Even warps read q_lds first while odd warps read do_lds first, so that the
+                // concurrent Lds reads of the two warp groups go to different Lds partitions
+                if constexpr(is_even_warp)
+                {
+                    gemm_0(sacc_tile, q_lds_windows[i_buf][i_m0], k_tile, prefetch_q_do_tile);
+                    combine_gemm_0_output();
+                    gemm_2(dpacc_tile, do_lds_windows[i_buf][i_m0], v_tile);
+                    combine_gemm_2_output();
+                }
+                else
+                {
+                    gemm_2(dpacc_tile, do_lds_windows[i_buf][i_m0], v_tile, prefetch_q_do_tile);
+                    combine_gemm_2_output();
+                    gemm_0(sacc_tile, q_lds_windows[i_buf][i_m0], k_tile);
+                    combine_gemm_0_output();
+                }
             });
 
             lse_tile   = cast_tile<CompDataType>(lse_raw_tile);
@@ -616,57 +636,90 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
                 });
             }
 
-            auto p_gemm_tile = cast_tile<QKVDataType>(pcomp_tile);
+            const auto run_gemm_1 = [&]() {
+                auto p_gemm_tile = cast_tile<QKVDataType>(pcomp_tile);
 
-            Policy::template PTFromGemm0CToGemm1A<
-                Problem,
-                Problem::HstuAttentionTileSetting::Gemm1WarpTile::at(number<2>{}) == 32>(
-                pt_tile, p_gemm_tile);
+                Policy::template PTFromGemm0CToGemm1A<
+                    Problem,
+                    Problem::HstuAttentionTileSetting::Gemm1WarpTile::at(number<2>{}) == 32>(
+                    pt_tile, p_gemm_tile);
 
-            // =======================================================================
-            // Loop 3: Gemm1  dV += P^T @ dO^T
-            // =======================================================================
-            static_for<0, k1_loops, 1>{}([&](auto i_k1) {
-                // Gemm1: dV += P^T_sub @ dO^T_sub
-                auto pt_slice = get_slice_tile(
-                    pt_tile, sequence<0, i_k1 * kK1>{}, sequence<kN0, (i_k1 + 1) * kK1>{});
+                // =======================================================================
+                // Loop 3: Gemm1  dV += P^T @ dO^T
+                // =======================================================================
+                static_for<0, k1_loops, 1>{}([&](auto i_k1) {
+                    // Gemm1: dV += P^T_sub @ dO^T_sub
+                    auto pt_slice = get_slice_tile(
+                        pt_tile, sequence<0, i_k1 * kK1>{}, sequence<kN0, (i_k1 + 1) * kK1>{});
 
-                gemm_1(dv_acc, pt_slice, do_lds_trload_windows[i_buf][i_k1]);
-            });
+                    gemm_1(dv_acc, pt_slice, do_lds_trload_windows[i_buf][i_k1]);
+                });
+            };
 
-            __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
-                                           LLVMSchedGroupMask::TRANS);
+            const auto run_gemm_3 = [&]() {
+                auto ds_gemm_tile = cast_tile<QKVDataType>(dscomp_tile);
 
-            auto ds_gemm_tile = cast_tile<QKVDataType>(dscomp_tile);
+                Policy::template SGradTFromGemm2CToGemm3A<
+                    Problem,
+                    Problem::HstuAttentionTileSetting::Gemm3WarpTile::at(number<2>{}) == 32>(
+                    dst_tile, ds_gemm_tile);
 
-            Policy::template SGradTFromGemm2CToGemm3A<
-                Problem,
-                Problem::HstuAttentionTileSetting::Gemm3WarpTile::at(number<2>{}) == 32>(
-                dst_tile, ds_gemm_tile);
+                // =======================================================================
+                // Loop 4: Gemm3  dK += dS^T @ Q^T
+                // =======================================================================
+                static_for<0, k1_loops, 1>{}([&](auto i_k1) {
+                    // Gemm3: dK += dS^T_sub @ Q^T_sub
+                    auto dst_slice = get_slice_tile(
+                        dst_tile, sequence<0, i_k1 * kK1>{}, sequence<kN0, (i_k1 + 1) * kK1>{});
 
-            // =======================================================================
-            // Loop 4: Gemm3  dK += dS^T @ Q^T
-            // =======================================================================
-            static_for<0, k1_loops, 1>{}([&](auto i_k1) {
-                // Gemm3: dK += dS^T_sub @ Q^T_sub
-                auto dst_slice = get_slice_tile(
-                    dst_tile, sequence<0, i_k1 * kK1>{}, sequence<kN0, (i_k1 + 1) * kK1>{});
+                    gemm_3(dk_acc, dst_slice, q_lds_trload_windows[i_buf][i_k1]);
+                });
+            };
 
-                gemm_3(dk_acc, dst_slice, q_lds_trload_windows[i_buf][i_k1]);
-            });
+            if constexpr(is_even_warp)
+            {
+                run_gemm_1();
+                __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
+                                               LLVMSchedGroupMask::TRANS);
+                run_gemm_3();
+            }
+            else
+            {
+                run_gemm_3();
+                __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
+                                               LLVMSchedGroupMask::TRANS);
+                run_gemm_1();
+            }
         };
 
-        while(seqlen_q_curr + kM0 < seqlen_q_end)
+        if(get_warp_id() % 2 == 0)
         {
-            main_loop_func(number<0>{});
-            seqlen_q_curr += kM0;
+            while(seqlen_q_curr + kM0 < seqlen_q_end)
+            {
+                main_loop_func(number<0>{}, bool_constant<true>{} /* is even warp */);
+                seqlen_q_curr += kM0;
 
-            main_loop_func(number<1>{});
-            seqlen_q_curr += kM0;
+                main_loop_func(number<1>{}, bool_constant<true>{} /* is even warp */);
+                seqlen_q_curr += kM0;
+            }
+
+            if(seqlen_q_curr < seqlen_q_end)
+                main_loop_func(number<0>{}, bool_constant<true>{} /* is even warp */);
         }
+        else
+        {
+            while(seqlen_q_curr + kM0 < seqlen_q_end)
+            {
+                main_loop_func(number<0>{}, bool_constant<false>{} /* is odd warp */);
+                seqlen_q_curr += kM0;
 
-        if(seqlen_q_curr < seqlen_q_end)
-            main_loop_func(number<0>{});
+                main_loop_func(number<1>{}, bool_constant<false>{} /* is odd warp */);
+                seqlen_q_curr += kM0;
+            }
+
+            if(seqlen_q_curr < seqlen_q_end)
+                main_loop_func(number<0>{}, bool_constant<false>{} /* is odd warp */);
+        }
 
         // Apply alpha scaling to accumulated dK
         tile_elementwise_inout([&scale_s](auto& x) { x = x * scale_s; }, dk_acc);

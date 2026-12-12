@@ -440,11 +440,28 @@ struct HstuAttentionBwdKernel2PipelinePolicy
         }
     }
 #else
-    // Total smem: q_lds * 2 + do_lds * 2
+    // Size of one LDS partition. With Lds partitioning, q_lds is placed in the first partition
+    // [0, kLdsPartitionBytes) and do_lds starts at kLdsPartitionBytes, so that the Lds reads of
+    // gemm_0 (Q) and gemm_2 (dO) issued concurrently by different warps hit different partitions
+    static constexpr index_t kLdsPartitionBytes = 65536;
+
+    // Lds partitioning is possible as long as the two q_lds buffers fit into the first partition
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr bool UseLdsPartitioning()
+    {
+        return GetSmemSizeQ<Problem>() * 2 <= kLdsPartitionBytes;
+    }
+
+    // Total smem:
+    //   with Lds partitioning    : [q_lds * 2 | unused] (kLdsPartitionBytes) + do_lds * 2
+    //   without Lds partitioning : q_lds * 2 + do_lds * 2
     template <typename Problem>
     CK_TILE_HOST_DEVICE static constexpr index_t GetSmemSize()
     {
-        return GetSmemSizeQ<Problem>() * 2 + GetSmemSizeOGrad<Problem>() * 2;
+        if constexpr(UseLdsPartitioning<Problem>())
+            return kLdsPartitionBytes + GetSmemSizeOGrad<Problem>() * 2;
+        else
+            return GetSmemSizeQ<Problem>() * 2 + GetSmemSizeOGrad<Problem>() * 2;
     }
 #endif
 
