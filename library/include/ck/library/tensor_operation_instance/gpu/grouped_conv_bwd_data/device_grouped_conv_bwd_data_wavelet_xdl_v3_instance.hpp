@@ -69,6 +69,21 @@ using device_grouped_conv_bwd_data_wavelet_xdl_v3_instances_part1 = std::tuple<
     // clang-format on
     >;
 
+template <index_t NDimSpatial,
+          typename ALayout,
+          typename BLayout,
+          typename DsLayout,
+          typename ELayout,
+          typename DataType,
+          ConvolutionBackwardDataSpecialization ConvSpec>
+using device_grouped_conv_bwd_data_wavelet_xdl_v3_instances_part2 = std::tuple<
+    // clang-format off
+    DeviceGroupedConvBwdDataMultipleD_Wavelet_Xdl_CShuffleV3<NDimSpatial, ALayout, BLayout, DsLayout, ELayout, DataType, DataType, float, DataType, Empty_Tuple, DataType, PassThrough, PassThrough, PassThrough, ConvSpec, true, true, 128, 512, 256, 192, 128, 8, 8, 16, 16, 4, 6, S<16, 8, 1>, S<1, 0, 2>, S<1, 0, 2>, 2, 8, 8, 1, S<1, 16, 8>, S<0, 2, 1>, S<0, 2, 1>, 1, 8, 8, 1, 2, 1, S<1, 128, 1, 4>, 8, DataType, DataType, true, true>,
+    DeviceGroupedConvBwdDataMultipleD_Wavelet_Xdl_CShuffleV3<NDimSpatial, ALayout, BLayout, DsLayout, ELayout, DataType, DataType, float, DataType, Empty_Tuple, DataType, PassThrough, PassThrough, PassThrough, ConvSpec, true, true, 256, 256, 256, 160, 128, 8, 8, 16, 16, 4, 10, S<16, 16, 1>, S<1, 0, 2>, S<1, 0, 2>, 2, 8, 8, 1, S<2, 16, 8>, S<0, 2, 1>, S<0, 2, 1>, 1, 8, 8, 1, 2, 1, S<1, 128, 1, 2>, 8, DataType, DataType, true, true>,
+    DeviceGroupedConvBwdDataMultipleD_Wavelet_Xdl_CShuffleV3<NDimSpatial, ALayout, BLayout, DsLayout, ELayout, DataType, DataType, float, DataType, Empty_Tuple, DataType, PassThrough, PassThrough, PassThrough, ConvSpec, true, true, 256, 256, 256, 96, 128, 8, 8, 16, 16, 4, 6, S<16, 16, 1>, S<1, 0, 2>, S<1, 0, 2>, 2, 8, 8, 1, S<4, 8, 8>, S<0, 2, 1>, S<0, 2, 1>, 1, 8, 8, 1, 2, 1, S<1, 128, 1, 2>, 8, DataType, DataType, true, true>
+    // clang-format on
+    >;
+
 } // namespace instance
 } // namespace device
 } // namespace tensor_operation

@@ -170,6 +170,15 @@ TYPED_TEST(TestGroupedConvndBwdData2d, Test2D)
         {2, 1, 16, 48, 192, {1, 1}, {64, 64}, {1, 1}, {1, 1}, {0, 0}, {0, 0}});
     this->conv_params.push_back(
         {2, 1, 16, 96, 192, {1, 1}, {64, 64}, {1, 1}, {1, 1}, {0, 0}, {0, 0}});
+    // C = 192, 160, 96, 48: non-power-of-two NPerBlock tiles of the TDM wavelet instances
+    this->conv_params.push_back(
+        {2, 1, 2, 256, 192, {3, 3}, {16, 16}, {1, 1}, {1, 1}, {1, 1}, {1, 1}});
+    this->conv_params.push_back(
+        {2, 1, 2, 256, 160, {3, 3}, {16, 16}, {1, 1}, {1, 1}, {1, 1}, {1, 1}});
+    this->conv_params.push_back(
+        {2, 1, 2, 256, 96, {3, 3}, {16, 16}, {1, 1}, {1, 1}, {1, 1}, {1, 1}});
+    this->conv_params.push_back(
+        {2, 1, 2, 256, 48, {3, 3}, {16, 16}, {1, 1}, {1, 1}, {1, 1}, {1, 1}});
     this->template Run<2>();
 }
 

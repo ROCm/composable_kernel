@@ -1180,29 +1180,30 @@ struct GridwiseGemm_xdl_waveletmodel_cshuffle_conv_v3
                 {
                     using access_length_seq =
                         std::conditional_t<UseLdsTransposeA, Sequence<1, 0>, Sequence<0, 1>>;
-                    constexpr index_t NumKPerLdsBlock =
-                        get_n_lds_banks(get_device_arch()) * 4 / (MPerBlock * sizeof(ADataType));
+                    constexpr index_t NumKPerLdsBlock = get_n_lds_banks(get_device_arch()) * 4 /
+                                                        (Base::MLdsRowSize * sizeof(ADataType));
                     constexpr index_t padding_interval_m =
-                        NumKPerLdsBlock <= 1 ? MPerBlock : NumKPerLdsBlock * MPerBlock;
+                        NumKPerLdsBlock <= 1 ? Base::MLdsRowSize
+                                             : NumKPerLdsBlock * Base::MLdsRowSize;
                     constexpr index_t padding_interval =
                         UseLdsTransposeA ? padding_interval_m : KPerBlock;
                     constexpr index_t padding_amount =
                         UseLdsTransposeA ? MPerXdl * sizeof(ADataType) : 16;
 
-                    return ThreadGroupTensorSliceTransfer_TDM<TileLoadThreadGroup,
-                                                              Sequence<MPerBlock, KPerBlock>,
-                                                              access_length_seq,
-                                                              ADataType,
-                                                              ADataType,
-                                                              decltype(a_grid_desc_ak0_m_ak1),
-                                                              decltype(a_block_desc_transfer),
-                                                              padding_interval * sizeof(ADataType),
-                                                              padding_amount>(
-                        a_grid_desc_ak0_m_ak1,
-                        make_multi_index(m_block_data_idx_on_grid,
-                                         SplitKOffsetHack ? 0 : k_id * AK1Value),
-                        a_block_desc_transfer,
-                        make_multi_index(0, 0));
+                    return ThreadGroupTensorSliceTransfer_TDM<
+                        TileLoadThreadGroup,
+                        Sequence<UseLdsTransposeA ? Base::MLdsRowSize : MPerBlock, KPerBlock>,
+                        access_length_seq,
+                        ADataType,
+                        ADataType,
+                        decltype(a_grid_desc_ak0_m_ak1),
+                        decltype(a_block_desc_transfer),
+                        padding_interval * sizeof(ADataType),
+                        padding_amount>(a_grid_desc_ak0_m_ak1,
+                                        make_multi_index(m_block_data_idx_on_grid,
+                                                         SplitKOffsetHack ? 0 : k_id * AK1Value),
+                                        a_block_desc_transfer,
+                                        make_multi_index(0, 0));
                 }
             };
 
@@ -1239,28 +1240,29 @@ struct GridwiseGemm_xdl_waveletmodel_cshuffle_conv_v3
                 {
                     using access_length_seq =
                         std::conditional_t<UseLdsTransposeB, Sequence<1, 0>, Sequence<0, 1>>;
-                    constexpr index_t NumKPerLdsBlock =
-                        get_n_lds_banks(get_device_arch()) * 4 / (NPerBlock * sizeof(BDataType));
+                    constexpr index_t NumKPerLdsBlock = get_n_lds_banks(get_device_arch()) * 4 /
+                                                        (Base::NLdsRowSize * sizeof(BDataType));
                     constexpr index_t padding_interval_n =
-                        NumKPerLdsBlock <= 1 ? NPerBlock : NumKPerLdsBlock * NPerBlock;
+                        NumKPerLdsBlock <= 1 ? Base::NLdsRowSize
+                                             : NumKPerLdsBlock * Base::NLdsRowSize;
                     constexpr index_t padding_interval =
                         UseLdsTransposeB ? padding_interval_n : KPerBlock;
                     constexpr index_t padding_amount =
                         UseLdsTransposeB ? NPerXdl * sizeof(BDataType) : 16;
-                    return ThreadGroupTensorSliceTransfer_TDM<TileLoadThreadGroup,
-                                                              Sequence<NPerBlock, KPerBlock>,
-                                                              access_length_seq,
-                                                              BDataType,
-                                                              BDataType,
-                                                              decltype(b_grid_desc_bk0_n_bk1),
-                                                              decltype(b_block_desc_transfer),
-                                                              padding_interval * sizeof(BDataType),
-                                                              padding_amount>(
-                        b_grid_desc_bk0_n_bk1,
-                        make_multi_index(n_block_data_idx_on_grid,
-                                         SplitKOffsetHack ? 0 : k_id * BK1Value),
-                        b_block_desc_transfer,
-                        make_multi_index(0, 0));
+                    return ThreadGroupTensorSliceTransfer_TDM<
+                        TileLoadThreadGroup,
+                        Sequence<UseLdsTransposeB ? Base::NLdsRowSize : NPerBlock, KPerBlock>,
+                        access_length_seq,
+                        BDataType,
+                        BDataType,
+                        decltype(b_grid_desc_bk0_n_bk1),
+                        decltype(b_block_desc_transfer),
+                        padding_interval * sizeof(BDataType),
+                        padding_amount>(b_grid_desc_bk0_n_bk1,
+                                        make_multi_index(n_block_data_idx_on_grid,
+                                                         SplitKOffsetHack ? 0 : k_id * BK1Value),
+                                        b_block_desc_transfer,
+                                        make_multi_index(0, 0));
                 }
             };
 
