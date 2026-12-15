@@ -6,7 +6,11 @@
 #include "ck_tile/core.hpp"
 #include "ck_tile/ops/common.hpp"
 #include "ck_tile/ops/fmha/block/block_attention_bias_enum.hpp"
+#include "ck_tile/ops/fmha/block/tdm_page_tracker.hpp"
 #include "ck_tile/ops/fmha/block/variants.hpp"
+#include "ck_tile/ops/fmha/detail/fmha_fwd_kernel_path_markers.hpp"
+#include "ck_tile/ops/fmha/detail/fmha_tdm_sched_output.hpp"
+#include "ck_tile/ops/fmha/kernel/fmha_fwd_workgroup_mapping.hpp"
 
 #include <string>
 #include <type_traits>
@@ -56,6 +60,15 @@ struct FmhaFwdPagedKVKernel
     static constexpr bool kSkipMinSeqlenQ   = FmhaPipeline::Problem::kSkipMinSeqlenQ;
     static constexpr bool kIsPagedKV        = FmhaPipeline::Problem::kIsPagedKV;
     static constexpr bool kHasSink          = FmhaPipeline::kHasSink;
+    static constexpr bool kUsesTdmAffineDramPath =
+        detail::uses_tdm_affine_dram_path_v<FmhaPipeline>;
+    static constexpr bool kUsesFixedSegmentedLdsArena =
+        detail::uses_fixed_segmented_lds_arena_v<FmhaPipeline>;
+    // O is staged in the K0 LDS slot and copied out with async LDS-to-global stores when the
+    // O layout allows it (see operator()); other layouts use EpiloguePipeline.
+    static constexpr bool kUseAsyncLdsOStore =
+        kUsesTdmAffineDramPath && kUsesFixedSegmentedLdsArena && sizeof(ODataType) == 2;
+    static constexpr index_t kAsyncOStoreBytes = 16;
 
     using AttentionVariant = ck_tile::remove_cvref_t<typename FmhaPipeline::AttentionVariant>;
     using FmhaMask         = ck_tile::remove_cvref_t<typename FmhaPipeline::FmhaMask>;
@@ -808,6 +821,13 @@ struct FmhaFwdPagedKVKernel
                         ck_tile::integer_divide_ceil(seqlen_q_, FmhaPipeline::kM0) *
                             ck_tile::integer_divide_ceil(hdim_v_, FmhaPipeline::kN1));
         }
+        else if constexpr(kUsesTdmAffineDramPath)
+        {
+            return dim3(nhead_,
+                        ck_tile::integer_divide_ceil(seqlen_q_, FmhaPipeline::kM0) *
+                            ck_tile::integer_divide_ceil(hdim_v_, FmhaPipeline::kN1),
+                        batch_size_);
+        }
         else
         {
             // TODO: this may need tuning
@@ -819,6 +839,57 @@ struct FmhaFwdPagedKVKernel
     }
 
     CK_TILE_DEVICE static constexpr auto GetTileIndex(const Kargs& kargs)
+    {
+        if constexpr(kUsesTdmAffineDramPath)
+            return GetTdmTileIndex(kargs);
+        else
+            return GetGenericTileIndex(kargs);
+    }
+
+    // The TDM path takes the dense qr_tdm_sched launch order (FmhaFwdKernel::GetTileIndex):
+    // head-fastest grid and the shared MapFmhaFwdWorkgroup, which runs the heavy causal Q tiles
+    // of every head first.
+    CK_TILE_DEVICE static auto GetTdmTileIndex(const Kargs& kargs)
+    {
+        bool has_padded_seqlen_k = false;
+        if constexpr(kIsGroupMode)
+            has_padded_seqlen_k = kargs.seqlen_k_ptr != nullptr;
+
+        const FmhaFwdWorkgroupGrid grid{
+            static_cast<index_t>(gridDim.x),
+            static_cast<index_t>(has_padded_seqlen_k ? gridDim.z : gridDim.y),
+            static_cast<index_t>(has_padded_seqlen_k ? gridDim.y : gridDim.z),
+            ck_tile::integer_divide_ceil(kargs.hdim_v, FmhaPipeline::kN1),
+            has_padded_seqlen_k};
+        const FmhaFwdWorkgroup block{
+            static_cast<index_t>(blockIdx.x),
+            static_cast<index_t>(has_padded_seqlen_k ? blockIdx.z : blockIdx.y),
+            static_cast<index_t>(has_padded_seqlen_k ? blockIdx.y : blockIdx.z)};
+
+        FmhaFwdWorkgroupFeatures features{};
+        // The head-stride guard avoids the single-head BSHD false positive.
+        features.is_bhsd = kargs.stride_q == kargs.hdim_q && kargs.nhead_stride_q > kargs.hdim_q;
+        // uniform_lengths is left false, unlike FmhaFwdKernel: key lengths may differ per batch
+        // (seqlen_k_ptr), so the XCD orders stay off.
+        // Square lengths with no right window, as in FmhaFwdKernel::GetTileIndex. It compares
+        // against the max seqlen_k and only picks an order.
+        if constexpr(kHasMask)
+            features.square_causal = kargs.seqlen_q == kargs.seqlen_k &&
+                                     kargs.window_size_right == 0 &&
+                                     (kargs.window_size_left < 0 ||
+                                      kargs.mask_type != GenericAttentionMaskEnum::MASK_GENERIC);
+
+        // FmhaFwdKernel enables head-major on gfx12 (CK_TILE_FMHA_FORCE_HEAD_MAJOR); this path
+        // only runs on gfx125.
+        constexpr bool kEnableHeadMajor = true;
+        constexpr bool kEnableBatchCausal =
+            kHasMask && !kIsGroupMode && detail::uses_batch_local_causal_order_v<FmhaPipeline>;
+        const auto tile = MapFmhaFwdWorkgroup<kHasMask, kEnableHeadMajor, kEnableBatchCausal>(
+            features, grid, block, CK_TILE_XCD_REMAP_NUM_XCDS, kargs.nhead_ratio_qk);
+        return ck_tile::make_tuple(tile.q_tile, tile.v_tile, tile.head, tile.batch);
+    }
+
+    CK_TILE_DEVICE static constexpr auto GetGenericTileIndex(const Kargs& kargs)
     {
         bool has_padded_seqlen_k = false;
 
@@ -897,13 +968,22 @@ struct FmhaFwdPagedKVKernel
 
     CK_TILE_HOST_DEVICE static constexpr ck_tile::index_t GetSmemSize()
     {
-        return ck_tile::max(FmhaPipeline::GetSmemSize(), EpiloguePipeline::GetSmemSize());
+        if constexpr(kUsesFixedSegmentedLdsArena)
+        {
+            using Policy = typename FmhaPipeline::Policy;
+            static_assert(FmhaPipeline::GetSmemSize() == Policy::GetLdsArenaSize());
+            return ck_tile::max(Policy::GetLdsArenaSize(), EpiloguePipeline::GetSmemSize());
+        }
+        else
+        {
+            return ck_tile::max(FmhaPipeline::GetSmemSize(), EpiloguePipeline::GetSmemSize());
+        }
     }
 
     CK_TILE_DEVICE void operator()(Kargs kargs) const
     {
-        // allocate LDS
-        __shared__ char smem_ptr[GetSmemSize()];
+        // allocate LDS; 16-byte aligned for the async O store
+        alignas(16) __shared__ char smem_ptr[GetSmemSize()];
 
         // divide problem
         const auto [i_tile_m, i_tile_n, i_nhead, i_batch] = GetTileIndex(kargs);
@@ -1335,7 +1415,108 @@ struct FmhaFwdPagedKVKernel
         BlockIndices block_indices{i_batch, i_nhead, i_nhead / kargs.nhead_ratio_qk};
 
         auto o_acc_tile = [&]() {
-            if constexpr(kDoFp8StaticQuant)
+            if constexpr(kUsesTdmAffineDramPath)
+            {
+                static_assert(kIsPagedKV,
+                              "qr_pagedkv_tdm_sched is only reachable with paged kv kargs");
+                // The async O store, the expert-scheduling flag rule and kUseDoubleKVLdsBuffer of
+                // the paged problem are set up for this geometry only.
+                static_assert(FmhaPipeline::kQKHeaddim == 128 && FmhaPipeline::kN1 == 128,
+                              "qr_pagedkv_tdm_sched is set up for the D128 / V128 geometry");
+
+                // K/V go through TdmPageTrackers over unpadded per-page views (the TDM box
+                // clamp zero-fills past a view). The pipeline takes no kv_l2p_offset; the
+                // host gate keeps gappy group mode away, and this traps a direct launch
+                // (assert() is compiled out in Release).
+                if constexpr(kIsGroupMode)
+                {
+                    if(kargs.is_gappy)
+                        __builtin_trap();
+                }
+                // A tile must not straddle a page: its rows past the page would be zero-filled
+                // instead of read from the next page. The host gate checks this as well.
+                if(kargs.page_block_size <= 0 || kargs.page_block_size % FmhaPipeline::kN0 != 0)
+                    __builtin_trap();
+                const index_t kv_global_len = kargs.seqlen_k;
+
+                const auto make_k_view = [&](index_t rows) {
+                    return make_naive_tensor_view<address_space_enum::global>(
+                        static_cast<const KDataType*>(nullptr),
+                        make_tuple(rows, kargs.hdim_q),
+                        make_tuple(kargs.stride_k, 1),
+                        number<FmhaPipeline::kAlignmentK>{},
+                        number<1>{});
+                };
+                const auto make_v_view = [&](index_t rows) {
+                    return make_naive_tensor_view<address_space_enum::global>(
+                        static_cast<const VDataType*>(nullptr),
+                        make_tuple(rows, kargs.hdim_v),
+                        make_tuple(kargs.stride_v, 1),
+                        number<FmhaPipeline::kAlignmentV>{},
+                        number<1>{});
+                };
+
+                auto k_dram_window_tdm = make_tile_window(
+                    make_k_view(kargs.page_block_size),
+                    make_tuple(number<FmhaPipeline::kN0>{}, number<FmhaPipeline::kK0>{}),
+                    {0, 0});
+                auto v_dram_window_tdm = make_tile_window(
+                    make_v_view(kargs.page_block_size),
+                    make_tuple(number<FmhaPipeline::kN0>{}, number<FmhaPipeline::kN1>{}),
+                    {0, 0});
+
+                const index_t i_kv_nhead = i_nhead / kargs.nhead_ratio_qk;
+                const int32_t* block_indices_tdm =
+                    kargs.block_table_ptr +
+                    static_cast<long_index_t>(i_batch) * kargs.batch_stride_block_table;
+                const index_t num_pages_tdm =
+                    integer_divide_ceil(kv_global_len, kargs.page_block_size);
+                // No pages: an empty last view, so nothing can be loaded through the tracker.
+                const index_t last_page_rows =
+                    num_pages_tdm == 0
+                        ? 0
+                        : kv_global_len - (num_pages_tdm - 1) * kargs.page_block_size;
+
+                const auto k_page_tracker = make_tdm_page_tracker<const KDataType>(
+                    kargs.k_ptr,
+                    kargs.batch_stride_k,
+                    static_cast<long_index_t>(i_kv_nhead) * kargs.nhead_stride_k,
+                    block_indices_tdm,
+                    num_pages_tdm,
+                    kargs.page_block_size,
+                    make_k_view(kargs.page_block_size),
+                    make_k_view(last_page_rows));
+                const auto v_page_tracker = make_tdm_page_tracker<const VDataType>(
+                    kargs.v_ptr,
+                    kargs.batch_stride_v,
+                    static_cast<long_index_t>(i_kv_nhead) * kargs.nhead_stride_v,
+                    block_indices_tdm,
+                    num_pages_tdm,
+                    kargs.page_block_size,
+                    make_v_view(kargs.page_block_size),
+                    make_v_view(last_page_rows));
+
+                using Policy = typename FmhaPipeline::Policy;
+                static_assert(FmhaPipeline::GetSmemSize() == Policy::GetLdsArenaSize());
+                // smem_ptr is sized to Policy::GetLdsArenaSize() on this path (see
+                // GetSmemSize()) and serves as the fixed segmented arena.
+                return FmhaPipeline{}(q_dram_window,
+                                      k_dram_window_tdm,
+                                      v_dram_window_tdm,
+                                      k_page_tracker,
+                                      v_page_tracker,
+                                      bias_dram_window,
+                                      lse_dram_window,
+                                      mask,
+                                      position_encoding,
+                                      kargs.scale_s,
+                                      sink_value,
+                                      smem_ptr + Policy::GetLdsOffsetK0(),
+                                      smem_ptr + Policy::GetLdsOffsetK1(),
+                                      smem_ptr + Policy::GetLdsOffsetV0(),
+                                      smem_ptr + Policy::GetLdsOffsetV1());
+            }
+            else if constexpr(kDoFp8StaticQuant)
             {
                 return FmhaPipeline{}(q_dram_window,
                                       identity{}, // q_element_func
@@ -1404,6 +1585,34 @@ struct FmhaFwdPagedKVKernel
             make_tile_window(o_dram,
                              make_tuple(number<FmhaPipeline::kM0>{}, number<FmhaPipeline::kN1>{}),
                              {i_m0, i_n1});
+
+        if constexpr(kUseAsyncLdsOStore)
+        {
+            // The async store has no bounds check and uses 32-bit offsets from the tile base:
+            // it needs hdim_v == kN1, a 16-byte aligned tile, rows in whole 16-byte chunks and
+            // a tile span within 4 GiB. Other layouts keep the epilogue. Uniform per workgroup.
+            // Writes what Default2DEpilogue would (cast to ODataType, no scale); mirror any
+            // epilogue change here.
+            constexpr index_t kAsyncOStoreVec = kAsyncOStoreBytes / sizeof(ODataType);
+            ODataType* o_tile_ptr = o_ptr + static_cast<long_index_t>(i_m0) * kargs.stride_o + i_n1;
+            const uint64_t tile_span_bytes = (FmhaPipeline::kM0 - 1) *
+                                                 static_cast<uint64_t>(kargs.stride_o) *
+                                                 sizeof(ODataType) +
+                                             FmhaPipeline::kN1 * sizeof(ODataType);
+            if(kargs.hdim_v == FmhaPipeline::kN1 &&
+               reinterpret_cast<uintptr_t>(o_tile_ptr) % kAsyncOStoreBytes == 0 &&
+               kargs.stride_o >= 0 && kargs.stride_o % kAsyncOStoreVec == 0 &&
+               tile_span_bytes <= (uint64_t{1} << 32))
+            {
+                fmha_tdm_sched_store_o_tile_async_from_lds<FmhaPipeline, kAsyncOStoreBytes>(
+                    smem_ptr + FmhaPipeline::Policy::GetLdsOffsetK0(),
+                    o_tile_ptr,
+                    kargs.stride_o,
+                    kargs.seqlen_q - i_m0,
+                    o_acc_tile);
+                return;
+            }
+        }
 
         EpiloguePipeline{}(o_dram_window, o_acc_tile, nullptr);
     }

@@ -7,17 +7,86 @@
 #include "ck_tile/ops/fmha/block/block_attention_bias_enum.hpp"
 #include "ck_tile/ops/fmha/block/block_attention_quant_scale_enum.hpp"
 #include "ck_tile/ops/fmha/block/block_masking.hpp"
+#include "ck_tile/ops/fmha/pipeline/block_fmha_pipeline_problem.hpp"
 #include "ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_sched_policy.hpp"
 #include "ck_tile/ops/fmha/detail/fmha_tdm_sched_output.hpp"
 #include "ck_tile/ops/fmha/detail/fmha_tdm_sched_executor.hpp"
 #include "ck_tile/ops/fmha/detail/fmha_tdm_sched_softmax.hpp"
 #include "ck_tile/ops/reduce/block/block_reduce.hpp"
+#include "ck_tile/ops/fmha/block/tdm_page_tracker.hpp"
 
 namespace ck_tile {
+
+namespace detail {
+
+// The scheduled pipeline takes two problem types. BlockFmhaFwdPagedKVPipelineProblem has no
+// dropout, quant scale enum or rand-val type; it carries kIsPagedKV and kDoFp8StaticQuant.
+template <typename Problem>
+struct FmhaTdmSchedIsPagedKVProblem : std::false_type
+{
+};
+
+template <typename Q,
+          typename K,
+          typename V,
+          typename Sacc,
+          typename SMPL,
+          typename Bias,
+          typename LSE,
+          typename P,
+          typename Oacc,
+          typename O,
+          typename Shape,
+          bool kIsGroupMode_,
+          typename Variant,
+          typename Mask,
+          typename Traits>
+struct FmhaTdmSchedIsPagedKVProblem<BlockFmhaFwdPagedKVPipelineProblem<Q,
+                                                                       K,
+                                                                       V,
+                                                                       Sacc,
+                                                                       SMPL,
+                                                                       Bias,
+                                                                       LSE,
+                                                                       P,
+                                                                       Oacc,
+                                                                       O,
+                                                                       Shape,
+                                                                       kIsGroupMode_,
+                                                                       Variant,
+                                                                       Mask,
+                                                                       Traits>> : std::true_type
+{
+};
+
+template <typename Problem, bool = FmhaTdmSchedIsPagedKVProblem<Problem>::value>
+struct FmhaTdmSchedProblemView
+{
+    using RandValOutputDataType       = typename Problem::RandValOutputDataType;
+    static constexpr bool kIsPagedKV  = false;
+    static constexpr bool kHasDropout = Problem::kHasDropout;
+    static constexpr bool kIsQuantized =
+        Problem::QScaleEnum != BlockAttentionQuantScaleEnum::NO_SCALE;
+};
+
+template <typename Problem>
+struct FmhaTdmSchedProblemView<Problem, true>
+{
+    using RandValOutputDataType        = uint8_t;
+    static constexpr bool kIsPagedKV   = Problem::kIsPagedKV;
+    static constexpr bool kHasDropout  = false;
+    static constexpr bool kIsQuantized = Problem::kDoFp8StaticQuant;
+};
+
+} // namespace detail
 
 // Hand-scheduled gfx125 TDM pipeline for native 16-bit D64/V64 and D128/D192 x V128.
 // Separate template instantiations keep finite virtual-sink normalization out of
 // the generated no-sink kernel's register allocation.
+// K and V are addressed through trackers with the TdmPageTracker window interface: a
+// TdmContiguousTracker for contiguous K/V, TdmPageTrackers for paged KV. K runs two kN0
+// tiles ahead of the tile being computed and V one, so with paged KV the look-ahead passes
+// the last page; TdmPageTracker saturates there.
 template <typename Problem_,
           typename Policy_        = FmhaTdmSchedPolicyFor<Problem_>,
           bool EnableVirtualSink_ = true>
@@ -28,13 +97,14 @@ struct BlockFmhaPipelineQRKSVSTdmSched
 
     using Problem               = remove_cvref_t<Problem_>;
     using Policy                = remove_cvref_t<Policy_>;
+    using ProblemView           = detail::FmhaTdmSchedProblemView<Problem>;
     using QDataType             = remove_cvref_t<typename Problem::QDataType>;
     using KDataType             = remove_cvref_t<typename Problem::KDataType>;
     using VDataType             = remove_cvref_t<typename Problem::VDataType>;
     using SaccDataType          = remove_cvref_t<typename Problem::SaccDataType>;
     using SMPLComputeDataType   = remove_cvref_t<typename Problem::SMPLComputeDataType>;
     using BiasDataType          = remove_cvref_t<typename Problem::BiasDataType>;
-    using RandValOutputDataType = remove_cvref_t<typename Problem::RandValOutputDataType>;
+    using RandValOutputDataType = typename ProblemView::RandValOutputDataType;
     using LSEDataType           = remove_cvref_t<typename Problem::LSEDataType>;
     using PDataType             = remove_cvref_t<typename Problem::PDataType>;
     using OaccDataType          = remove_cvref_t<typename Problem::OaccDataType>;
@@ -71,13 +141,13 @@ struct BlockFmhaPipelineQRKSVSTdmSched
     static constexpr bool kPadHeadDimQ       = Problem::kPadHeadDimQ;
     static constexpr bool kPadHeadDimV       = Problem::kPadHeadDimV;
     static constexpr bool kHasLogitsSoftCap  = Problem::kHasLogitsSoftCap;
-    static constexpr bool kHasDropout        = Problem::kHasDropout;
+    static constexpr bool kHasDropout        = ProblemView::kHasDropout;
     static constexpr auto BiasEnum           = Problem::BiasEnum;
     static constexpr bool kStoreLSE          = Problem::kStoreLSE;
     static constexpr bool kHasUnevenSplits   = true;
     static constexpr bool kHasSink           = Problem::kHasSink;
     static constexpr bool kEnableVirtualSink = EnableVirtualSink_;
-    static constexpr auto QScaleEnum         = Problem::QScaleEnum;
+    static constexpr bool kIsPagedKV         = ProblemView::kIsPagedKV;
 
     static_assert(CK_TILE_FMHA_FWD_FAST_EXP2,
                   "qr_tdm_sched: every softmax site calls exp2, so log2(e) must be folded into "
@@ -86,7 +156,9 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                   "qr_tdm_sched does not implement attention bias");
     static_assert(!kHasLogitsSoftCap, "qr_tdm_sched does not implement logits soft cap");
     static_assert(!kHasDropout, "qr_tdm_sched does not support dropout");
-    static_assert(QScaleEnum == BlockAttentionQuantScaleEnum::NO_SCALE,
+    static_assert(!(kIsPagedKV && kHasSink),
+                  "qr_tdm_sched has no tested attention sink path for paged KV");
+    static_assert(!ProblemView::kIsQuantized,
                   "qr_tdm_sched does not implement quantized attention yet");
 
     // last dimension vector length used to create tensor view(and decide buffer_load vector length)
@@ -108,7 +180,7 @@ struct BlockFmhaPipelineQRKSVSTdmSched
     using Geometry = typename Policy::Geometry;
     static_assert(Geometry::kM == kM0 && Geometry::kN == kN0 && Geometry::kDv == kN1);
 
-    static constexpr const char* name = "qr_tdm_sched";
+    static constexpr const char* name = kIsPagedKV ? "qr_pagedkv_tdm_sched" : "qr_tdm_sched";
 
     static constexpr bool kUsesUntransposedVKernelPath = true;
     static constexpr bool kUsesTdmAffineDramPath       = true;
@@ -212,6 +284,8 @@ struct BlockFmhaPipelineQRKSVSTdmSched
     template <typename QDramBlockWindowTmp,
               typename KDramBlockWindowTmp,
               typename VDramBlockWindowTmp,
+              typename KTracker,
+              typename VTracker,
               typename BiasDramBlockWindowTmp,
               typename LSEaccDramBlockWindowTmp,
               typename PositionEncoding>
@@ -219,6 +293,8 @@ struct BlockFmhaPipelineQRKSVSTdmSched
     run(const QDramBlockWindowTmp& __restrict__ q_dram_block_window_tmp,       // M0*K0 tile
         const KDramBlockWindowTmp& __restrict__ k_dram_block_window_tmp,       // N0*K0 tile
         const VDramBlockWindowTmp& __restrict__ v_dram_block_window_tmp,       // N1*K1 tile
+        const KTracker& k_tracker,                                             // K pages
+        const VTracker& v_tracker,                                             // V pages
         const BiasDramBlockWindowTmp& __restrict__ bias_dram_block_window_tmp, // M0*N0 tile
         LSEaccDramBlockWindowTmp& __restrict__ lse_acc_dram_window_tmp,        // M0*1 tile
         FmhaMask mask,
@@ -242,10 +318,14 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                           kSubQKHeaddim == QDramBlockWindowTmp{}.get_window_lengths()[I1] &&
                           kN0 == KDramBlockWindowTmp{}.get_window_lengths()[I0] &&
                           kK0 == KDramBlockWindowTmp{}.get_window_lengths()[I1] &&
-                          kN1 == VDramBlockWindowTmp{}.get_window_lengths()[I0] &&
-                          kK1 == VDramBlockWindowTmp{}.get_window_lengths()[I1] &&
                           kM0 == BiasDramBlockWindowTmp{}.get_window_lengths()[I0] &&
                           kN0 == BiasDramBlockWindowTmp{}.get_window_lengths()[I1],
+                      "wrong!");
+        // Contiguous V windows are N1*K1; paged ones are per-page views of untransposed
+        // row-major V, seqlen_k rows by hdim_v.
+        static_assert((kIsPagedKV ? kN0 : kN1) == VDramBlockWindowTmp{}.get_window_lengths()[I0] &&
+                          (kIsPagedKV ? kN1 : kK1) ==
+                              VDramBlockWindowTmp{}.get_window_lengths()[I1],
                       "wrong!");
         // Block GEMM
         constexpr auto gemm_0 = Policy::template GetQKBlockGemm<Problem>();
@@ -407,10 +487,13 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                              {bias_origin.at(number<0>{}), kv_load_start},
                              gemm_0.MakeCBlockTile().get_tile_distribution());
 
+        // The page each window is on; a contiguous tracker has one page and no index state.
+        auto i_page_block_k = k_tracker.get_block_index({kv_load_start, 0});
         auto k_dram_window =
-            make_tile_window(k_dram_block_window_tmp,
-                             {kv_load_start, 0},
-                             Policy::template MakeKDramTileDistribution<Problem, true>());
+            k_tracker.make_page_window(i_page_block_k,
+                                       k_dram_block_window_tmp.get_window_lengths(),
+                                       {kv_load_start, 0},
+                                       Policy::template MakeKDramTileDistribution<Problem, true>());
 
         auto k_lds_write_view = make_tensor_view<address_space_enum::lds>(
             static_cast<KDataType* __restrict__>(smem_ptrk0),
@@ -426,10 +509,12 @@ struct BlockFmhaPipelineQRKSVSTdmSched
             {0, 0});
 
         // V tile in LDS (sink-aware start)
+        auto i_page_block_v = v_tracker.get_block_index({kv_load_start, 0});
         auto v_dram_window =
-            make_tile_window(v_dram_block_window_tmp,
-                             {kv_load_start, 0},
-                             Policy::template MakeVDramTileDistribution<Problem>());
+            v_tracker.make_page_window(i_page_block_v,
+                                       v_dram_block_window_tmp.get_window_lengths(),
+                                       {kv_load_start, 0},
+                                       Policy::template MakeVDramTileDistribution<Problem>());
 
         auto v_lds_write_view = make_tensor_view<address_space_enum::lds>(
             reinterpret_cast<VDataType* __restrict__>(static_cast<char*>(smem_ptrv0)),
@@ -518,12 +603,13 @@ struct BlockFmhaPipelineQRKSVSTdmSched
             load_tile_tdm(tdm_config_k, k_lds_write_window, k_dram_window);
             load_tile_tdm(tdm_config_v, v_lds_write_window, v_dram_window);
         }
-        move_tile_window(k_dram_window, {kN0, 0});
+        i_page_block_k = k_tracker.move_tile_window(i_page_block_k, k_dram_window, {kN0, 0});
         // K1 is consumed at iteration 1. A one-tile prefix must jump before K1 loads.
         if constexpr(kHasSink)
         {
             if(num_sink_loop == 1 && num_total_loop > 1)
-                move_tile_window(k_dram_window, {physical_seqlen_k_start - sink_seq_end, 0});
+                i_page_block_k = k_tracker.move_tile_window(
+                    i_page_block_k, k_dram_window, {physical_seqlen_k_start - sink_seq_end, 0});
         }
         k_lds_write_window.set_bottom_tensor_view_data_ptr(
             static_cast<KDataType* __restrict__>(smem_ptrk1));
@@ -686,10 +772,13 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                 if constexpr(kHasSink)
                 {
                     if(i_total_loops == num_sink_loop - 1 && i_total_loops + 1 < num_total_loop)
-                        move_tile_window(v_dram_window,
-                                         {physical_seqlen_k_start - sink_seq_end, 0});
+                        i_page_block_v =
+                            v_tracker.move_tile_window(i_page_block_v,
+                                                       v_dram_window,
+                                                       {physical_seqlen_k_start - sink_seq_end, 0});
                 }
-                move_tile_window(v_dram_window, {kN0, 0});
+                i_page_block_v =
+                    v_tracker.move_tile_window(i_page_block_v, v_dram_window, {kN0, 0});
                 v_lds_write_window.set_bottom_tensor_view_data_ptr(v_lds_write_ptr);
                 if constexpr(kRematerializeVStride)
                 {
@@ -807,7 +896,13 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                     if constexpr(kUseCountdownLoop)
                     {
                         // V's window already points one prefetched tile ahead.
-                        return make_tuple(v_dram_window.get_window_origin().at(I0) - kN0, 0);
+                        return make_tuple(
+                            v_tracker
+                                    .to_global_window_origin(i_page_block_v,
+                                                             v_dram_window.get_window_origin())
+                                    .at(I0) -
+                                kN0,
+                            0);
                     }
                     const bool in_sink_phase = (num_sink_loop > i_total_loops);
                     if(in_sink_phase)
@@ -990,10 +1085,13 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                 if constexpr(kHasSink)
                 {
                     if(i_total_loops == num_sink_loop - 2 && i_total_loops + 2 < num_total_loop)
-                        move_tile_window(k_dram_window,
-                                         {physical_seqlen_k_start - sink_seq_end, 0});
+                        i_page_block_k =
+                            k_tracker.move_tile_window(i_page_block_k,
+                                                       k_dram_window,
+                                                       {physical_seqlen_k_start - sink_seq_end, 0});
                 }
-                move_tile_window(k_dram_window, {kN0, 0});
+                i_page_block_k =
+                    k_tracker.move_tile_window(i_page_block_k, k_dram_window, {kN0, 0});
                 k_lds_write_window.set_bottom_tensor_view_data_ptr(k_lds_write_ptr);
                 load_tile_tdm(tdm_config_k, k_lds_write_window, k_dram_window);
             };
@@ -1150,6 +1248,7 @@ struct BlockFmhaPipelineQRKSVSTdmSched
         return output;
     }
 
+    // Contiguous K/V.
     template <typename QDramBlockWindowTmp,
               typename KDramBlockWindowTmp,
               typename VDramBlockWindowTmp,
@@ -1170,9 +1269,57 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                                         void* smem_ptrv0,
                                         void* smem_ptrv1) const
     {
+        static_assert(!kIsPagedKV, "paged KV needs the overload that takes page trackers");
         return run(q_dram_block_window_tmp,
                    k_dram_block_window_tmp,
                    v_dram_block_window_tmp,
+                   make_tdm_contiguous_tracker(k_dram_block_window_tmp),
+                   make_tdm_contiguous_tracker(v_dram_block_window_tmp),
+                   bias_dram_block_window_tmp,
+                   lse_acc_dram_window_tmp,
+                   mask,
+                   position_encoding,
+                   scale_s,
+                   smem_ptrk0,
+                   smem_ptrk1,
+                   smem_ptrv0,
+                   smem_ptrv1,
+                   sink_v);
+    }
+
+    // Paged K/V: the windows give the tile lengths and the trackers the page views.
+    // page_block_size must be a multiple of kN0 (a tile must not straddle a page), and the
+    // sequence must start at row 0 of its first page (no kv_l2p_offset).
+    template <typename QDramBlockWindowTmp,
+              typename KDramBlockWindowTmp,
+              typename VDramBlockWindowTmp,
+              typename KPageTracker,
+              typename VPageTracker,
+              typename BiasDramBlockWindowTmp,
+              typename LSEaccDramBlockWindowTmp,
+              typename PositionEncoding>
+    CK_TILE_HOST_DEVICE auto operator()(const QDramBlockWindowTmp& q_dram_block_window_tmp,
+                                        const KDramBlockWindowTmp& k_dram_block_window_tmp,
+                                        const VDramBlockWindowTmp& v_dram_block_window_tmp,
+                                        const KPageTracker& k_page_tracker,
+                                        const VPageTracker& v_page_tracker,
+                                        const BiasDramBlockWindowTmp& bias_dram_block_window_tmp,
+                                        LSEaccDramBlockWindowTmp& lse_acc_dram_window_tmp,
+                                        FmhaMask mask,
+                                        PositionEncoding position_encoding,
+                                        float scale_s,
+                                        float sink_v,
+                                        void* smem_ptrk0,
+                                        void* smem_ptrk1,
+                                        void* smem_ptrv0,
+                                        void* smem_ptrv1) const
+    {
+        static_assert(kIsPagedKV, "page trackers need a paged-KV problem");
+        return run(q_dram_block_window_tmp,
+                   k_dram_block_window_tmp,
+                   v_dram_block_window_tmp,
+                   k_page_tracker,
+                   v_page_tracker,
                    bias_dram_block_window_tmp,
                    lse_acc_dram_window_tmp,
                    mask,

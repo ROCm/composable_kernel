@@ -4,6 +4,7 @@
 #pragma once
 
 #include "ck_tile/core.hpp"
+#include "ck_tile/ops/common/tensor_layout.hpp"
 #include "ck_tile/ops/fmha/block/block_attention_kvcache_layout_enum.hpp"
 #include "ck_tile/ops/fmha/block/block_rotary_embedding.hpp"
 #include "ck_tile/ops/fmha/pipeline/tile_fmha_traits.hpp"
@@ -247,6 +248,11 @@ struct BlockFmhaFwdPagedKVPipelineProblem
     static constexpr bool kIsPagedKV        = Traits::kIsPagedKV;
     static constexpr index_t kBlockPerCu    = Traits::kBlockPerCu;
     static constexpr bool kHasSink          = Traits::kHasSink;
+
+    // Read by the shared qr_tdm policy. The paged-KV qr_tdm_sched pipeline only
+    // runs kQKHeaddim == 128, where this flag does not change the LDS padding
+    // gate, so it is fixed to false.
+    static constexpr bool kUseDoubleKVLdsBuffer = false;
 };
 
 template <typename QDataType_,

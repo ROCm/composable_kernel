@@ -1874,6 +1874,18 @@ ck_tile::index_t fmha_fwd_block_scale_size_kv(const std::string& data_type,
                                               ck_tile::index_t hdim_q,
                                               ck_tile::index_t hdim_v);
 
+// qr_pagedkv_tdm_sched loads each kN0 tile from a single page's view, so a tile
+// must not straddle two pages: the rows past the page would be zero-filled instead
+// of read from the next page. It takes no kv_l2p_offset either, so gappy group mode
+// (is_gappy; pass false in batch mode, where the flag has no meaning) is declined.
+// Anything declined falls back to the generic paged pipeline.
+inline bool fmha_fwd_pagedkv_tdm_sched_applicable(ck_tile::index_t page_block_size,
+                                                  bool is_gappy,
+                                                  ck_tile::index_t kN0)
+{
+    return 0 < page_block_size && (page_block_size % kN0) == 0 && !is_gappy;
+}
+
 struct fmha_fwd_pagedkv_traits
 {
     int hdim_q;

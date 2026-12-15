@@ -47,6 +47,19 @@ inline constexpr bool uses_tdm_affine_dram_path_v = []() {
         return Fallback<T>::value;
 }();
 
+// kUsesFixedSegmentedLdsArena: the pipeline takes its K0/K1/V0/V1 LDS buffers as fixed
+// segments of one arena sized by its policy.
+template <typename T>
+using has_fixed_segmented_lds_arena = decltype(T::kUsesFixedSegmentedLdsArena);
+
+template <typename T>
+inline constexpr bool uses_fixed_segmented_lds_arena_v = []() {
+    if constexpr(is_detected<has_fixed_segmented_lds_arena, T>::value)
+        return static_cast<bool>(T::kUsesFixedSegmentedLdsArena);
+    else
+        return false;
+}();
+
 // Opt-in marker for pipelines that use batch-local causal workgroup order
 // (Path::BatchCausal). Subclasses that change Pipeline::name (e.g. qr_tdm_pingpong)
 // fail closed unless they declare kUsesBatchLocalCausalOrder = true.
