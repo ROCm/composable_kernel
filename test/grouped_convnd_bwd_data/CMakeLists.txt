@@ -81,3 +81,5 @@ if (CK_USE_XDL OR CK_USE_WMMA)
         target_link_device_conv_libraries_if_exist(test_grouped_convnd_bwd_data_interface PRIVATE utility device_conv_operations)
     endif()
 endif()
+
+add_gtest_executable(test_grouped_convnd_bwd_data_coverage test_grouped_convnd_bwd_data_coverage.cpp)

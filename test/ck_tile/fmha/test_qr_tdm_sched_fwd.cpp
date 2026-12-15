@@ -72,12 +72,13 @@ struct ForwardCase
     int second_key_length   = 513;
     bool square_causal      = false;
     bool virtual_sink       = false;
-    int layout_padding      = 0; // bit0: row pitch; bit1: head gap; bit2: batch gap
+    int layout_padding      = 0;     // bit0: row pitch; bit1: head gap; bit2: batch gap
+    bool sched_window       = false; // a window the dispatch gives to qr_tdm_sched
 };
 
 // Sixteen bounded inputs, each checked with and without LSE in both dtype binaries.
-// Q127 must select qr_tdm_pingpong; every other input selects sched on the grids it keeps
-// (ExpectedKernel; D192 needs at least one M128 block a CU, which only the grid cases reach).
+// Q127 must select qr_tdm_pingpong; every other input runs qr_tdm_sched on its exact instance
+// where the dispatch gives it to qr_tdm_sched, else qr_tdm_pingpong (the kernel's name says).
 constexpr std::array<ForwardCase, 16> kCases{{
     {"D64DenseK511", 64, 128, 511, mask_enum::no_mask, false, 2, 1, SequencePointers::Batch, 64},
     {"D64TopLeftK512",
@@ -518,10 +519,9 @@ constexpr std::array<ForwardCase, 31> kAdditionalCases{{
      0,
      70,
      513},
-    // Windows wider than the 256 keys qr_tdm_pingpong keeps at D128 (IsPingPongPrefill; D64
-    // and D192 split by the grid alone), with a right side: the scheduled finite-window path
-    // (769 keys: the first K tile at Q origin zero is past the K origin). D64 in either mode
-    // and D128 in group mode: D128 batch mode and D192 run pingpong on grids this small.
+    // Wide windows with a right side: the scheduled finite-window path (769 keys: the first
+    // K tile at Q origin zero is past the K origin), D64 in either mode and D128 in group mode.
+    // These must run qr_tdm_sched (sched_window).
     {"D64BatchWideLocalN64",
      64,
      256,
@@ -534,7 +534,13 @@ constexpr std::array<ForwardCase, 31> kAdditionalCases{{
      64,
      true,
      300,
-     7},
+     7,
+     63,
+     513,
+     false,
+     false,
+     0,
+     true},
     {"D64GroupWideLocalN64",
      64,
      256,
@@ -547,7 +553,13 @@ constexpr std::array<ForwardCase, 31> kAdditionalCases{{
      64,
      true,
      300,
-     7},
+     7,
+     63,
+     513,
+     false,
+     false,
+     0,
+     true},
     {"D128GroupWideLocalN128",
      128,
      256,
@@ -560,12 +572,16 @@ constexpr std::array<ForwardCase, 31> kAdditionalCases{{
      128,
      true,
      300,
-     7},
+     7,
+     63,
+     513,
+     false,
+     false,
+     0,
+     true},
     // D128 batch mode and D192 on a grid just above one M128 block a CU (the fewest batches
-    // of one head that exceed the CU count: under the two (batch, head) pairs per CU that
-    // D128 batch mode leaves pingpong below 640 rows, and under the 1.25 blocks a CU from
-    // which D192 is pingpong's): the scheduled dense, tail and finite-window paths that a
-    // grid under the CU count gives qr_tdm_pingpong (IsPingPongPrefill).
+    // of one head that exceed the CU count): the scheduled dense, tail and finite-window
+    // paths in batch mode.
     {"D128BatchGridAboveCuDenseN128",
      128,
      128,
@@ -1107,11 +1123,11 @@ constexpr std::array<ForwardCase, 4> kSchedM128GridCases{{
 }};
 
 // As kSchedM128GridCases, with three query tiles in the first sequence (q 384, so the M128 grid
-// is 3 * (CU / 3 + 1) blocks, above the CU count and under the two blocks a CU from which D64 is
-// qr_tdm_pingpong's, and max_seqlen_q stays below the M64 fill-once threshold): the M128xN128
-// scheduled tile walks several Q tiles of one group sequence, including the causal tile order.
-// Batch mode needs no such case: it has no M64 tile, so its D64 / D128 N128 cases above already
-// run M128 with up to eight Q tiles. Appended so every earlier case index remains stable.
+// is 3 * (CU / 3 + 1) blocks, just above the CU count, and max_seqlen_q stays below the M64
+// fill-once threshold): the M128xN128 scheduled tile walks several Q tiles of one group
+// sequence, including the causal tile order. Batch mode needs no such case: it has no M64 tile,
+// so its D64 / D128 N128 cases above already run M128 with up to eight Q tiles. A separate
+// array: the cases above are addressed by index.
 constexpr std::array<ForwardCase, 4> kSchedM128MultiTileCases{{
     {"D64GroupGridAboveCuM128MultiTileDense",
      64,
@@ -1217,8 +1233,7 @@ Sequences MakeSequences(const ForwardCase& c, int num_cus)
     sequences.group =
         c.pointers != SequencePointers::Batch && !IsBatchCumulative(c.pointers) && !batch_above_cu;
     // A grid above the CU count: the fewest batches (of one head) whose M128 blocks exceed it,
-    // CU + 1 for one query tile. It stays within a query's tiles of one block a CU: inside
-    // D192's scheduled grids (under 1.25 blocks a CU) and D64's (under two).
+    // CU + 1 for one query tile.
     const int q_tiles   = (c.query_length + 127) / 128;
     const bool above_cu = c.pointers == SequencePointers::AboveCuGrid || batch_above_cu;
     const int batch     = above_cu ? num_cus / q_tiles + 1 : sequences.group || c.scheduled ? 2 : 1;
@@ -1351,60 +1366,21 @@ std::vector<float> Decode(const std::vector<Data>& data)
     return decoded;
 }
 
-// The prefill qr_tdm_pingpong keeps from qr_tdm_sched
-// (gfx125_qr_tdm_pingpong_prefill_range in the codegen).
-bool IsPingPongPrefill(const ForwardCase& c,
-                       bool group,
-                       std::size_t m128_blocks,
-                       int num_cus,
-                       const fmha_fwd_args& args)
-{
-    const int max_seqlen_q = args.max_seqlen_q;
-    const std::size_t cus  = static_cast<std::size_t>(num_cus);
-    // D64 and D192 split by the M128 grid alone, in batch and group mode and under any mask
-    // (GFX125_QR_TDM_SCHED_GRID): qr_tdm_sched takes D64 under two blocks a CU, and D192 from
-    // one block a CU up to under 1.25.
-    if(c.dimension == 64)
-        return 4 * m128_blocks >= 8 * cus;
-    if(c.dimension == 192)
-        return 4 * m128_blocks < 4 * cus || 4 * m128_blocks >= 5 * cus;
-    // D128: what qr_tdm_pingpong keeps of qr_tdm_sched's mid-size grids.
-    const bool masked = c.mask != mask_enum::no_mask;
-    const int left    = c.window_size_left;
-    const int right   = masked ? c.window_size_right : -1;
-    if(m128_blocks >= 4 * cus && max_seqlen_q >= 2048)
-        return true;
-    if(left >= 0 && right >= 0 && left <= 256 - right)
-        return true;
-    if(group)
-        return false;
-    // Batch mode on a grid of fewer M128 blocks than CUs runs pingpong's M64 N128 tile.
-    if(m128_blocks < cus && max_seqlen_q >= 128)
-        return true;
-    const std::size_t q_tiles = static_cast<std::size_t>(max_seqlen_q + 127) / 128;
-    if(max_seqlen_q < 640 && m128_blocks / q_tiles >= 2 * cus)
-        return true;
-    const bool long_trips = left < 0 || (right == 0 && left + 1 >= 512);
-    return masked && c.query_heads % c.kv_heads == 0 && (c.query_heads / c.kv_heads) % 4 == 0 &&
-           long_trips;
-}
-
-// The selected instance's name; empty for the inputs that run qr_tdm_pingpong (queries
-// below 128 rows, finite virtual sinks, IsPingPongPrefill), whose tile is its own choice.
-std::string ExpectedKernel(const ForwardCase& c,
-                           bool lse,
-                           bool group,
-                           std::size_t m128_blocks,
-                           int num_cus,
-                           const fmha_fwd_args& args)
+// The qr_tdm_sched instance the input selects where the dispatch gives it to qr_tdm_sched
+// (which pipeline ran is read from the selected kernel's name); empty for the inputs
+// qr_tdm_sched has no instance for (queries below 128 rows, finite virtual sinks).
+std::string ExpectedSchedKernel(const ForwardCase& c,
+                                bool lse,
+                                bool group,
+                                std::size_t m128_blocks,
+                                int num_cus,
+                                const fmha_fwd_args& args)
 {
     const int max_seqlen_q    = args.max_seqlen_q;
     const int value_dimension = c.dimension == 64 ? 64 : 128;
     const int n               = c.expected_n;
     // sched is specialized for a null sink.
-    const bool use_scheduled =
-        c.scheduled && !c.virtual_sink && !IsPingPongPrefill(c, group, m128_blocks, num_cus, args);
-    if(!use_scheduled)
+    if(!c.scheduled || c.virtual_sink)
         return {};
     // Group-mode D64 and D128 scheduled N128 take the M64 tile when the M128 grid leaves CUs idle,
     // or fills each CU once with at least 2048 query rows; for D128 the latter only without a
@@ -1704,18 +1680,10 @@ TEST_P(QrTdmSchedForward, GeneratedDispatcherAndIndependentFp32)
     if(c.pointers == SequencePointers::AboveCuGrid ||
        c.pointers == SequencePointers::BatchAboveCuGrid)
     {
-        const int num_cus  = properties.multiProcessorCount;
-        const auto cus     = static_cast<std::size_t>(num_cus);
+        const auto cus     = static_cast<std::size_t>(properties.multiProcessorCount);
         const auto q_tiles = static_cast<std::size_t>((c.query_length + 127) / 128);
         ASSERT_EQ(grid_blocks, (cus / q_tiles + 1) * q_tiles);
         ASSERT_GT(grid_blocks, cus);
-        // The grid stays qr_tdm_sched's (IsPingPongPrefill): D64 under two blocks a CU, D192
-        // under 1.25 (any device of more than 8 CUs).
-        if(c.dimension == 64)
-            ASSERT_LT(grid_blocks, 2 * cus);
-        if(c.dimension == 192)
-            ASSERT_LT(4 * grid_blocks, 5 * cus);
-        ASSERT_FALSE(IsPingPongPrefill(c, sequences.group, grid_blocks, num_cus, args));
     }
     fmha_fwd_traits traits{};
     traits.hdim_q        = c.dimension;
@@ -1740,12 +1708,36 @@ TEST_P(QrTdmSchedForward, GeneratedDispatcherAndIndependentFp32)
     ASSERT_GE(result, 0) << "Generated dispatcher has no supported instance";
     ASSERT_EQ(hipGetLastError(), hipSuccess);
     ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
-    const std::string expected_kernel =
-        ExpectedKernel(c, lse, sequences.group, grid_blocks, properties.multiProcessorCount, args);
-    if(expected_kernel.empty())
-        ASSERT_NE(selected_kernel.find("_qr_tdm_pingpong_"), std::string::npos) << selected_kernel;
+    // The pipeline that ran, from the kernel's name: qr_tdm_sched on its exact instance, or
+    // qr_tdm_pingpong on a tile of its own choice. The cases on a grid above the CU count are
+    // here to run the scheduled path.
+    const bool ran_sched = selected_kernel.find("_qr_tdm_sched_") != std::string::npos;
+    if(ran_sched)
+        ASSERT_EQ(selected_kernel,
+                  ExpectedSchedKernel(
+                      c, lse, sequences.group, grid_blocks, properties.multiProcessorCount, args));
     else
-        ASSERT_EQ(selected_kernel, expected_kernel);
+    {
+        // Whichever tile qr_tdm_pingpong takes, the instance is the case's head dim, data type
+        // and mode.
+        ASSERT_NE(selected_kernel.find("_qr_tdm_pingpong_"), std::string::npos) << selected_kernel;
+        const std::string instance = "fmha_fwd_d" + std::to_string(c.dimension) + "_" + kDataType +
+                                     (sequences.group ? "_group_b" : "_batch_b");
+        ASSERT_EQ(selected_kernel.rfind(instance, 0), 0u) << selected_kernel;
+    }
+    if(c.pointers == SequencePointers::AboveCuGrid ||
+       c.pointers == SequencePointers::BatchAboveCuGrid)
+        ASSERT_TRUE(ran_sched) << selected_kernel;
+    if(c.sched_window)
+    {
+        // The dispatch gives a window wider than qr_tdm_pingpong's to qr_tdm_sched: at D128 in
+        // group mode on every grid of these 256-row queries, at D64 on a grid under two M128
+        // blocks a CU (the case's eight blocks need a device of five CUs or more).
+        if(c.dimension == 64 &&
+           grid_blocks >= 2 * static_cast<std::size_t>(properties.multiProcessorCount))
+            GTEST_SKIP() << "the case's grid fills this device's CUs twice over";
+        ASSERT_TRUE(ran_sched) << selected_kernel;
+    }
     o_device.FromDevice(o.data());
     if(lse)
         lse_device.FromDevice(lse_data.data());

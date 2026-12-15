@@ -755,23 +755,27 @@ def test_varlen_window_bounds_with_different_lengths(window, extra_max):
 @pytest.mark.parametrize("d", [64, 128])
 @pytest.mark.parametrize(
     "lengths",
-    ["equal", "near_equal", "uneven", "uneven_queries"],
+    ["equal", "near_equal", "inside_bound", "outside_bound", "uneven", "uneven_queries"],
 )
-def test_fmha_varlen_lengths_for_xcd_locality(lengths, d):
-    """Batches of (about) equal lengths take the XCD-local workgroup order
-    (fmha_fwd_args::uniform_seqlens), uneven ones the round-robin: the same results
-    either way."""
+def test_fmha_varlen_equal_and_uneven_lengths(lengths, d):
+    """Batches of equal, nearly equal and uneven query and key lengths give each batch's
+    reference result. The length mix decides whether the call sets
+    fmha_fwd_args::uniform_seqlens (the longest length within 1/8 of the mean; the two
+    bound cases have the longest key length on either side of the bound: 8 * longest * 96 <=
+    9 * (95 * 800 + longest) holds up to 901); the test checks the results on both sides
+    of that hint, not the workgroup order the hint selects, which it cannot observe."""
     device, dtype = "cuda", torch.bfloat16
     torch.random.manual_seed(0)
     batch, nheads = 96, 2
-    gen = torch.Generator().manual_seed(1)
 
     def rand_lens(lo, hi):
-        return torch.randint(lo, hi, (batch,), generator=gen).tolist()
+        return torch.randint(lo, hi, (batch,)).tolist()
 
     q_lens, k_lens = {
         "equal": ([128] * batch, [772] * batch),
         "near_equal": ([128] * batch, [192 + (i % 2) for i in range(batch)]),
+        "inside_bound": ([128] * batch, [800] * (batch - 1) + [901]),
+        "outside_bound": ([128] * batch, [800] * (batch - 1) + [902]),
         "uneven": ([128] * batch, rand_lens(1, 2000)),
         "uneven_queries": (rand_lens(1, 300), rand_lens(1, 900)),
     }[lengths]

@@ -8,42 +8,6 @@
 
 namespace ck_tile {
 
-namespace detail {
-// A block gemm policy's kKeepBFragments (0 where it has none).
-template <typename Policy, typename = void>
-struct block_gemm_keep_b_fragments : std::integral_constant<index_t, 0>
-{
-};
-template <typename Policy>
-struct block_gemm_keep_b_fragments<Policy, std::void_t<decltype(Policy::kKeepBFragments)>>
-    : std::integral_constant<index_t, Policy::kKeepBFragments>
-{
-};
-template <typename Policy>
-inline constexpr index_t block_gemm_keep_b_fragments_v = block_gemm_keep_b_fragments<Policy>::value;
-
-// optional policy layouts of BlockGemmARegBRegCRegV2 (BlockGemmARegBRegCRegV2CustomPolicy)
-template <typename Policy, typename = void>
-struct block_gemm_v2_k_warps
-{
-    static constexpr index_t value = 1;
-};
-template <typename Policy>
-struct block_gemm_v2_k_warps<Policy, std::void_t<decltype(Policy::kKWarps)>>
-{
-    static constexpr index_t value = Policy::kKWarps;
-};
-template <typename Policy, typename = void>
-struct block_gemm_v2_n_warp_major : bool_constant<false>
-{
-};
-template <typename Policy>
-struct block_gemm_v2_n_warp_major<Policy, std::void_t<decltype(Policy::kNWarpMajor)>>
-    : bool_constant<Policy::kNWarpMajor>
-{
-};
-} // namespace detail
-
 // This BlockGemm enhanced the control over inst issue order
 // A is block distributed tensor
 // B is block distributed tensor
@@ -71,23 +35,28 @@ struct BlockGemmARegBRegCRegV2
         static constexpr auto config = Policy::template GetWarpGemmMWarpNWarp<Problem>();
         using WarpGemm               = remove_cvref_t<decltype(config.template at<0>())>;
 
-        static constexpr index_t MWarp        = config.template at<1>();
-        static constexpr index_t NWarp        = config.template at<2>();
-        static constexpr index_t KWarp        = detail::block_gemm_v2_k_warps<Policy>::value;
-        static constexpr bool kNWarpMajor     = detail::block_gemm_v2_n_warp_major<Policy>::value;
+        static constexpr index_t MWarp = config.template at<1>();
+        static constexpr index_t NWarp = config.template at<2>();
+        // Warps on K and N-major warps are the policy's choice (the general layouts); a
+        // policy without warps on K has the whole K on every warp.
+        static_assert(Policy::kWarpsOnK || Policy::kKWarps == 1,
+                      "warps on K need the policy's kWarpsOnK");
+        static constexpr index_t KWarp        = Policy::kKWarps;
+        static constexpr bool kNWarpMajor     = Policy::kNWarpMajor;
         static constexpr index_t MIterPerWarp = MPerBlock / (MWarp * WarpGemm::kM);
         static constexpr index_t NIterPerWarp = NPerBlock / (NWarp * WarpGemm::kN);
         static constexpr index_t KIterPerWarp = KPerBlock / (KWarp * WarpGemm::kK);
-        // the block's warps past MWarp * NWarp * KWarp repeat the gemm (replicas, outermost).
-        // A device translation unit's host pass takes the host's warp size, which need not
-        // give the block as many warps (wave32 targets): it has no replicas, and only the
-        // device pass checks the count.
+        // In the general layouts the block's warps past MWarp * NWarp * KWarp repeat the gemm
+        // (replicas, outermost). The warp size is that of the target the build configures
+        // (CK_TILE_GPU_TARGET_IDS), which the host pass of a translation unit reads too; the
+        // general layouts need a build that configures one.
+        static constexpr bool kGeneralWarps = Policy::kWarpsOnK || kNWarpMajor;
+        static constexpr index_t kWarpSize =
+            static_cast<index_t>(core::arch::getCMakeCompilerTarget().WAVE_SIZE_ID);
         static constexpr index_t RWarp =
-            max(index_t{1}, kBlockSize / get_warp_size() / (MWarp * NWarp * KWarp));
-#if defined(__HIP_DEVICE_COMPILE__)
-        static_assert(RWarp * MWarp * NWarp * KWarp * get_warp_size() == kBlockSize,
+            kGeneralWarps ? kBlockSize / kWarpSize / (MWarp * NWarp * KWarp) : index_t{1};
+        static_assert(RWarp * MWarp * NWarp * KWarp * kWarpSize == kBlockSize || !kGeneralWarps,
                       "the block's warps are whole replicas of the gemm's");
-#endif
 
         static constexpr auto BlockGemmLoopOrder = Policy::BlockGemmLoopOrder;
 
@@ -118,9 +87,9 @@ struct BlockGemmARegBRegCRegV2
     static constexpr index_t KWarp    = Traits::KWarp;
     static constexpr bool kNWarpMajor = Traits::kNWarpMajor;
     static constexpr index_t RWarp    = Traits::RWarp;
-    // warps on K, replicas or N-major warps take the general layouts below; the others keep
-    // the plain ones (other pipelines build those encodings themselves)
-    static constexpr bool kGeneralWarps = KWarp > 1 || RWarp > 1 || kNWarpMajor;
+    // warps on K or N-major warps (the policy's options) take the general layouts below; the
+    // others keep the plain ones (other pipelines build the plain encodings by hand)
+    static constexpr bool kGeneralWarps = Traits::kGeneralWarps;
     static constexpr bool kKMN          = Traits::BlockGemmLoopOrder == GemmLoopOrder::KMN;
 
     // The general layouts: a warp's id is (replica, m, n, k), outermost first. A repeats over
@@ -170,9 +139,13 @@ struct BlockGemmARegBRegCRegV2
         return detail::make_embed_tile_distribution_encoding(
             outer, typename WarpGemm::CWarpDstrEncoding{});
     }
+    static_assert(
+        kKMN ||
+            std::is_same_v<typename Policy::WarpGemmHook, BlockGemmARegBRegCRegV2NoWarpGemmHook>,
+        "only the KMN order calls the policy's warp gemm hook");
     static constexpr bool UseDefaultScheduler = (Problem::NumWaveGroups != 1);
     static_assert(!UseDefaultScheduler || !kGeneralWarps,
-                  "the default scheduler's layouts take no warps on K, replicas or N-major warps");
+                  "the default scheduler's layouts take no warps on K or N-major warps");
 
     CK_TILE_DEVICE static constexpr auto MakeABlockDistributionEncode()
     {
@@ -374,26 +347,7 @@ struct BlockGemmARegBRegCRegV2
         // hot loop:
         if constexpr(BlockGemmLoopOrder == GemmLoopOrder::KMN)
         {
-            // Policy::kKeepBFragments: the B fragments of the last WMMAs, kept alive by an
-            // empty use of their registers ahead of the next WMMA (one 32-bit operand a dword)
-            constexpr index_t kKeepB = detail::block_gemm_keep_b_fragments_v<Policy>;
-            [[maybe_unused]] BWarpTensor keep_b[kKeepB > 0 ? kKeepB : 1];
-            [[maybe_unused]] const auto keep_alive = [](const BWarpTensor& t) {
-#if defined(__HIP_DEVICE_COMPILE__)
-                const auto& buffer        = t.get_thread_buffer();
-                constexpr index_t kDwords = sizeof(buffer) / 4;
-                using Dwords              = ext_vector_t<float, kDwords>;
-                const Dwords dwords       = bit_cast<Dwords>(buffer);
-#pragma unroll
-                for(index_t i = 0; i < kDwords; ++i)
-                {
-                    const float dword = dwords[i];
-                    asm volatile("" : : "v"(dword));
-                }
-#else
-                ignore = t;
-#endif
-            };
+            typename Policy::WarpGemmHook hook;
             static_ford<sequence<KIterPerWarp, MIterPerWarp>>{}([&](auto km) {
                 constexpr auto kIter = number<km[number<0>{}]>{};
                 constexpr auto mIter = number<km[number<1>{}]>{};
@@ -415,12 +369,9 @@ struct BlockGemmARegBRegCRegV2
                         merge_sequences(sequence<mIter, nIter>{}, c_warp_y_index_zeros),
                         merge_sequences(sequence<1, 1>{}, c_warp_y_lengths));
 
-                    if constexpr(kKeepB > 0)
-                    {
-                        constexpr index_t w = (kIter * MIterPerWarp + mIter) * NIterPerWarp + nIter;
-                        static_for<0, (w < kKeepB ? w : kKeepB), 1>{}(
-                            [&](auto i) { keep_alive(keep_b[i]); });
-                    }
+                    constexpr auto w =
+                        number<(kIter * MIterPerWarp + mIter) * NIterPerWarp + nIter>{};
+                    hook.BeforeWarpGemm(w);
 
                     // warp GEMM
                     if constexpr(kScaled)
@@ -436,16 +387,7 @@ struct BlockGemmARegBRegCRegV2
                         WarpGemm{}(c_warp_tensor, a_warp_tensor, b_warp_tensor);
                     }
 
-                    if constexpr(kKeepB > 0)
-                    {
-                        constexpr index_t w = (kIter * MIterPerWarp + mIter) * NIterPerWarp + nIter;
-                        constexpr index_t kOlder = w < kKeepB - 1 ? w : kKeepB - 1;
-                        static_for<0, kOlder, 1>{}([&](auto i) {
-                            constexpr index_t j = kOlder - i;
-                            keep_b[j]           = keep_b[j - 1];
-                        });
-                        keep_b[0] = b_warp_tensor;
-                    }
+                    hook.AfterWarpGemm(w, b_warp_tensor);
 
                     // write C warp tensor into C block tensor
                     c_block_tensor.set_y_sliced_thread_data(

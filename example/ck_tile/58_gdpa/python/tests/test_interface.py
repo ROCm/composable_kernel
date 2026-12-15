@@ -137,7 +137,7 @@ def test_gdpa_fused_norms_arguments():
     q, k, v = jagged([64], [64], 3, 3, torch.bfloat16)
     args = (q, k, v, offsets([64], q.device), offsets([64], q.device), 64, 64)
     w = torch.ones(3 * 128, device="cuda", dtype=torch.bfloat16)
-    # the norms' options and arguments come with their norm
+    # the norms' options and arguments come only with the norm
     for kwargs in (
         dict(fused_q_residual_add=True),
         dict(fused_layernorm=True),
@@ -180,8 +180,12 @@ def test_gdpa_residual_that_is_a_view_of_q_is_the_encoded_q(table_dtype):
     pos = torch.randn((5, 128), device="cuda", dtype=torch.bfloat16).to(table_dtype)
     pos_b = torch.randint(0, 5, (n,), device="cuda", dtype=torch.int32)
     kwargs = dict(
-        scale=1 / 16, fused_rms_norm=True, fused_q_residual_add=True, fused_layernorm=True,
-        pos_emb_params=pos, pos_emb_bucket_values=pos_b,
+        scale=1 / 16,
+        fused_rms_norm=True,
+        fused_q_residual_add=True,
+        fused_layernorm=True,
+        pos_emb_params=pos,
+        pos_emb_bucket_values=pos_b,
     )
     ref = gdpa_varlen_func(q, k, v, qo, ko, 300, 100, residual=q, **kwargs)
     out = gdpa_varlen_func(q, k, v, qo, ko, 300, 100, residual=q.view(q.shape), **kwargs)

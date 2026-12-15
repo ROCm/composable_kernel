@@ -21,13 +21,16 @@ Each header is compiled per-kernel via force-include:
 
     hipcc -include <kernel.hpp> -DCK_TILE_SINGLE_KERNEL_INCLUDE mx_gemm_ctypes_lib.cpp
 
-mx_gemm is microscaling GEMM (fp4/fp8 A*B, per-32-K e8m0 block scales), gfx950
-and gfx1250. Both targets provide async, eight-wave async, and weight-preshuffle
-pipelines with CShuffle; gfx1250 also provides TDM V1 and V2 with the TDM epilogue,
-and comp_tdm_scheduled (K-major scales, the TDM epilogue).
+mx_gemm is microscaling GEMM (fp4/fp8 A*B, per-32-K e8m0 block scales; fp6 on the
+gfx1250 TDM pipelines: TDM V1, V2 and comp_tdm_scheduled), gfx950 and gfx1250. Both
+targets provide async, eight-wave async, and weight-preshuffle pipelines with CShuffle;
+gfx1250 also provides TDM V1 and V2 with the TDM epilogue, and comp_tdm_scheduled
+(K-major scales, the TDM epilogue).
 Only the pipelines with an extension (tile_engine's mx_gemm/mx_pipeline_extensions.py) take
 tuning keys, at the top level of the config; the extension also owns their rules, name suffix
-and C++ instance.
+and C++ instance. The optional "c_datatype" (fp16, the default, bf16 or fp8) picks C:
+comp_tdm_scheduled writes each; TDM V1 and V2 write fp16, and bf16 from fp6; the other
+pipelines write fp16. fp6 takes no M or N padding.
 Both use intrawave scheduling. The default warp tile is 16x16x128;
 gfx1250 TDM V1/V2 also expose 32x32x128 and FP4 32x16x128. Native pipeline
 compilation determines instruction support; codegen does not distinguish A0/B0.
@@ -35,6 +38,7 @@ compilation determines instruction support; codegen does not distinguish A0/B0.
 
 import argparse
 import contextlib
+import functools
 import json
 import logging
 import sys
@@ -64,6 +68,7 @@ from gemm_validation_utils import (  # noqa: E402
     GEMM_MX_PIPELINES_BY_ARCH,
     is_tile_config_valid,
     load_mx_pipeline_extensions,
+    mx_datatype_pipeline_reject_reason,
     mx_default_epilogue,
     mx_pipeline_extension,
     mx_pipeline_reject_reason,
@@ -77,8 +82,9 @@ TUNING_KEYS = tuple(
 )
 
 
-def _load_mx_builder():
-    """Import MxGemmKernelBuilder from the Old-TE ops tree."""
+@functools.lru_cache(maxsize=None)
+def _load_mx_builder_module():
+    """Import the Old-TE ops tree's mx_gemm_instance_builder module (once)."""
     import importlib.util
 
     mx_path = _MX_GEMM_DIR / "mx_gemm_instance_builder.py"
@@ -87,7 +93,17 @@ def _load_mx_builder():
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.MxGemmKernelBuilder
+    return module
+
+
+def _load_mx_builder():
+    """MxGemmKernelBuilder from the Old-TE ops tree."""
+    return _load_mx_builder_module().MxGemmKernelBuilder
+
+
+def _c_datatype(cfg: dict) -> str:
+    """The C type of a config: its c_datatype, else the MX default."""
+    return cfg.get("c_datatype") or _load_mx_builder_module().MX_DEFAULT_C_DATATYPE
 
 
 # =============================================================================
@@ -96,7 +112,7 @@ def _load_mx_builder():
 
 KERNEL_NAME_PREFIX = "mx_gemm"
 
-VALID_DATATYPES = {"fp4", "fp8"}
+VALID_DATATYPES = {"fp4", "fp6", "fp8"}
 VALID_LAYOUT = "rcr"
 ARCH_TRAITS = {
     "gfx950": ("comp_async", "cshuffle"),
@@ -154,6 +170,9 @@ def _validate(cfg: dict) -> None:
         raise ValueError(
             f"pipeline must be one of {GEMM_MX_PIPELINES_BY_ARCH[arch]} on {arch}, got {pipeline!r}"
         )
+    datatype_reason = mx_datatype_pipeline_reject_reason(pipeline, datatype)
+    if datatype_reason:
+        raise ValueError(datatype_reason)
 
     valid_epilogue = mx_default_epilogue(pipeline)
     epilogue = cfg.get("epilogue", valid_epilogue)
@@ -191,7 +210,19 @@ def _validate(cfg: dict) -> None:
             raise ValueError(
                 "gfx1250 MX GEMM does not support persistent execution or K padding"
             )
+    if (
+        datatype in _load_mx_builder_module().MX_UNPADDED_DATATYPES
+        and mx_pipeline_extension(pipeline) is None
+        and (cfg.get("pad_m") or cfg.get("pad_n"))
+    ):
+        raise ValueError(f"{datatype} takes no M or N padding on {pipeline}")
     tuning = _tuning_from_cfg(cfg)
+    c_datatype = _c_datatype(cfg)
+    c_reason = _load_mx_builder_module().mx_c_datatype_reason(
+        pipeline, datatype, c_datatype
+    )
+    if c_reason:
+        raise ValueError(c_reason)
     extension = mx_pipeline_extension(pipeline)
     if extension is not None:
         reason = extension.trait_reject_reason(
@@ -203,7 +234,7 @@ def _validate(cfg: dict) -> None:
             {key: tc[key] for key in _REQUIRED_TILE_KEYS},
             datatype,
             datatype,
-            "fp16",
+            c_datatype,
             arch,
             tuning,
         )
@@ -214,7 +245,7 @@ def _validate(cfg: dict) -> None:
         *(tc[key] for key in _REQUIRED_TILE_KEYS),
         datatype,
         datatype,
-        "fp16",
+        c_datatype,
         pipeline,
         layout,
         arch,
@@ -227,7 +258,7 @@ def _validate(cfg: dict) -> None:
             tc["warp_tile_k"],
             datatype,
             datatype,
-            "fp16",
+            c_datatype,
             arch,
         )
         raise ValueError(
@@ -305,6 +336,7 @@ def _make_builder(cfg: dict) -> Iterator["object"]:
             cfg["datatype"],
             cfg["layout"],
             config_json=str(cfg_path),
+            c_datatype=cfg.get("c_datatype"),
         )
 
 

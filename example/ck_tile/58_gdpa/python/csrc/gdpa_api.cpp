@@ -38,5 +38,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           pybind11::arg("window_size_right")     = -1,
           pybind11::arg("mask_type")             = 0,
           pybind11::arg("q_encoding_params")     = std::vector<at::Tensor>{},
-          pybind11::arg("q_encoding_buckets")    = std::vector<at::Tensor>{});
+          pybind11::arg("q_encoding_buckets")    = std::vector<at::Tensor>{},
+          pybind11::arg("attn_mask_records")     = pybind11::none(),
+          pybind11::arg("attn_mask_seqstart")    = pybind11::none(),
+          pybind11::arg("attn_mask_ktiles")      = 0,
+          pybind11::arg("context_lens")          = pybind11::none(),
+          pybind11::arg("context_len")           = -1,
+          pybind11::arg("context_causal")        = false,
+          pybind11::arg("target_self")           = false);
 }

@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: MIT
 
 // comp_tdm_scheduled on gfx1250 against reference_mx_gemm_tdm_scheduled, bit for bit on the
-// sparse check inputs: every type and output, both atoms and wave groups, each schedule variant,
-// clusters, K paths (even and odd tile counts, K tails, K a multiple of 32 only), edges and FP8
-// saturation. E goes through LDS and is stored by TDM. Needs a gfx1250 device.
+// sparse check inputs: FP4 and the 8-bit types, every output, both atoms and wave groups, the
+// schedule variants, clusters, K paths (even and odd tile counts, K tails, partial last tiles),
+// edges and FP8 saturation. E goes through LDS and is stored by TDM. FP6, 3 LDS buffers and grouped
+// reads, and register scales are tested in test_mx_gemm_tdm_scheduled_fp6.cpp, _lds_buffers.cpp and
+// _sreg.cpp, compiled into the same binaries. Needs a gfx1250 device.
 
 #include "test_mx_gemm_tdm_scheduled_util.hpp"
 
@@ -73,12 +75,12 @@ TEST(MxGemmTdmScheduled, Fp4Clusters)
 TEST(MxGemmTdmScheduled, Fp4ScheduleVariants)
 {
     using S = Shape<false, false, 0>;
-    check<Fp4Big<fp8_t, Tu<4, 4, 2>, S>>(1024, 1024, 4096);
-    check<Fp4Big<fp8_t, Tu<4, 4, 4, true, false>, S>>(1024, 1024, 4096);
-    check<Fp4Big<fp8_t, Tu<4, 4, 4, false, false>, S>>(1024, 1024, 4096);
-    check<Fp4Big<fp8_t, Tu<4, 4, 4, true, true, false>, S>>(1024, 1024, 4096);
-    check<Fp4Big<fp8_t, Tu<4, 4, 0>, S>>(1024, 1024, 4096);
-    check<Fp4Big<fp8_t, Tu<4, 4, 8>, S>>(1024, 1024, 4096);
+    check<Fp4Big<fp8_t, Tu<4, 4, SplitB<2>>, S>>(1024, 1024, 4096);
+    check<Fp4Big<fp8_t, Tu<4, 4, ReadAhead<>>, S>>(1024, 1024, 4096);
+    check<Fp4Big<fp8_t, Tu<4, 4, DirectReads<>>, S>>(1024, 1024, 4096);
+    check<Fp4Big<fp8_t, Tu<4, 4, SplitB<4, false>>, S>>(1024, 1024, 4096);
+    check<Fp4Big<fp8_t, Tu<4, 4, SplitB<0>>, S>>(1024, 1024, 4096);
+    check<Fp4Big<fp8_t, Tu<4, 4, SplitB<8>>, S>>(1024, 1024, 4096);
 }
 
 TEST(MxGemmTdmScheduled, Fp4TilesAndWaveGroups)
@@ -125,7 +127,7 @@ TEST(MxGemmTdmScheduled, Fp4TilesAndWaveGroups)
                  4,
                  1,
                  32,
-                 Tu<1, 1, 4, true, true, false>,
+                 Tu<1, 1, SplitB<4, false>>,
                  Shape<false, false, 0>>>(512, 512, 2048);
     // The 16x16 atom with FP4, and the 128x16x512 4x1-wave tile: tile_n 16, one N repeat.
     check<Kernel<pk_fp4_t,
@@ -148,7 +150,7 @@ TEST(MxGemmTdmScheduled, Fp4TilesAndWaveGroups)
                  4,
                  1,
                  16,
-                 Tu<1, 4, 0, false, false>,
+                 Tu<1, 4, DirectReads<0>>,
                  Shape<false, false, 0>>>(2048, 16, 4096);
     check<Kernel<pk_fp4_t,
                  pk_fp4_t,
@@ -159,7 +161,7 @@ TEST(MxGemmTdmScheduled, Fp4TilesAndWaveGroups)
                  4,
                  1,
                  16,
-                 Tu<1, 1, 4, true, false>,
+                 Tu<1, 1, ReadAhead<>>,
                  Shape<true, false, 0>>>(1000, 16, 2048);
 }
 
@@ -169,9 +171,9 @@ TEST(MxGemmTdmScheduled, EightBitTypes)
     check<Kernel<fp8_t, fp8_t, fp8_t, 128, 128, 256, 2, 2, 16, Tu<2, 2>, S>>(512, 512, 2048);
     check<Kernel<bf8_t, bf8_t, fp8_t, 128, 128, 256, 2, 2, 16, Tu<2, 2>, S>>(512, 512, 2048);
     check<Kernel<fp8_t, bf8_t, bf16_t, 128, 128, 256, 2, 2, 16, Tu<2, 2>, S>>(512, 512, 2048);
-    check<Kernel<bf8_t, fp8_t, half_t, 128, 128, 128, 2, 2, 16, Tu<2, 2, 4, true, false>, S>>(
+    check<Kernel<bf8_t, fp8_t, half_t, 128, 128, 128, 2, 2, 16, Tu<2, 2, ReadAhead<>>, S>>(
         512, 512, 2048);
-    check<Kernel<fp8_t, fp8_t, fp8_t, 128, 128, 256, 2, 2, 16, Tu<2, 2, 4, false, false>, S>>(
+    check<Kernel<fp8_t, fp8_t, fp8_t, 128, 128, 256, 2, 2, 16, Tu<2, 2, DirectReads<>>, S>>(
         512, 512, 2048);
     // 8-bit edge and K tail: 1000 x 1000 x (2048 + 96) with bf8 B.
     check<Kernel<fp8_t, bf8_t, fp8_t, 128, 128, 256, 2, 2, 16, Tu<1, 1>, Shape<true, true, 1>>>(
@@ -206,7 +208,7 @@ TEST(MxGemmTdmScheduled, KTailAfterLoop)
                                 Tu<1, 1>,
                                 Shape<true, true, 0>>>(1000, 1000, tiles * 256, kSparseScaleShift);
             check_kernel<
-                Kernel<fp8_t, bf8_t, fp8_t, 128, 128, 256, 2, 2, 16, Tu<1, 1, 4, false, false>, S>>(
+                Kernel<fp8_t, bf8_t, fp8_t, 128, 128, 256, 2, 2, 16, Tu<1, 1, DirectReads<>>, S>>(
                 1000, 1000, K, kSparseScaleShift);
             check_kernel<Kernel<fp8_t,
                                 bf8_t,
@@ -217,12 +219,12 @@ TEST(MxGemmTdmScheduled, KTailAfterLoop)
                                 2,
                                 2,
                                 16,
-                                Tu<1, 1, 4, false, false>,
+                                Tu<1, 1, DirectReads<>>,
                                 Shape<true, true, 0>>>(1000, 1000, tiles * 256, kSparseScaleShift);
         }
-        check<Kernel<fp8_t, bf8_t, fp8_t, 128, 128, 256, 2, 2, 16, Tu<1, 1, 4, true, false>, S>>(
+        check<Kernel<fp8_t, bf8_t, fp8_t, 128, 128, 256, 2, 2, 16, Tu<1, 1, ReadAhead<>>, S>>(
             1000, 1000, K);
-        check<Kernel<fp8_t, bf8_t, fp8_t, 128, 128, 256, 2, 2, 16, Tu<1, 1, 4, false, false>, S>>(
+        check<Kernel<fp8_t, bf8_t, fp8_t, 128, 128, 256, 2, 2, 16, Tu<1, 1, DirectReads<>>, S>>(
             1000, 1000, K);
     }
     check<Fp4K1024<Tu<1, 1>>>(512, 512, 3 * 1024 + 128);
@@ -252,7 +254,7 @@ TEST(MxGemmTdmScheduled, LongKTailInTheLoop)
             1024, 1024, tiles * 128 + 32);
         check<Kernel<fp8_t, bf8_t, fp8_t, 128, 128, 256, 2, 2, 16, Tu<1, 1>, S>>(
             1024, 1024, tiles * 256 + 160);
-        check<Kernel<fp8_t, bf8_t, fp8_t, 128, 128, 256, 2, 2, 16, Tu<1, 1, 4, false, false>, S>>(
+        check<Kernel<fp8_t, bf8_t, fp8_t, 128, 128, 256, 2, 2, 16, Tu<1, 1, DirectReads<>>, S>>(
             1024, 1024, tiles * 256 + 256 - 32);
         check<Fp4C4x4>(1024, 1024, tiles * 512 + 416);
     }

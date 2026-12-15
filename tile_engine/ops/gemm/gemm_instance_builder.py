@@ -884,6 +884,7 @@ class GemmKernelBuilder:
         instance_code += self.populate_strut_begin(kernel_name)
         instance_code += self.populate_tile_config(tile_config)
         instance_code += self.populate_trait_config(base_trait_combo)
+        instance_code += self.populate_problem_check(pipeline)
         instance_code += self.populate_initialization(base_pipeline_map, pipeline)
         instance_code += self.populate_launch(
             scheduler_type_map,
@@ -1058,6 +1059,11 @@ struct SelectedKernel {{
     static constexpr ck_tile::index_t WarpTileN = {tile_config["warp_tile_n"]};
     static constexpr ck_tile::index_t WarpTileK = {tile_config["warp_tile_k"]};"""
         return instance_code
+
+    def populate_problem_check(self, pipeline):
+        """SelectedKernel members that check an M x N x K problem; none here. An op whose kernels
+        decide which problems they run on the host overrides this."""
+        return ""
 
     def populate_trait_config(self, trait_combo):
         (

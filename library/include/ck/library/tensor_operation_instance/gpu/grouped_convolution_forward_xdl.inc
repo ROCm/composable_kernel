@@ -968,7 +968,7 @@ void add_device_grouped_conv3d_fwd_xdl_ngcdhw_gkczyx_ngkdhw_f32_16x16_instances(
 #endif
 
 #ifdef CK_ENABLE_FP16
-void add_device_grouped_conv2d_fwd_wavelet_xdl_nhwgc_gkyxc_nhwgk_f16_instances_part1(
+void add_device_grouped_conv2d_fwd_wavelet_xdl_nhwgc_gkyxc_nhwgk_f16_cv_instances(
     std::vector<std::unique_ptr<DeviceGroupedConvFwdMultipleABD<2,
                                                                 NHWGC,
                                                                 GKYXC,

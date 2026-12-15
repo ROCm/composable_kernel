@@ -660,23 +660,26 @@ struct DeviceGroupedConvBwdDataMultipleD_Xdl_CShuffleV3
     // TODO: Add support for different A and B data types.
     using ABDataType = ADataType;
 
-    using ConvToGemmBwdDataTransform = TransformConvBwdDataToGemm_v1<NDimSpatial,
-                                                                     ConvBackwardDataSpecialization,
-                                                                     AK1,
-                                                                     BK1,
-                                                                     MPerBlock,
-                                                                     NPerBlock,
-                                                                     KPerBlock,
-                                                                     DoPadGemmM,
-                                                                     DoPadGemmN,
-                                                                     ALayout,
-                                                                     BLayout,
-                                                                     ELayout,
-                                                                     false, /*SplitConvN*/
-                                                                     ABDataType,
-                                                                     EDataType,
-                                                                     1,
-                                                                     IndexType>;
+    using ConvToGemmBwdDataTransform =
+        TransformConvBwdDataToGemm_v1<NDimSpatial,
+                                      ConvBackwardDataSpecialization,
+                                      AK1,
+                                      BK1,
+                                      MPerBlock,
+                                      NPerBlock,
+                                      KPerBlock,
+                                      DoPadGemmM,
+                                      DoPadGemmN,
+                                      ALayout,
+                                      BLayout,
+                                      ELayout,
+                                      false, /*SplitConvN*/
+                                      ABDataType,
+                                      EDataType,
+                                      1,
+                                      IndexType,
+                                      false,                         /*CTranspose*/
+                                      WaveletEnabled && DirectLoad>; // MergeOutPadding
 
     // Dummy function just used to create an alias to Grid Descriptors
     static auto
@@ -951,22 +954,15 @@ struct DeviceGroupedConvBwdDataMultipleD_Xdl_CShuffleV3
               input_right_pads_{input_right_pads},
               k_batch_{split_k}
         {
-            stride_overflow             = stride_overflow_in;
-            bool image_covered_dilation = true;
-            bool image_covered_strides  = true;
-            for(index_t d = 0; d < NDimSpatial; d++)
-            {
-                // If dilation and stride is not equal we will have some empty places
-                image_covered_dilation &=
-                    conv_filter_dilations[d] == 1 || conv_filter_strides[d] == 1;
-                // If stride is larger than windows size then we will have some empty places
-                image_covered_strides &= conv_filter_strides[d] <= b_g_k_c_xs_lengths[d + I3];
-            }
-            bool if_d_is_output_mem = false;
-            bwd_needs_zero_out = k_batch_ > 1 || !image_covered_dilation || !image_covered_strides;
-
-            // Temporary workaround untill prove/fix above conditions.
-            bwd_needs_zero_out = !if_d_is_output_mem;
+            stride_overflow = stride_overflow_in;
+            // E must be pre-zeroed only if split-K accumulates into it or some of its pixels
+            // are not written by any of the GEMMs.
+            bwd_needs_zero_out =
+                k_batch_ > 1 || !IsBwdDataImageFullyWritten<NDimSpatial>(b_g_k_c_xs_lengths,
+                                                                         e_g_n_c_wis_lengths,
+                                                                         conv_filter_strides,
+                                                                         conv_filter_dilations,
+                                                                         input_left_pads);
             e_space_size_bytes =
                 ck::accumulate_n<long_index_t>(
                     e_g_n_c_wis_lengths_.begin(), NDimSpatial + I3, 1, std::multiplies<>()) *
@@ -1080,6 +1076,8 @@ struct DeviceGroupedConvBwdDataMultipleD_Xdl_CShuffleV3
                         }();
 
                         const IndexType GemmM = a_grid_desc_m_k.GetLength(I0);
+                        padding_range_supported_ &=
+                            conv_to_gemm_transform_.IsMergedOutPaddingRangeSupported(GemmM);
                         const IndexType GemmN = b_grid_desc_n_k.GetLength(I0);
 
                         const auto e_grid_desc_mblock_mperblock_nblock_nperblock =
@@ -1205,6 +1203,8 @@ struct DeviceGroupedConvBwdDataMultipleD_Xdl_CShuffleV3
         index_t gemms_count_ = 0;
         std::vector<std::array<GemmArgs, MaxGroupedGemmGroupsNum>> gemm_kernel_args_;
 
+        // false if the padding merged in the custom transform can not be reported (poison range)
+        bool padding_range_supported_ = true;
         bool bwd_needs_zero_out;
         long_index_t e_space_size_bytes;
         bool stride_overflow;
@@ -1563,6 +1563,23 @@ struct DeviceGroupedConvBwdDataMultipleD_Xdl_CShuffleV3
             {
                 std::cout << "SplitK(" << arg.k_batch_ << ") tests are not supported!" << " In "
                           << __FILE__ << ":" << __LINE__ << ", in function: " << __func__
+                          << std::endl;
+            }
+
+            return false;
+        }
+
+        // The custom transform reports the GEMM padding through a poison of the Ho coordinate. The
+        // 2GB checks are in bytes and do not bound the number of elements of 8-bit types, so the
+        // range of the poison and of the offsets of the lower coordinates (also of the N, K and Wo
+        // terms) is checked explicitly.
+        if(!arg.padding_range_supported_)
+        {
+            if(ck::EnvIsEnabled(CK_ENV(CK_LOGGING)))
+            {
+                std::cout << "The lower coordinates or their offsets are out of the range of "
+                             "the custom transform!"
+                          << " In " << __FILE__ << ":" << __LINE__ << ", in function: " << __func__
                           << std::endl;
             }
 

@@ -1708,7 +1708,7 @@ void add_device_grouped_conv3d_bwd_weight_xdl_ndhwgc_gkzyxc_ndhwgk_f16_comp_bf8_
 #endif
 
 #ifdef CK_ENABLE_FP16
-void add_device_grouped_conv2d_bwd_weight_wavelet_xdl_nhwgc_gkyxc_nhwgk_f16_instances_part1(
+void add_device_grouped_conv2d_bwd_weight_wavelet_xdl_nhwgc_gkyxc_nhwgk_f16_cv_instances(
     std::vector<std::unique_ptr<DeviceGroupedConvBwdWeight<2,
                                                            NHWGC,
                                                            GKYXC,

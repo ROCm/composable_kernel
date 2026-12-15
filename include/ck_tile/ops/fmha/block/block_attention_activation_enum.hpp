@@ -84,7 +84,7 @@ struct BlockAttentionActivationTraits
 };
 
 // The activation picked at run time, `id` (an AttentionActivationId; the wave's one value),
-// over two equally long thread buffers of fp32. An id that is none of them is RAW.
+// over two equally long thread buffers of fp32. An id outside AttentionActivationId is RAW.
 // Every activation has the one form
 //   act(y) = out * w f(w),  w = in * y,
 // with constants `in` and `out`, and an f that is one hardware instruction on a polynomial:
@@ -98,7 +98,7 @@ struct BlockAttentionActivationTraits
 //   HARDSWISH        in = 1                   f = med3(w + 3, 0, 6)             out = 1 / 6
 //   RELU_SQUARE      in = 1                   f = max(w, 0)                     out = 1
 //   RELU, LEAKY_RELU, RAW                     in = 1, w f(w) = max(w, 0), max(w, 0.01 w), w
-// So with x a score and y = scale x, a caller takes the constants where they are cheapest
+// So with x a score and y = scale x, a caller places the constants in one of three ways
 // (attention_activation computes the rest):
 // - a gemm operand of the scores scaled by in * scale, once: the scores are w, p = w f(w), and
 //   `out` goes on the other gemm's operand;
@@ -164,7 +164,7 @@ CK_TILE_DEVICE constexpr float attention_activation_lead(int32_t id)
 //   l = lead * x with `led` (lead: the caller's, see above), else x.
 // The activations on a tanh take two scores a packed operation, in three passes (on gfx125: no
 // hardware tanh waits on its own input or feeds the next instruction), `in` and the scale
-// within their polynomial's coefficients.
+// within the polynomial's coefficients.
 template <typename SBuf, typename PBuf>
 CK_TILE_DEVICE void attention_activation(
     const SBuf& s, PBuf& p, int32_t id, float scale, float lead, bool scaled, bool led)

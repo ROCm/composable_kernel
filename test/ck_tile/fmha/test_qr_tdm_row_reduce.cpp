@@ -97,8 +97,8 @@ __global__ void reduce_rows(float* out)
     auto max    = [](float a, float b) { return ck_tile::max(a, b); };
     auto sums   = ck_tile::block_tile_reduce<float>(scores, ck_tile::sequence<1>{}, add, 0.f);
     auto maxima = Pipe::ReduceRowMaxLocal(scores);
-    Pipe::ReduceRowSync(sums, add);
-    Pipe::ReduceRowSync(maxima, max);
+    ck_tile::detail::qr_tdm_reduce_row_sync(sums, add);
+    ck_tile::detail::qr_tdm_reduce_row_sync(maxima, max);
     ck_tile::static_for<0, decltype(sums)::get_thread_buffer_size(), 1>{}([&](auto i) {
         out[threadIdx.x * 4 + 2 * i]     = sums.get_thread_buffer()[i];
         out[threadIdx.x * 4 + 2 * i + 1] = maxima.get_thread_buffer()[i];
@@ -146,13 +146,12 @@ bool check()
 __global__ void reduce_four_lanes(float* out)
 {
     using namespace ck_tile;
-    using Pipe = BlockFmhaPipelineQRKSVSTdm<Problem<64, false, bf16_t>>;
-    using E    = tile_distribution_encoding<sequence<4>,
-                                            tuple<sequence<4, 8, 2>>,
-                                            tuple<sequence<1>, sequence<0, 1>>,
-                                            tuple<sequence<0>, sequence<0, 1>>,
-                                            sequence<1>,
-                                            sequence<2>>;
+    using E = tile_distribution_encoding<sequence<4>,
+                                         tuple<sequence<4, 8, 2>>,
+                                         tuple<sequence<1>, sequence<0, 1>>,
+                                         tuple<sequence<0>, sequence<0, 1>>,
+                                         sequence<1>,
+                                         sequence<2>>;
     static_assert(E::rs_lengths_[0] == 4);
     static_assert(E::detail::ps_over_rs_derivative_[1][0] == 8);
     auto sum = make_static_distributed_tensor<float>(make_static_tile_distribution(E{}));
@@ -162,8 +161,9 @@ __global__ void reduce_four_lanes(float* out)
             float(1000 * (threadIdx.x / 32) + 100 * i.value + threadIdx.x % 32 + 1);
         max.get_thread_buffer()(i) = sum.get_thread_buffer()[i];
     });
-    Pipe::ReduceRowSync(sum, [](float a, float b) { return a + b; });
-    Pipe::ReduceRowSync(max, [](float a, float b) { return ck_tile::max(a, b); });
+    ck_tile::detail::qr_tdm_reduce_row_sync(sum, [](float a, float b) { return a + b; });
+    ck_tile::detail::qr_tdm_reduce_row_sync(max,
+                                            [](float a, float b) { return ck_tile::max(a, b); });
     static_for<0, 2, 1>{}([&](auto i) {
         out[4 * threadIdx.x + 2 * i.value]     = sum.get_thread_buffer()[i];
         out[4 * threadIdx.x + 2 * i.value + 1] = max.get_thread_buffer()[i];
@@ -229,7 +229,7 @@ __global__ void reduce_column_peaks(float* out, int mode)
     });
     auto max    = [](float a, float b) { return ck_tile::max(a, b); };
     auto maxima = Pipe::ReduceRowMaxLocal(scores);
-    Pipe::ReduceRowSync(maxima, max);
+    ck_tile::detail::qr_tdm_reduce_row_sync(maxima, max);
     ck_tile::static_for<0, decltype(maxima)::get_thread_buffer_size(), 1>{}([&](auto i) {
         out[(blockIdx.x * 128 + threadIdx.x) * 2 + i] = maxima.get_thread_buffer()[i];
     });

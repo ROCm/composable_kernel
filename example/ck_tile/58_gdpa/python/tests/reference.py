@@ -56,6 +56,35 @@ def masked_ref(q, k, v, q_lens, k_lens, scale, allowed):
     return out
 
 
+def attn_ref(q, k, v, q_lens, k_lens, scale, kept, activation="fast_gelu"):
+    """gdpa_ref with a mask of pairs: kept[b] is batch b's [lq, lk] bool tensor, True where the
+    query takes the key; a pair left out contributes nothing, whatever the activation."""
+    out = torch.zeros(q.shape, dtype=torch.float32, device=q.device)
+    group = q.shape[1] // k.shape[1]
+    qs = ks = 0
+    for b, (lq, lk) in enumerate(zip(q_lens, k_lens)):
+        if lq and lk:
+            qb = q[qs : qs + lq].float().transpose(0, 1)
+            kb = k[ks : ks + lk].float().transpose(0, 1).repeat_interleave(group, 0)
+            vb = v[ks : ks + lk].float().transpose(0, 1).repeat_interleave(group, 0)
+            p = ACTIVATIONS[activation](scale * qb @ kb.transpose(-1, -2))
+            p = p.masked_fill(~kept[b].to(q.device), 0).to(q.dtype).float()
+            out[qs : qs + lq] = (p @ vb).transpose(0, 1)
+        qs, ks = qs + lq, ks + lk
+    return out
+
+
+def context_kept(lq, lk, c, causal=True, target_self=True):
+    """The context / target mask of a batch of lq queries and lk keys as a [lq, lk] bool
+    tensor: the first c positions are the context. A context query keeps the context keys
+    (causal: up to its own), a target every context key and, with target_self, its own key."""
+    i = torch.arange(lq).view(-1, 1)
+    j = torch.arange(lk).view(1, -1)
+    context = (j < c) & ((i >= c) | (j <= i) | (not causal))
+    own = (j >= c) & (i >= c) & (i == j) & bool(target_self)
+    return context | own
+
+
 def norms_ref(
     q,
     k,

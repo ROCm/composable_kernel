@@ -7,6 +7,29 @@
 
 namespace ck_tile {
 
+// A split count with the magic numbers of the division by it, for kernels whose host has
+// them: on the device a division by the plain count is a run-time one.
+struct SplitCountMdiv
+{
+    index_t value;
+    mdiv2 mdiv;
+
+    CK_TILE_HOST_DEVICE constexpr operator index_t() const { return value; }
+};
+
+namespace detail {
+// ceil(n / num_splits) of a non-negative n
+CK_TILE_HOST_DEVICE constexpr index_t split_divide_ceil(index_t n, index_t num_splits)
+{
+    return integer_divide_ceil(n, num_splits);
+}
+CK_TILE_HOST_DEVICE index_t split_divide_ceil(index_t n, const SplitCountMdiv& num_splits)
+{
+    return static_cast<index_t>(
+        num_splits.mdiv.div(static_cast<uint32_t>(n + num_splits.value - 1)));
+}
+} // namespace detail
+
 enum struct GenericAttentionMaskEnum
 {
     NO_MASK = 0,
@@ -462,11 +485,12 @@ struct SimplifiedGenericAttentionMask
     }
 
     // Like the overload above, but divides only the tiles inside the mask range among the splits.
-    template <index_t TileHeight, index_t TileWidth>
+    // NumSplits: index_t or SplitCountMdiv.
+    template <index_t TileHeight, index_t TileWidth, typename NumSplits>
     CK_TILE_HOST_DEVICE constexpr auto GetSplitTileRangeAlongX(index_t i_y,
                                                                number<TileHeight> height,
                                                                number<TileWidth> width,
-                                                               index_t num_splits,
+                                                               const NumSplits& num_splits,
                                                                index_t i_split) const
     {
         auto [origin_start, origin_end] = GetTileRangeAlongX(i_y, height, width);
@@ -675,13 +699,16 @@ struct SimplifiedGenericAttentionMask
 
     private:
     // Split i_split of [start, end) when the splits take equal runs of whole tiles from start.
-    template <index_t TileWidth>
-    CK_TILE_HOST_DEVICE constexpr auto SplitTileRange(
-        index_t start, index_t end, number<TileWidth>, index_t num_splits, index_t i_split) const
+    template <index_t TileWidth, typename NumSplits>
+    CK_TILE_HOST_DEVICE constexpr auto SplitTileRange(index_t start,
+                                                      index_t end,
+                                                      number<TileWidth>,
+                                                      const NumSplits& num_splits,
+                                                      index_t i_split) const
     {
         const index_t num_tiles = integer_divide_ceil(ck_tile::max(end - start, 0), TileWidth);
         const index_t split_size =
-            ck_tile::max(1, integer_divide_ceil(num_tiles, num_splits)) * TileWidth;
+            ck_tile::max(1, detail::split_divide_ceil(num_tiles, num_splits)) * TileWidth;
         const index_t split_start = start + split_size * i_split;
         const index_t split_end   = ck_tile::min(end, split_start + split_size);
 
@@ -695,7 +722,8 @@ struct SimplifiedGenericAttentionMask
 // A SimplifiedGenericAttentionMask seen by one split of the split-KV kernel: the tile range
 // along X is the split's share of the mask range. With kMergedRows, the rows are the q heads of
 // one kv head at query position 0 (seqlen_q == 1), so every row takes the mask of row 0.
-template <typename Mask_, bool kMergedRows_>
+// NumSplits_: index_t, or SplitCountMdiv to divide by the host's magic numbers.
+template <typename Mask_, bool kMergedRows_, typename NumSplits_ = index_t>
 struct SplitKVAttentionMask
 {
     using Mask = remove_cvref_t<Mask_>;
@@ -706,11 +734,13 @@ struct SplitKVAttentionMask
     static constexpr const char* name = Mask::name;
 
     CK_TILE_HOST_DEVICE
-    SplitKVAttentionMask(const Mask& mask_, index_t num_splits_, index_t i_split_)
+    SplitKVAttentionMask(const Mask& mask_, const NumSplits_& num_splits_, index_t i_split_)
         : mask(mask_), num_splits(num_splits_), i_split(i_split_)
     {
     }
 
+    // A non-empty split starts on a multiple of XTile (SplitTileRange), which the vectorized paged
+    // KV pipeline takes for the page of its first tile.
     template <index_t YTile, index_t XTile>
     CK_TILE_HOST_DEVICE constexpr auto
     GetTileRangeAlongX(index_t i_y, number<YTile>, number<XTile>) const
@@ -744,7 +774,7 @@ struct SplitKVAttentionMask
 
     private:
     Mask mask;
-    index_t num_splits;
+    NumSplits_ num_splits;
     index_t i_split;
 };
 

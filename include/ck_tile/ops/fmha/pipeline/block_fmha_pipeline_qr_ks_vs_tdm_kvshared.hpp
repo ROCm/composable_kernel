@@ -51,7 +51,6 @@ struct BlockFmhaPipelineQRKSVSTdmKVShared : BlockFmhaPipelineQRKSVSTdmPingPong<P
     using PingPong::I1;
     using PingPong::kHasLogitsSoftCap;
     using PingPong::kHasSink;
-    using PingPong::kHasUnevenSplits;
     using PingPong::kK0;
     using PingPong::kM0;
     using PingPong::kN0;
@@ -63,6 +62,14 @@ struct BlockFmhaPipelineQRKSVSTdmKVShared : BlockFmhaPipelineQRKSVSTdmPingPong<P
     using PingPong::ReduceRowSync;
 
     static constexpr const char* name = "qr_tdm_kvshared";
+
+    // FmhaFwdKernel calls operator() with the plain arguments and lse_log2: none of
+    // qr_tdm_pingpong's opt-in capabilities carries over.
+    static constexpr bool kTakesQuantScaleArgs         = false;
+    static constexpr bool kTakesMergedHeadRows         = false;
+    static constexpr bool kUsesLongestFirstCausalOrder = false;
+    static constexpr bool kStoresWholeOTilesUnchecked  = false;
+    static constexpr bool kTakesGroupBatchKargs        = false;
 
     static_assert(kN1 == kSubQKHeaddim && std::is_same_v<KDataType, VDataType> &&
                       std::is_same_v<QDataType, KDataType> && std::is_same_v<PDataType, KDataType>,
@@ -256,7 +263,7 @@ struct BlockFmhaPipelineQRKSVSTdmKVShared : BlockFmhaPipelineQRKSVSTdmPingPong<P
 
         const auto num_sink_loop = integer_divide_ceil(sink_seq_end, kN0);
 
-        if constexpr(FmhaMask::IsMasking || kPadSeqLenK || kHasUnevenSplits)
+        // no key tile to visit: O is 0
         {
             const index_t logical_num_total_loop =
                 integer_divide_ceil(logical_seqlen_k_end - logical_seqlen_k_start, kN0) +
@@ -279,9 +286,9 @@ struct BlockFmhaPipelineQRKSVSTdmKVShared : BlockFmhaPipelineQRKSVSTdmPingPong<P
         }
 
         TDMConfig tdm_config_q =
-            detail::make_tdm_config<typename Policy::template LdsPaddingConfigQ<Problem>>();
+            detail::make_qr_tdm_config<typename Policy::template LdsPaddingConfigQ<Problem>>();
         TDMConfig tdm_config_kv =
-            detail::make_tdm_config<typename Policy::template LdsPaddingConfigKV<Problem>>();
+            detail::make_qr_tdm_config<typename Policy::template LdsPaddingConfigKV<Problem>>();
 
         // Q tile in LDS, then in registers for the whole loop
         auto q_dram_window = make_tile_window(
@@ -489,7 +496,8 @@ struct BlockFmhaPipelineQRKSVSTdmKVShared : BlockFmhaPipelineQRKSVSTdmPingPong<P
                                         scale_s,
                                         position_encoding,
                                         0.f, // no logits soft cap
-                                        0.f);
+                                        0.f,
+                                        nullptr); // no dynamic Q row scale
             PingPong::MaskScores(s_acc,
                                  mask,
                                  q_origin,

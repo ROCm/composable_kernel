@@ -58,6 +58,18 @@ at::Tensor varlen_fwd(const at::Tensor& q,            // total_q x num_heads x h
                       // [buckets, head_size] or [buckets, num_heads, head_size] of query's
                       // dtype, q_encoding_buckets[i] an int32 bucket a query row
                       std::vector<at::Tensor> q_encoding_params  = {},
-                      std::vector<at::Tensor> q_encoding_buckets = {});
+                      std::vector<at::Tensor> q_encoding_buckets = {},
+                      // the bit mask of (query, key) pairs (gdpa_fwd_args::attn_mask_ptr): its
+                      // records (int32 words), each batch's first record (int32 a batch) and
+                      // the key tiles a record holds
+                      std::optional<at::Tensor> attn_mask_records  = std::nullopt,
+                      std::optional<at::Tensor> attn_mask_seqstart = std::nullopt,
+                      int attn_mask_ktiles                         = 0,
+                      // the context / target mask (gdpa_fwd_args::context_len): a context
+                      // length a batch (int32), or one for every batch (below 0: no such mask)
+                      std::optional<at::Tensor> context_lens = std::nullopt,
+                      int context_len                        = -1,
+                      bool context_causal                    = false,
+                      bool target_self                       = false);
 
 } // namespace ck_tile::gdpa::torch_api

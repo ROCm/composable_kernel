@@ -3,10 +3,13 @@
 
 # comp_tdm_scheduled (the gfx1250 MX GEMM pipeline). Included from ../CMakeLists.txt under its gfx125
 # block, so TEST_MX_GEMM_COMPILE_OPTIONS is set.
-# Host-only: the LDS layout and policy rules, the K-major scale helpers and the reference.
-add_gtest_executable(test_ck_tile_mx_gemm_tdm_scheduled_host test_mx_gemm_tdm_scheduled_host.cpp)
-# The host test includes parity_cases.inc: the rows of parity_cases.py, which the dispatcher's
-# test_mx_gemm_tdm_scheduled.py also checks against tile_engine's mx_tdm_scheduled.py.
+# Host-only: the LDS layout and policy rules; FP6 A pads and short K, grouped reads and register
+# scales are a second translation unit.
+add_gtest_executable(test_ck_tile_mx_gemm_tdm_scheduled_host test_mx_gemm_tdm_scheduled_host.cpp
+                     test_mx_gemm_tdm_scheduled_host_knobs.cpp)
+# test_mx_gemm_tdm_scheduled_host.cpp includes parity_cases.inc: the rows of parity_cases.py, which
+# the dispatcher's test_mx_gemm_tdm_scheduled.py also checks against tile_engine's
+# mx_tdm_scheduled.py.
 if(TARGET test_ck_tile_mx_gemm_tdm_scheduled_host)
     set(MX_TDM_SCHEDULED_PARITY_INC ${CMAKE_CURRENT_BINARY_DIR}/parity_cases.inc)
     add_custom_command(
@@ -20,13 +23,20 @@ if(TARGET test_ck_tile_mx_gemm_tdm_scheduled_host)
     target_include_directories(test_ck_tile_mx_gemm_tdm_scheduled_host
                                PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 endif()
+# Host-only: the K-major scale helpers and the reference.
 add_gtest_executable(test_ck_tile_mx_gemm_tdm_scheduled_host_ref test_mx_gemm_tdm_scheduled_host_ref.cpp)
 # Every GPU case compiled for gfx1250 and checked as a problem its instance runs, without a launch.
-add_gtest_executable(test_ck_tile_mx_gemm_tdm_scheduled_cases test_mx_gemm_tdm_scheduled.cpp)
+# The cases and full binaries are built from the same four sources, each compiled per binary and
+# in parallel (the cases binary with MX_TDM_SCHEDULED_DRY_RUN): FP4 and 8-bit, FP6, 3 LDS buffers
+# and grouped reads, and register scales.
+set(MX_TDM_SCHEDULED_CASE_SOURCES test_mx_gemm_tdm_scheduled.cpp test_mx_gemm_tdm_scheduled_fp6.cpp
+                                  test_mx_gemm_tdm_scheduled_lds_buffers.cpp
+                                  test_mx_gemm_tdm_scheduled_sreg.cpp)
+add_gtest_executable(test_ck_tile_mx_gemm_tdm_scheduled_cases ${MX_TDM_SCHEDULED_CASE_SOURCES})
 # On a gfx1250 device: bitwise against the reference on the sparse check inputs. The smoke test
 # runs a few small cases; the full and large-case tests are regression tests (test/CMakeLists.txt).
 add_gtest_executable(test_ck_tile_mx_gemm_tdm_scheduled_smoke test_mx_gemm_tdm_scheduled_smoke.cpp)
-add_gtest_executable(test_ck_tile_mx_gemm_tdm_scheduled test_mx_gemm_tdm_scheduled.cpp)
+add_gtest_executable(test_ck_tile_mx_gemm_tdm_scheduled ${MX_TDM_SCHEDULED_CASE_SOURCES})
 add_gtest_executable(test_ck_tile_mx_gemm_tdm_scheduled_large_cases test_mx_gemm_tdm_scheduled_large_cases.cpp)
 
 # The scheduling options of example 56, so the tests check the code the example times: expert

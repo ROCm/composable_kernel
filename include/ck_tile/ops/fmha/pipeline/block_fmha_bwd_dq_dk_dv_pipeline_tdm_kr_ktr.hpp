@@ -14,8 +14,9 @@ namespace ck_tile {
 
 // Thresholds for evicting V to LDS (kVNonResident). V in registers costs
 // kN0 * kVHeaddim / kBlockSize VGPRs, so the headdim floor is what separates
-// headdim 128 from 32/64; under a mask headdim 64 can afford registers too,
-// hence the separate nomask floor.
+// headdim 128 from 32/64; under a mask a V headdim of 64 can afford registers
+// too, hence the separate nomask floor. d64 (QK and V) always evicts V on its
+// reduced-VGPR path (kD64ReducedVgpr).
 //
 // Same algorithm as BlockFmhaBwdDQDKDVPipelineKRKTRVRIGLP, moved onto TDM for
 // the global->LDS transfers and ds_load_tr for the transposed reads.
@@ -54,8 +55,32 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
 
     using BlockFmhaShape = remove_cvref_t<typename Problem::BlockFmhaShape>;
 
-    static constexpr index_t kBlockPerCu = Problem::kBlockPerCu;
-    static constexpr index_t kBlockSize  = Problem::kBlockSize;
+    // headdim 64 runs two blocks per CU where it fits (the policy's
+    // kD64TwoBlocks). The 512-VGPR budget is met by keeping K/K^T and V in
+    // LDS (re-read every Q iteration), dS written in place over dP, the next
+    // tile's Q/LSE/dO/D loaded only after gemm_4, and for the largest variants
+    // dV in LDS too (kDVToLdsForD64ReducedVgpr). Other headdims keep the original
+    // path.
+    //
+    // The occupancy override applies only when codegen left it unspecified
+    // (-1), so an explicit occupancy still wins. Note it shows up in the kernel
+    // name as "o2".
+    static constexpr bool kD64ReducedVgpr = Policy::template kD64ReducedVgpr<Problem>;
+    static constexpr index_t kBlockPerCu =
+        (Policy::template kD64TwoBlocks<Problem> && Problem::kBlockPerCu == -1)
+            ? 2
+            : Problem::kBlockPerCu;
+    static constexpr bool kKInLds    = kD64ReducedVgpr;
+    static constexpr bool kInplaceDS = kD64ReducedVgpr;
+    static constexpr bool kLateQdo   = kD64ReducedVgpr;
+    // Raise wave priority around the WMMA-heavy gemms so the co-resident
+    // wave's VALU/LDS work fills the gaps. Measured as a win only for
+    // unmasked dropout (slight loss on masked variants), and only meaningful
+    // with two blocks resident.
+    static constexpr bool kPrioGemm = kD64ReducedVgpr && kBlockPerCu >= 2 &&
+                                      !Problem::FmhaMask::IsMasking &&
+                                      Problem::FmhaDropout::IsDropout;
+    static constexpr index_t kBlockSize = Problem::kBlockSize;
 
     static constexpr index_t kM0 = BlockFmhaShape::kM0;
     // Resolved Q/dO ring depth, exposed so the kernel can keep the dQ static
@@ -64,14 +89,17 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
 
     // dV in registers and V evicted to LDS are gated on kM0 separately, so
     // between the two floors dV is register resident while V still is too.
-    static constexpr bool kDVInReg                         = Policy::template kDVInReg<Problem>;
-    static constexpr index_t kVNonResidentMinM0            = 64;
-    static constexpr index_t kVNonResidentMinHeaddim       = 128;
+    static constexpr bool kDVInReg                   = Policy::template kDVInReg<Problem>;
+    static constexpr index_t kVNonResidentMinM0      = 64;
+    static constexpr index_t kVNonResidentMinHeaddim = 128;
+    // d64 (QK and V) always evicts V (kD64ReducedVgpr). This no-mask floor still
+    // applies when V headdim is 64 but QK headdim is not.
     static constexpr index_t kVNonResidentMinHeaddimNoMask = 64;
     static constexpr bool kVNonResident =
-        (kM0 >= kVNonResidentMinM0) &&
-        (BlockFmhaShape::kVHeaddim >= kVNonResidentMinHeaddim ||
-         (!FmhaMask::IsMasking && BlockFmhaShape::kVHeaddim >= kVNonResidentMinHeaddimNoMask));
+        kD64ReducedVgpr ||
+        ((kM0 >= kVNonResidentMinM0) &&
+         (BlockFmhaShape::kVHeaddim >= kVNonResidentMinHeaddim ||
+          (!FmhaMask::IsMasking && BlockFmhaShape::kVHeaddim >= kVNonResidentMinHeaddimNoMask)));
     static constexpr index_t kN0        = BlockFmhaShape::kN0;
     static constexpr index_t kK0        = BlockFmhaShape::kK0;
     static constexpr index_t kK1        = BlockFmhaShape::kK1;
@@ -102,10 +130,14 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
                                          BiasEnum == BlockAttentionBiasEnum::ALIBI) &&
                                         !kHasBiasGrad;
     // Must match the ConvertQGrad kernel's kPadDqAccRow, which codegen sets alongside.
-    static constexpr bool kPadDqAccRow               = kPadHeadDimQ > 0;
-    static constexpr index_t kPersistentWorkersPerCu = kQKHeaddim <= 32 ? 2 : 1;
-    static constexpr bool kMaskTuned                 = kTunedSched && FmhaMask::IsMasking;
-    static constexpr bool kNoMaskTuned               = kTunedSched && !FmhaMask::IsMasking;
+    static constexpr bool kPadDqAccRow = kPadHeadDimQ > 0;
+    // Deterministic persistent grid in batch mode: two workers per CU for
+    // hdim <= 32 and for two-block instances, one otherwise. Group mode always
+    // uses one (see FmhaBwdDQDKDVKernel::kPersistentWorkersPerCu).
+    static constexpr index_t kPersistentWorkersPerCu =
+        (kQKHeaddim <= 32 || kBlockPerCu >= 2) ? 2 : 1;
+    static constexpr bool kMaskTuned   = kTunedSched && FmhaMask::IsMasking;
+    static constexpr bool kNoMaskTuned = kTunedSched && !FmhaMask::IsMasking;
 
     static_assert(!kUseTrLoad, "This pipeline does not use trload!");
 
@@ -138,13 +170,29 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
     static constexpr index_t kDSSecondBufOffset =
         integer_least_multiple(Policy::template GetSmemSize<Problem>(), 128);
 
-    CK_TILE_HOST_DEVICE static constexpr ck_tile::index_t GetSmemSize()
+    CK_TILE_HOST_DEVICE static constexpr ck_tile::index_t GetSmemSizeNoK()
     {
         if constexpr(kDSDoubleBuf)
             return kDSSecondBufOffset + Policy::template GetSmemSizeSGrad<Problem>();
         else
             return Policy::template GetSmemSize<Problem>();
     }
+    // With kKInLds, K gets a dedicated box past everything else: the staged
+    // region it normally shares is reused by Q/dO/dS during the loop.
+    static constexpr index_t kKResidentOffset = integer_least_multiple(GetSmemSizeNoK(), 128);
+
+    CK_TILE_HOST_DEVICE static constexpr ck_tile::index_t GetSmemSize()
+    {
+        if constexpr(kKInLds)
+            return kKResidentOffset + Policy::template GetSmemSizeK<Problem>();
+        else
+            return GetSmemSizeNoK();
+    }
+    // Two blocks per CU are only real if both fit in LDS (320 KiB on gfx125x,
+    // allocated per workgroup in 512 B granules). Without this a later LDS
+    // increase would silently fall back to one.
+    static_assert(kBlockPerCu < 2 || 2 * integer_least_multiple(GetSmemSize(), 512) <= 320 * 1024,
+                  "two-block variant no longer fits two workgroups in LDS");
 
     // Fold the gemm_4 accumulator so one dQ atomic covers one whole cache line.
     //
@@ -327,8 +375,8 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
             clear_tile(dv_zero);
             return make_tuple(dk_zero, dv_zero);
         }
-        KDataType* k_lds_ptr =
-            static_cast<KDataType*>(static_cast<void*>(static_cast<char*>(smem_ptr)));
+        KDataType* k_lds_ptr = static_cast<KDataType*>(
+            static_cast<void*>(static_cast<char*>(smem_ptr) + (kKInLds ? kKResidentOffset : 0)));
         auto k_lds = make_tensor_view<address_space_enum::lds>(
             k_lds_ptr, Policy::template MakeKLdsWriteBlockDescriptor<Problem>());
 
@@ -425,10 +473,26 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
 
         // K only: V may still be transferring.
         s_wait_tensorcnt_barrier<1>();
-        k_reg_tensor = load_tile(k_lds_read_window);
+        if constexpr(!kKInLds)
+            k_reg_tensor = load_tile(k_lds_read_window);
         block_sync_lds();
 
+        // Unconditional, like v_reg_tensor: with kKInLds reload_kt() overwrites it
+        // before the first read, so the load is dead and dropped.
         auto kt_reg_tensor = load_tile_transpose(kt_lds_read_window);
+        // kKInLds: K/K^T are re-read from the resident K box right before
+        // gemm_0 / gemm_4 instead of being held in VGPRs across the loop. The
+        // box is written once per run (above); between runs the caller's
+        // s_wait_tensorcnt_barrier orders the next TDM write after the last
+        // reload, so no extra sync is needed here.
+        auto reload_k = [&]() {
+            if constexpr(kKInLds)
+                k_reg_tensor = load_tile(k_lds_read_window);
+        };
+        auto reload_kt = [&]() {
+            if constexpr(kKInLds)
+                kt_reg_tensor = load_tile_transpose(kt_lds_read_window);
+        };
 
         // Now V as well. TDM commits on TENSORcnt, not on the LDS or
         // vector-memory counters, so block_sync_lds alone would not fence it.
@@ -973,6 +1037,9 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
                     remove_cvref_t<decltype(dq_atomic_window)>::NumAccess / kKSlices;
 
                 clear_tile(s_acc);
+                reload_k();
+                if constexpr(kPrioGemm)
+                    __builtin_amdgcn_s_setprio(1);
                 static_for<0, kKSlices, 1>{}([&](auto k) {
                     gemm_0.template RunKSlice<k>(s_acc, q_reg_tensor, k_reg_tensor);
                     if constexpr(k == kDotSlice)
@@ -993,13 +1060,20 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
                         __builtin_amdgcn_sched_group_barrier(0x010, kAtomicsPerSlice, 0);
                     }
                 });
+                if constexpr(kPrioGemm)
+                    __builtin_amdgcn_s_setprio(0);
                 if(pending_dq_valid)
                     move_tile_window(dq_dram_window, {kM0, 0});
                 pending_dq_valid = false;
             }
             else
             {
+                reload_k();
+                if constexpr(kPrioGemm)
+                    __builtin_amdgcn_s_setprio(1);
                 s_acc = gemm_0(q_reg_tensor, k_reg_tensor);
+                if constexpr(kPrioGemm)
+                    __builtin_amdgcn_s_setprio(0);
                 flush_pending_dq();
                 dot_reg_tensor = load_tile_transpose(dot_rd_cur);
             }
@@ -1148,7 +1222,11 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
             {
                 v_reg_tensor = load_tile(v_lds_read_window);
             }
+            if constexpr(kPrioGemm)
+                __builtin_amdgcn_s_setprio(1);
             dp_acc = gemm_2(do_reg_tensor, v_reg_tensor);
+            if constexpr(kPrioGemm)
+                __builtin_amdgcn_s_setprio(0);
 
             // Keeps TDM from overwriting an LDS box a wave is still reading.
             // With two or more slots the issue below targets slot kWr == kCur-1,
@@ -1163,8 +1241,12 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
 
             __builtin_amdgcn_sched_barrier(0);
             // STAGE 5, P^T(PGrad^T - D)
-            auto ds                 = SPGradBlockTileType{};
-            constexpr auto ds_spans = decltype(ds)::get_distributed_spans();
+            // kInplaceDS: dS overwrites dP element by element (each element is
+            // read once, then written), so the two fp32 tiles are never live
+            // together.
+            auto ds_storage         = SPGradBlockTileType{};
+            auto& ds                = kInplaceDS ? dp_acc : ds_storage;
+            constexpr auto ds_spans = SPGradBlockTileType::get_distributed_spans();
             sweep_tile_span(ds_spans[number<0>{}], [&](auto idx0) {
                 constexpr auto i_idx = make_tuple(idx0);
                 sweep_tile_span(ds_spans[number<1>{}], [&](auto idx1) {
@@ -1256,7 +1338,7 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
                 block_sync_lds();
             }
             auto ds_reg_tensor = load_tile_transpose(ds_lds_read_window);
-            if constexpr(!kMaskTuned)
+            if constexpr(!kMaskTuned && !kLateQdo)
             {
                 q_reg_tensor = load_tile(q_rd_dst);
                 lse          = load_tile(lse_rd_dst);
@@ -1268,6 +1350,9 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
             // STAGE7 SGrad@K^T Gemm4
             auto dq_acc = QGradBlockTileType{};
             clear_tile(dq_acc);
+            reload_kt();
+            if constexpr(kPrioGemm)
+                __builtin_amdgcn_s_setprio(1);
 
             static_for<0, k4_loops, 1>{}([&](auto i_k4) {
                 auto kt_reg_tensor_slice = get_slice_tile(kt_reg_tensor,
@@ -1278,13 +1363,13 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
                                       sequence<0, i_k4 * kK4>{},
                                       sequence<kM0, (i_k4 + 1) * kK4>{}),
                        kt_reg_tensor_slice);
-                if constexpr(kMaskTuned && i_k4 == 1)
+                if constexpr(!kLateQdo && kMaskTuned && i_k4 == 1)
                 {
                     q_reg_tensor = load_tile(q_rd_dst);
                     lse          = load_tile(lse_rd_dst);
                     __builtin_amdgcn_sched_barrier(0);
                 }
-                if constexpr(kTunedSched && i_k4 == (kMaskTuned ? 1 : 0))
+                if constexpr(!kLateQdo && kTunedSched && i_k4 == (kMaskTuned ? 1 : 0))
                 {
                     do_reg_tensor = load_tile(do_rd_dst);
                     d             = load_tile(d_rd_dst);
@@ -1292,13 +1377,15 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
                 }
             });
 
-            if constexpr(!kTunedSched || k4_loops <= (kMaskTuned ? 1 : 0))
+            if constexpr(kPrioGemm)
+                __builtin_amdgcn_s_setprio(0);
+            if constexpr(!kLateQdo && (!kTunedSched || k4_loops <= (kMaskTuned ? 1 : 0)))
             {
                 do_reg_tensor = load_tile(do_rd_dst);
                 d             = load_tile(d_rd_dst);
             }
 
-            if constexpr(kMaskTuned && k4_loops <= 1)
+            if constexpr(!kLateQdo && kMaskTuned && k4_loops <= 1)
             {
                 q_reg_tensor = load_tile(q_rd_dst);
                 lse          = load_tile(lse_rd_dst);
@@ -1331,6 +1418,17 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
                     update_tile(dq_dram_window, dq_out);
                 }
                 move_tile_window(dq_dram_window, {kM0, 0});
+            }
+
+            if constexpr(kLateQdo)
+            {
+                // Next tile's operands, loaded only once gemm_4 has retired so
+                // they are not live across the dQ gemm. kTdmWaitCnt/barrier
+                // above already made these slots visible.
+                q_reg_tensor  = load_tile(q_rd_dst);
+                lse           = load_tile(lse_rd_dst);
+                do_reg_tensor = load_tile(do_rd_dst);
+                d             = load_tile(d_rd_dst);
             }
 
             i_total_loops += 1;
@@ -1461,6 +1559,7 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
 
         // STAGE 1, Q@K Gemm0
         flush_pending_dq();
+        reload_k();
         s_acc = gemm_0(q_reg_tensor, k_reg_tensor);
 
         // STAGE 2, Scale, Add bias, Mask, Softmax, Dropout
@@ -1600,9 +1699,10 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
         HotLoopScheduler::template GemmStagedScheduler<2>();
         __builtin_amdgcn_sched_barrier(0);
 
-        // STAGE 5, P^T(PGrad^T - D)
-        auto ds                 = SPGradBlockTileType{};
-        constexpr auto ds_spans = decltype(ds)::get_distributed_spans();
+        // STAGE 5, P^T(PGrad^T - D) -- in place over dP as in the hot loop.
+        auto ds_storage         = SPGradBlockTileType{};
+        auto& ds                = kInplaceDS ? dp_acc : ds_storage;
+        constexpr auto ds_spans = SPGradBlockTileType::get_distributed_spans();
         sweep_tile_span(ds_spans[number<0>{}], [&](auto idx0) {
             constexpr auto i_idx = make_tuple(idx0);
             sweep_tile_span(ds_spans[number<1>{}], [&](auto idx1) {
@@ -1665,6 +1765,7 @@ struct BlockFmhaBwdDQDKDVPipelineTdmKRKTR
         // STAGE 7, SGrad@K^T Gemm4
         auto dq_acc = QGradBlockTileType{};
         clear_tile(dq_acc);
+        reload_kt();
 
         static_for<0, k4_loops, 1>{}([&](auto i_k4) {
             auto kt_reg_tensor_slice = get_slice_tile(

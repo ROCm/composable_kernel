@@ -118,7 +118,7 @@ struct LdsShuffle2DEpilogue
      * @details When a row is longer than a wavefront of vectors (X2 > 1, e.g. 512 bf16
      *          columns on wave32), the thread_raked pattern orders a row's X lengths as
      *          (lanes X0, vector X1, iterations X2), so a "vector" strides by the
-     *          iteration count and the store splits into 4-byte pieces. Here they are
+     *          iteration count and the store splits into 4-byte pieces. Here the Xs are
      *          (iterations X2, lanes X0, vector X1): the vector stays innermost and, in each
      *          store, adjacent lanes write adjacent vectors of the row.
      */

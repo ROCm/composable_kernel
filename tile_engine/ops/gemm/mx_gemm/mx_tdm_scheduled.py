@@ -5,8 +5,8 @@
 
 The Python side of MxGemmPipelineAgBgCrCompTDMScheduledPolicy's compile-time rules (in
 include/ck_tile/ops/gemm/pipeline/mx_gemm_pipeline_ag_bg_cr_comp_tdm_scheduled_policy.hpp) and
-the pipeline's shape rules (MxGemmPipelineAgBgCrCompTDMScheduled::GetUnsupportedReason); the two
-must agree.
+the pipeline's problem rules (MxGemmPipelineAgBgCrCompTDMScheduled::GetUnsupportedReasonCode:
+validate()'s shape rules, then trait_reason()'s shape traits); the two must agree.
 
 The tuning knobs (TUNING_DEFAULTS) are the policy's template parameters and the cluster, which
 tile_engine's ``tuning_config`` (or ``pipeline_tuning_config.comp_tdm_scheduled``) section and the dispatcher's config
@@ -17,6 +17,7 @@ tile config and the data types.
 from __future__ import annotations
 
 import itertools
+import math
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -25,34 +26,55 @@ WMMA_K = 128
 WAVE = 32
 WAVES = 4
 BLOCK_K = 32
+#: K values in an FP6 pack (12 bytes): FP6 K is a multiple of this (GetKMultiple).
+FP6_PACK_K = 16
 #: The K of a scale row: four E8M0 scales of BLOCK_K values each ([ceil(K / 128)][MN][4]).
 SCALE_PACK_K = 4 * BLOCK_K
 DATA_PAD_BYTES = 16
 BANK_CYCLE_BYTES = 256
 MXS_BLOCK_BYTES = 256
 MXS_PAD_BYTES = 16
-REGION_ALIGN_BITS = 2048
 SEGMENT_BYTES = 1 << 16
+TDM_PAD_PERIOD_MIN = 8
 TDM_PAD_PERIOD_MAX = 1024
 TDM_PAD_MAX_BYTES = 128 * 4
 LDS_PAD_STEP_BYTES = 8
 I32_SPAN = 1 << 31
 LDS_CAPACITY_BYTES = 327680
 VGPRS = 1024
-CHUNK_BYTES = 16
 LANE_GROUPS = 2
+#: The largest s_wait_dscnt immediate (the policy's kDscntMax).
+DSCNT_MAX = 63
+#: The widest LDS read of a lane, in bytes (the policy's kLdsReadMaxBytes).
+LDS_READ_MAX_BYTES = 16
 
-MX_DTYPES = ("fp4", "fp8", "bf8")
+MX_DTYPES = ("fp4", "fp6", "fp8", "bf8")
+#: Bits per K value of an A or B type (the policy's GetElemBits); "fp6" is pk_fp6x16_t.
+DTYPE_BITS = {"fp4": 4, "fp6": 6, "fp8": 8, "bf8": 8}
 OUT_DTYPES = ("fp8e4m3", "fp16", "bf16")
+#: The LDS buffer counts (the policy's LdsBuffers).
+LDS_BUFFERS = (2, 3)
+#: The GL2 prefetch's granule (the policy's kGl2LineBytes).
+GL2_LINE_BYTES = 256
+#: The largest FP6 wave repeat along M or N with prefetch_lds_read (the policy's
+#: kFp6ReadAheadRepeatMax).
+FP6_READ_AHEAD_REPEAT_MAX = 8
+#: The largest wave repeat along M or N with register_scales (the policy's
+#: kRegisterScalesRepeatMax).
+REGISTER_SCALES_REPEAT_MAX = 8
 
 #: The tuning knobs and their defaults: the cluster and the policy's template parameters
-#: (Gl2PrefetchDistance, PrefetchLdsRead, SplitBLdsRead, InterleaveLdsRegions).
+#: (Gl2PrefetchDistance, PrefetchLdsRead, SplitBLdsRead, InterleaveLdsRegions, LdsBuffers,
+#: GroupLdsReads, RegisterScales).
 TUNING_DEFAULTS: Dict[str, object] = {
     "cluster_dim": (4, 4, 1),
     "gl2_prefetch_distance": 4,
     "prefetch_lds_read": True,
     "split_b_lds_read": True,
     "interleave_lds_regions": True,
+    "lds_buffers": 2,
+    "group_lds_reads": False,
+    "register_scales": False,
 }
 
 #: Shape-dependent code paths of an instance (the Problem's MxTdmScheduledGemmTraits<EdgeM,
@@ -60,7 +82,7 @@ TUNING_DEFAULTS: Dict[str, object] = {
 #: cover. The defaults run any M and N (edge on, as the earlier single edge trait), narrow
 #: offsets and no K tail; they are not MxTdmScheduledGemmTraits<>'s, whose edge is off.
 #: shape_tuning sets them from a problem. Every instance runs any tile count (the pipeline's
-#: TailNumber picks the parity).
+#: TailNumber picks the variant).
 SHAPE_DEFAULTS: Dict[str, object] = {
     "edge_m": True,
     "edge_n": True,
@@ -75,7 +97,9 @@ _WIDE_KEYS = ("wide_a", "wide_b", "wide_d")
 #: The earlier single traits, still accepted: each sets all the traits it stands for.
 SHAPE_ALIASES: Dict[str, Tuple[str, ...]] = {"edge": _EDGE_KEYS, "wide": _WIDE_KEYS}
 
-# The short reason codes, in validate()'s order (MxTdmScheduledReason).
+# The short reason codes (MxTdmScheduledReason): validate()'s, in its order, then
+# validate_instance()'s tail_steps, then trait_reason()'s, then tail_num, which no Python check
+# returns (the TailNumber variant, which a tuning does not choose).
 REASONS = (
     "ok",
     "shape_positive",
@@ -92,7 +116,12 @@ REASONS = (
     "k_short",
     "k_long",
     "split_b_read",
+    "grouped_reads",
+    "fp6_read_ahead_repeat",
+    "register_scales",
     "gl2_distance",
+    "lds_buffers",
+    "lds_buffers_row",
     "cluster_dim",
     "cluster_size",
     "cluster_grid",
@@ -102,6 +131,14 @@ REASONS = (
     "interleave_baseline_split",
     "interleave_capacity",
     "lds_capacity",
+    "tail_steps",
+    "edge_m",
+    "edge_n",
+    "wide_a",
+    "wide_b",
+    "wide_d",
+    "k_tail",
+    "tail_num",
 )
 
 
@@ -122,6 +159,14 @@ def _pow2_ceil(v: int) -> int:
 
 def _is_pow2(v: int) -> bool:
     return v > 0 and (v & (v - 1)) == 0
+
+
+def _is_pad_period(block_bytes: int) -> bool:
+    """Whether the TDM pads every block_bytes itself (the policy's IsPadPeriod): a power of two
+    of 8..1024 B. A data load with another padded block runs in iterate mode."""
+    return TDM_PAD_PERIOD_MIN <= block_bytes <= TDM_PAD_PERIOD_MAX and _is_pow2(
+        block_bytes
+    )
 
 
 @dataclass(frozen=True)
@@ -215,6 +260,9 @@ class MxTdmScheduledSpec:
     prefetch_lds_read: bool = True
     split_b_lds_read: bool = True
     interleave_lds_regions: bool = True
+    lds_buffers: int = 2
+    group_lds_reads: bool = False
+    register_scales: bool = False
     mma: str = "32x16"
     warp_tile_k: int = WMMA_K
     a_dtype: str = "fp4"
@@ -245,23 +293,41 @@ class MxTdmScheduledSpec:
 
     @staticmethod
     def dtype_bits(t: str) -> int:
-        return 4 if t == "fp4" else 8
+        return DTYPE_BITS[t]
 
     @property
     def elem_bits(self) -> int:
         return self.dtype_bits(self.a_dtype)
 
-    @property
-    def k_per_byte(self) -> int:
-        return 8 // self.elem_bits
+    def k_bytes(self, k: int) -> int:
+        """Bytes of k K values of an A or B row (the policy's GetKBytes): 6-bit elements take
+        3 bytes per 4 values."""
+        return k // 4 * 3 if self.elem_bits == 6 else k // (8 // self.elem_bits)
 
     @property
     def step_bytes(self) -> int:
-        return self.warp_tile_k // self.k_per_byte
+        return self.k_bytes(self.warp_tile_k)
+
+    @property
+    def chunk_bytes(self) -> int:
+        """Bytes of a lane's K chunk of a row and K step (the policy's GetChunkBytes)."""
+        return 24 if self.elem_bits == 6 else 16
 
     @property
     def chunks_per_lane(self) -> int:
-        return self.step_bytes // (LANE_GROUPS * CHUNK_BYTES)
+        return self.step_bytes // (LANE_GROUPS * self.chunk_bytes)
+
+    @property
+    def reads_per_fragment(self) -> int:
+        """ds_loads per lane of a row fragment of a K step (the policy's GetReadsPerFragment):
+        the fewest that carry its chunks' bytes, at most LDS_READ_MAX_BYTES each (FP6: three).
+        """
+        return self.chunks_per_lane * self.chunk_bytes // LDS_READ_MAX_BYTES
+
+    @property
+    def region_align(self) -> int:
+        """The alignment of the LDS regions, in bytes (the policy's GetRegionAlign)."""
+        return 256 if self.elem_bits == 8 else 512
 
     @property
     def wave_repeat_m(self) -> int:
@@ -303,7 +369,7 @@ class MxTdmScheduledSpec:
 
     @property
     def packed_k(self) -> int:
-        return self.K // self.k_per_byte
+        return self.k_bytes(self.K)
 
     @property
     def wide_a(self) -> bool:
@@ -328,21 +394,34 @@ class MxTdmScheduledSpec:
         return self.prefetch_lds_read and self.split_b_lds_read
 
     @property
+    def uses_register_scales(self) -> bool:
+        """Whether the scale words bypass LDS (the policy's GetRegisterScales): register_scales
+        with prefetch_lds_read off."""
+        return self.register_scales and not self.prefetch_lds_read
+
+    @property
     def a_scale_reads(self) -> int:
-        return max(1, self.wave_repeat_m // 4)
+        """LDS reads of a K step's A scales (A's part of the policy's GetScaleReads): none with
+        register_scales."""
+        return 0 if self.uses_register_scales else max(1, self.wave_repeat_m // 4)
 
     @property
     def b_scale_reads(self) -> int:
-        return max(1, self.wave_repeat_n // 4)
+        """LDS reads of a K step's B scales (B's part of the policy's GetScaleReads): none with
+        register_scales."""
+        return 0 if self.uses_register_scales else max(1, self.wave_repeat_n // 4)
 
     @property
     def reads_per_step(self) -> int:
-        return (
+        """LDS reads of a K step, clamped to the s_wait_dscnt immediate (the policy's
+        GetReadsPerStep)."""
+        reads = (
             self.a_scale_reads
             + self.b_scale_reads
-            + self.chunks_per_lane
+            + self.reads_per_fragment
             * (self.a_rows * self.wave_repeat_m + self.wave_repeat_n)
         )
+        return min(reads, DSCNT_MAX)
 
     @property
     def late_pending_reads(self) -> int:
@@ -355,13 +434,13 @@ class MxTdmScheduledSpec:
 
     # LDS layout.
     def derived_pads(self) -> Dict[str, Pad]:
-        k_bytes = self.tile_k // self.k_per_byte
+        k_bytes = self.k_bytes(self.tile_k)
 
         def data_block(repeat: int) -> int:
-            block = _round_up(k_bytes, BANK_CYCLE_BYTES)
-            if k_bytes * repeat > BANK_CYCLE_BYTES:
-                block = _round_up(k_bytes * repeat, BANK_CYCLE_BYTES)
-            return block
+            """The policy's GetDataPadBlock: lcm(lane step, bank cycle), the lanes of a lane group
+            reading rows `repeat` apart."""
+            step = repeat * k_bytes
+            return step * BANK_CYCLE_BYTES // math.gcd(step, BANK_CYCLE_BYTES)
 
         def scale_pad(repeat: int) -> Pad:
             per_block = (SCALE_PACK_K // BLOCK_K) * repeat
@@ -370,11 +449,12 @@ class MxTdmScheduledSpec:
             return Pad(MXS_PAD_BYTES, MXS_BLOCK_BYTES)
 
         rm, rn = self.wave_repeat_m, self.wave_repeat_n
+        # With register_scales the scales have no LDS region and no padding.
         return {
             "a": Pad(DATA_PAD_BYTES, data_block(rm)),
             "b": Pad(DATA_PAD_BYTES, data_block(rn)),
-            "a_scale": scale_pad(rm),
-            "b_scale": scale_pad(rn),
+            "a_scale": Pad() if self.uses_register_scales else scale_pad(rm),
+            "b_scale": Pad() if self.uses_register_scales else scale_pad(rn),
         }
 
     def _interleave_placement(
@@ -424,14 +504,16 @@ class MxTdmScheduledSpec:
         return _place(True, comp_b, pair, pair, 2 * pair)
 
     def lds_layout(self) -> LdsLayout:
-        """The LDS layout of a spec whose tile, types and wave group are valid."""
+        """The LDS layout of a spec whose tile, types and wave group are valid (the policy's
+        GetLdsLayout); with register_scales the scale regions are empty, both starting at the B
+        scales' base, with components of 0 bytes."""
         pads = self.derived_pads()
-        row_bytes = self.tile_k // self.k_per_byte
+        row_bytes = self.k_bytes(self.tile_k)
         steps = self.k_steps
         a_rows, b_rows = self.tile_m // 2, self.tile_n // 2
 
         def data_component(rows: int, pad: Pad) -> Tuple[int, int, int]:
-            if pad.on and pad.block_bytes > TDM_PAD_PERIOD_MAX:
+            if pad.on and not _is_pad_period(pad.block_bytes):
                 iterate_rows = pad.block_bytes // row_bytes
                 stride = pad.block_bytes + pad.pad_bytes
                 return _ceil_div(rows, iterate_rows) * stride, iterate_rows, stride
@@ -441,6 +523,8 @@ class MxTdmScheduledSpec:
             return size, 0, 0
 
         def scale_region(rows: int, pad: Pad) -> int:
+            if self.uses_register_scales:
+                return 0
             size = 2 * rows * steps * 4
             return (
                 size // pad.block_bytes * (pad.block_bytes + pad.pad_bytes)
@@ -449,12 +533,14 @@ class MxTdmScheduledSpec:
             )
 
         def scale_component(rows: int, pad: Pad) -> int:
+            if self.uses_register_scales:
+                return 0
             size = steps * rows * 4
             return size + (size // pad.block_bytes * pad.pad_bytes if pad.on else 0)
 
         a_bytes, a_it_rows, a_it_stride = data_component(a_rows, pads["a"])
         b_bytes, b_it_rows, b_it_stride = data_component(b_rows, pads["b"])
-        align = REGION_ALIGN_BITS // self.elem_bits
+        align = self.region_align
         b_scale_region = _round_up(scale_region(b_rows, pads["b_scale"]), align)
         a_scale_region = _round_up(scale_region(a_rows, pads["a_scale"]), align)
         b_end = _round_up(2 * b_bytes, align)
@@ -472,18 +558,22 @@ class MxTdmScheduledSpec:
             )
             if placement.reason != "ok":
                 return LdsLayout(reason=placement.reason)
+        # Buffer i starts i * buffer_stride in (the policy's GetLdsLayout): not aligned, the
+        # stride is natural_stride rounded up to a power of two when the last buffer still fits;
+        # aligned, always a power of two, and lds_buffers strides must fit.
+        buffers = self.lds_buffers
         if placement.aligned:
             buffer_stride = _pow2_ceil(max(natural_stride, placement.span))
-            if 2 * buffer_stride > LDS_CAPACITY_BYTES:
+            if buffers * buffer_stride > LDS_CAPACITY_BYTES:
                 return LdsLayout(reason="interleave_capacity")
-            lds_bytes = max(
-                buffer_stride + baseline_span, buffer_stride + placement.span
-            )
+            last = (buffers - 1) * buffer_stride
+            lds_bytes = max(last + baseline_span, last + placement.span)
         else:
             buffer_stride = natural_stride
-            if natural_stride + _pow2_ceil(natural_stride) <= LDS_CAPACITY_BYTES:
-                buffer_stride = _pow2_ceil(natural_stride)
-            lds_bytes = buffer_stride + baseline_span
+            pow2 = _pow2_ceil(natural_stride)
+            if (buffers - 1) * pow2 + natural_stride <= LDS_CAPACITY_BYTES:
+                buffer_stride = pow2
+            lds_bytes = (buffers - 1) * buffer_stride + baseline_span
         b_scale_base = placement.scale_base
         a_scale_base = b_scale_base + b_scale_region
         a_scale_comp = scale_component(a_rows, pads["a_scale"])
@@ -536,13 +626,15 @@ class MxTdmScheduledSpec:
             return "ok"
         if pad.pad_bytes % LDS_PAD_STEP_BYTES or pad.pad_bytes > TDM_PAD_MAX_BYTES:
             return "lds_pad"
+        # A block that is not a pad period needs iterate mode: data only (row_bytes 0 for the
+        # scales), at least one row, whole rows per block and whole blocks per component.
         block = pad.block_bytes
-        if block <= TDM_PAD_PERIOD_MAX:
-            if block < 8 or not _is_pow2(block):
-                return "lds_pad"
-        elif row_bytes == 0:
-            return "lds_pad"
-        elif block % row_bytes or rows % (block // row_bytes):
+        if not _is_pad_period(block) and (
+            row_bytes == 0
+            or block < row_bytes
+            or block % row_bytes
+            or rows % (block // row_bytes)
+        ):
             return "lds_pad"
         if block % chunk:
             return "lds_pad"
@@ -554,10 +646,13 @@ class MxTdmScheduledSpec:
 
         check_shape: check the rules that need M, N and K (off for a tile-only instance).
         """
+        # FP6 takes any K that is a multiple of 16, below tile_k too (GetKMultiple,
+        # IsKShortAllowed).
+        fp6 = self.a_dtype == "fp6"
         if check_shape:
             if self.M <= 0 or self.N <= 0 or self.K <= 0:
                 return "shape_positive"
-            if self.K % BLOCK_K:
+            if self.K % (FP6_PACK_K if fp6 else BLOCK_K):
                 return "k_scale_block"
         if self.out_dtype not in OUT_DTYPES:
             return "out_dtype"
@@ -569,7 +664,11 @@ class MxTdmScheduledSpec:
         if self.dtype_bits(self.b_dtype) != self.elem_bits:
             return "dtype_width"
         fp4 = self.a_dtype == "fp4"
-        if not (self.tile_k in (128, 256) or (fp4 and self.tile_k in (512, 1024))):
+        if not (
+            self.tile_k in (128, 256)
+            or ((fp4 or fp6) and self.tile_k == 512)
+            or (fp4 and self.tile_k == 1024)
+        ):
             return "tile_k"
         if tuple(self.wave_group) not in ((2, 2), (4, 1), (1, 4)):
             return "wave_group"
@@ -586,16 +685,41 @@ class MxTdmScheduledSpec:
             )
             if mn_span * _ceil_div(self.K, SCALE_PACK_K) * 4 > I32_SPAN:
                 return "scale_span"
-            if self.K < self.tile_k:
+            if self.K < self.tile_k and not fp6:
                 return "k_short"
-            # The loads look max(gl2_prefetch_distance, 2) + 1 tiles past K in i32.
-            lookahead = (max(self.gl2_prefetch_distance, 2) + 1) * self.tile_k
+            # The loads look max(gl2_prefetch_distance, lds_buffers) + 1 tiles past K in i32.
+            lookahead = (
+                max(self.gl2_prefetch_distance, self.lds_buffers) + 1
+            ) * self.tile_k
             if self.K > I32_SPAN - 1 - lookahead:
                 return "k_long"
         if self.split_b_lds_read and (not self.prefetch_lds_read or rn % 2):
             return "split_b_read"
+        if self.group_lds_reads and (
+            not self.prefetch_lds_read or self.split_b_lds_read or self.atom_m != 16
+        ):
+            return "grouped_reads"
+        if fp6 and self.prefetch_lds_read and max(rm, rn) > FP6_READ_AHEAD_REPEAT_MAX:
+            return "fp6_read_ahead_repeat"
+        if self.register_scales and (
+            self.prefetch_lds_read
+            or self.atom_m != 16
+            or max(rm, rn) > REGISTER_SCALES_REPEAT_MAX
+        ):
+            return "register_scales"
         if self.gl2_prefetch_distance != 0 and not 2 <= self.gl2_prefetch_distance <= 8:
             return "gl2_distance"
+        if self.lds_buffers not in LDS_BUFFERS:
+            return "lds_buffers"
+        # The GL2 prefetch of rows that divide a line follows the tile index's parity, which a
+        # tile's buffer gives at compile time only with two buffers.
+        row_bytes = self.k_bytes(self.tile_k)
+        if (
+            self.lds_buffers != 2
+            and row_bytes < GL2_LINE_BYTES
+            and GL2_LINE_BYTES % row_bytes == 0
+        ):
+            return "lds_buffers_row"
         cx, cy, cz = self.cluster_dim
         if cx < 1 or cy < 1 or cz < 1:
             return "cluster_dim"
@@ -605,7 +729,6 @@ class MxTdmScheduledSpec:
         if check_shape and (gx % cx or gy % cy):
             return "cluster_grid"
         pads = self.derived_pads()
-        row_bytes = self.tile_k // self.k_per_byte
         checks = (
             (pads["a"], self.tile_m // 2, 16, True),
             (pads["b"], self.tile_n // 2, 16, True),
@@ -619,7 +742,7 @@ class MxTdmScheduledSpec:
             if (
                 data
                 and pad.on
-                and pad.block_bytes <= TDM_PAD_PERIOD_MAX
+                and _is_pad_period(pad.block_bytes)
                 and (pad.block_bytes % row_bytes)
             ):
                 return "lds_pad"
@@ -649,6 +772,12 @@ class MxTdmScheduledSpec:
             name += "_hplrnone"
         if not self.interleave_lds_regions:
             name += "_lsi0"
+        if self.lds_buffers != 2:
+            name += f"_lb{self.lds_buffers}"
+        if self.group_lds_reads:
+            name += "_rg"
+        if self.register_scales:
+            name += "_sreg"
         if with_shape_parts and self.mma == "16x16":
             name += "_mma16"
         return name
@@ -687,10 +816,18 @@ def normalize_tuning(tuning: Optional[Dict]) -> Dict[str, object]:
         "prefetch_lds_read",
         "split_b_lds_read",
         "interleave_lds_regions",
+        "group_lds_reads",
+        "register_scales",
         *_EDGE_KEYS,
         *_WIDE_KEYS,
     ):
         out[key] = bool(out[key])
+    buffers = out["lds_buffers"]
+    if isinstance(buffers, bool) or int(buffers) != buffers:
+        raise ValueError(
+            f"comp_tdm_scheduled lds_buffers must be an integer: {buffers!r}"
+        )
+    out["lds_buffers"] = int(buffers)
     out["tail_steps"] = int(out["tail_steps"])
     return out
 
@@ -702,7 +839,8 @@ def is_default_tuning(tuning: Optional[Dict]) -> bool:
 
 def schedule_tunings() -> List[Dict[str, object]]:
     """Tunings that reach every tile-dependent outcome of validate() (the defaults first): the
-    knobs a tile's validity turns on are SplitBLdsRead, PrefetchLdsRead and InterleaveLdsRegions.
+    knobs a tile's validity turns on are SplitBLdsRead, PrefetchLdsRead, InterleaveLdsRegions,
+    LdsBuffers, GroupLdsReads and RegisterScales.
     """
     return [
         normalize_tuning(
@@ -710,10 +848,18 @@ def schedule_tunings() -> List[Dict[str, object]]:
                 "split_b_lds_read": split_b,
                 "prefetch_lds_read": prefetch,
                 "interleave_lds_regions": interleave,
+                "lds_buffers": buffers,
+                "group_lds_reads": grouped,
+                "register_scales": registers,
             }
         )
-        for split_b, prefetch, interleave in itertools.product(
-            (True, False), (True, False), (True, False)
+        for registers, grouped, buffers, split_b, prefetch, interleave in itertools.product(
+            (False, True),
+            (False, True),
+            LDS_BUFFERS,
+            (True, False),
+            (True, False),
+            (True, False),
         )
     ]
 
@@ -778,6 +924,9 @@ def spec_from_tile(
         prefetch_lds_read=t["prefetch_lds_read"],
         split_b_lds_read=t["split_b_lds_read"],
         interleave_lds_regions=t["interleave_lds_regions"],
+        lds_buffers=t["lds_buffers"],
+        group_lds_reads=t["group_lds_reads"],
+        register_scales=t["register_scales"],
         mma=mma,
         warp_tile_k=warp_tile_k,
         a_dtype=a_dtype,
@@ -831,6 +980,20 @@ def validate_instance(spec: MxTdmScheduledSpec, tuning: Optional[Dict]) -> str:
     return "ok"
 
 
+def trait_reason(spec: MxTdmScheduledSpec, tuning: Optional[Dict]) -> str:
+    """ "ok" if the instance of a tuning has the shape traits spec's M x N x K problem needs, else
+    the first it lacks, in the order of the pipeline's GetUnsupportedReasonCode (its last check,
+    tail_num, is the TailNumber variant, which a tuning does not choose). The pipeline checks the
+    traits only on a problem its shape rules take: call it when spec.validate() is "ok"."""
+    t = normalize_tuning(tuning)
+    for trait in (*_EDGE_KEYS, *_WIDE_KEYS):
+        if getattr(spec, trait) and not t[trait]:
+            return trait
+    if spec.tail_steps != t["tail_steps"]:
+        return "k_tail"
+    return "ok"
+
+
 def cpp_cluster_sequence(tuning: Optional[Dict]) -> str:
     """The ClusterTileGemmShape cluster of a tuning: (M tiles, N tiles, 1) = (y, x, 1)."""
     cx, cy, _ = normalize_tuning(tuning)["cluster_dim"]
@@ -838,14 +1001,24 @@ def cpp_cluster_sequence(tuning: Optional[Dict]) -> str:
 
 
 def cpp_policy_type(tuning: Optional[Dict]) -> str:
-    """The MxGemmPipelineAgBgCrCompTDMScheduledPolicy<...> spelling of a tuning's other knobs."""
+    """The MxGemmPipelineAgBgCrCompTDMScheduledPolicy<...> spelling of a tuning's other knobs.
+    The defaulted parameters after InterleaveLdsRegions (LdsBuffers 2, GroupLdsReads false,
+    RegisterScales false) are spelled up to the last one that is not its default, as C++ fills
+    in the rest."""
     t = normalize_tuning(tuning)
     knobs = ("prefetch_lds_read", "split_b_lds_read", "interleave_lds_regions")
-    flags = ", ".join("true" if t[k] else "false" for k in knobs)
-    return (
-        f"ck_tile::MxGemmPipelineAgBgCrCompTDMScheduledPolicy<{t['gl2_prefetch_distance']}, "
-        f"{flags}>"
-    )
+    args = [str(t["gl2_prefetch_distance"])]
+    args += ["true" if t[k] else "false" for k in knobs]
+    # (spelling, default spelling) of the defaulted parameters, in the policy's order.
+    defaulted = [
+        (str(t["lds_buffers"]), "2"),
+        ("true" if t["group_lds_reads"] else "false", "false"),
+        ("true" if t["register_scales"] else "false", "false"),
+    ]
+    while defaulted and defaulted[-1][0] == defaulted[-1][1]:
+        defaulted.pop()
+    args += [spelling for spelling, _ in defaulted]
+    return f"ck_tile::MxGemmPipelineAgBgCrCompTDMScheduledPolicy<{', '.join(args)}>"
 
 
 def cpp_kernel_traits(spec: MxTdmScheduledSpec, tuning: Optional[Dict]) -> str:
@@ -874,5 +1047,6 @@ __all__ = [
     "schedule_tunings",
     "shape_tuning",
     "spec_from_tile",
+    "trait_reason",
     "validate_instance",
 ]

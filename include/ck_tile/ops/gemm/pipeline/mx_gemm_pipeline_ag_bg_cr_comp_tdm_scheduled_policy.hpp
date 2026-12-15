@@ -17,9 +17,11 @@
 
 namespace ck_tile {
 
-/// Why a Problem and policy do not build, or an M x N x K problem does not run, in the order the
-/// checks run: the problem's shape, the types and tile, the policy's knobs, the cluster, the LDS
-/// layout. Ok when it builds.
+/// Why a Problem and policy do not build (GetReason), or an instance does not run an M x N x K
+/// problem (the pipeline's GetUnsupportedReasonCode): the types, tile, knobs, cluster and LDS
+/// layout, with the problem's shape rules among them, in the order tile_engine's
+/// mx_tdm_scheduled.py validator checks them; then the instance's TailSteps; then the shape traits
+/// and TailNum an M x N x K problem needs of the instance. Ok when it builds and runs.
 enum class MxTdmScheduledReason : int
 {
     Ok,
@@ -37,7 +39,12 @@ enum class MxTdmScheduledReason : int
     KShort,
     KLong,
     SplitBRead,
+    GroupedReads,
+    Fp6ReadAheadRepeat,
+    RegisterScales,
     Gl2Distance,
+    LdsBuffers,
+    LdsBuffersRow,
     ClusterDim,
     ClusterSize,
     ClusterGrid,
@@ -46,7 +53,15 @@ enum class MxTdmScheduledReason : int
     InterleaveRepeat,
     InterleaveBaselineSplit,
     InterleaveCapacity,
-    LdsCapacity
+    LdsCapacity,
+    TailSteps,
+    EdgeM,
+    EdgeN,
+    WideA,
+    WideB,
+    WideD,
+    KTail,
+    TailNum
 };
 
 /// The short code of a reason, as tile_engine's mx_tdm_scheduled.py validator reports it.
@@ -69,7 +84,12 @@ CK_TILE_HOST_DEVICE constexpr const char* mx_tdm_scheduled_reason_code(MxTdmSche
     case MxTdmScheduledReason::KShort: return "k_short";
     case MxTdmScheduledReason::KLong: return "k_long";
     case MxTdmScheduledReason::SplitBRead: return "split_b_read";
+    case MxTdmScheduledReason::GroupedReads: return "grouped_reads";
+    case MxTdmScheduledReason::Fp6ReadAheadRepeat: return "fp6_read_ahead_repeat";
+    case MxTdmScheduledReason::RegisterScales: return "register_scales";
     case MxTdmScheduledReason::Gl2Distance: return "gl2_distance";
+    case MxTdmScheduledReason::LdsBuffers: return "lds_buffers";
+    case MxTdmScheduledReason::LdsBuffersRow: return "lds_buffers_row";
     case MxTdmScheduledReason::ClusterDim: return "cluster_dim";
     case MxTdmScheduledReason::ClusterSize: return "cluster_size";
     case MxTdmScheduledReason::ClusterGrid: return "cluster_grid";
@@ -79,6 +99,14 @@ CK_TILE_HOST_DEVICE constexpr const char* mx_tdm_scheduled_reason_code(MxTdmSche
     case MxTdmScheduledReason::InterleaveBaselineSplit: return "interleave_baseline_split";
     case MxTdmScheduledReason::InterleaveCapacity: return "interleave_capacity";
     case MxTdmScheduledReason::LdsCapacity: return "lds_capacity";
+    case MxTdmScheduledReason::TailSteps: return "tail_steps";
+    case MxTdmScheduledReason::EdgeM: return "edge_m";
+    case MxTdmScheduledReason::EdgeN: return "edge_n";
+    case MxTdmScheduledReason::WideA: return "wide_a";
+    case MxTdmScheduledReason::WideB: return "wide_b";
+    case MxTdmScheduledReason::WideD: return "wide_d";
+    case MxTdmScheduledReason::KTail: return "k_tail";
+    case MxTdmScheduledReason::TailNum: return "tail_num";
     }
     return "unknown";
 }
@@ -91,27 +119,42 @@ CK_TILE_HOST_DEVICE constexpr const char* mx_tdm_scheduled_reason_message(MxTdmS
     case MxTdmScheduledReason::Ok: return "ok";
     case MxTdmScheduledReason::ShapePositive: return "M, N and K must be positive";
     case MxTdmScheduledReason::KScaleBlock:
-        return "K must be a multiple of 32: each E8M0 scale covers 32 K values";
+        return "K must be a multiple of 32 for fp4 and 8-bit types (one E8M0 scale per 32 K "
+               "values) and of 16 for fp6 (whole 16-value packs)";
     case MxTdmScheduledReason::OutDtype: return "out_dtype must be one of fp8e4m3, fp16, bf16";
     case MxTdmScheduledReason::TileMN: return "tile_m and tile_n must be in 16, 32, 64, 128, 256";
-    case MxTdmScheduledReason::Dtype: return "a_dtype and b_dtype must be in fp4, fp8, bf8";
+    case MxTdmScheduledReason::Dtype: return "a_dtype and b_dtype must be in fp4, fp6, fp8, bf8";
     case MxTdmScheduledReason::DtypeWidth:
-        return "a_dtype and b_dtype must have the same width (no FP4 x 8-bit)";
+        return "a_dtype and b_dtype must have the same width (no FP4, FP6 and 8-bit mixes)";
     case MxTdmScheduledReason::TileK:
-        return "tile_k must be in 128, 256, 512, 1024 for fp4 and 128, 256 for 8-bit types";
+        return "tile_k must be 128, 256, 512 or 1024 for fp4; 128, 256 or 512 for fp6; 128 or 256 "
+               "for 8-bit types";
     case MxTdmScheduledReason::WaveGroup: return "wave_group must be 2x2, 4x1 or 1x4 (4 waves)";
-    case MxTdmScheduledReason::Mma: return "mma must be 32x16 or 16x16 for fp4 and 16x16 for 8-bit";
+    case MxTdmScheduledReason::Mma:
+        return "mma must be 32x16 or 16x16 for fp4 and 16x16 for fp6 and 8-bit types";
     case MxTdmScheduledReason::TileAtoms: return "the tile must hold whole WMMA atoms per wave";
     case MxTdmScheduledReason::ScaleSpan:
         return "A and B scale bytes must each be at most 2^31 (i32 offsets)";
-    case MxTdmScheduledReason::KShort: return "K must hold at least one full tile";
+    case MxTdmScheduledReason::KShort:
+        return "K must hold at least one full tile for fp4 and 8-bit types";
     case MxTdmScheduledReason::KLong:
-        return "K plus the K the loads look ahead (max(gl2_prefetch_distance, 2) + 1 tiles) must "
-               "fit in i32";
+        return "K plus the K the loads look ahead (max(gl2_prefetch_distance, lds_buffers) + 1 "
+               "tiles) must fit in i32";
     case MxTdmScheduledReason::SplitBRead:
         return "SplitBLdsRead needs PrefetchLdsRead and an even N wave repeat";
+    case MxTdmScheduledReason::GroupedReads:
+        return "GroupLdsReads needs PrefetchLdsRead, no SplitBLdsRead and the 16x16 atom";
+    case MxTdmScheduledReason::Fp6ReadAheadRepeat:
+        return "fp6 with PrefetchLdsRead needs wave repeats of at most 8 along M and N";
+    case MxTdmScheduledReason::RegisterScales:
+        return "RegisterScales needs PrefetchLdsRead off, the 16x16 atom and wave repeats of at "
+               "most 8 along M and N";
     case MxTdmScheduledReason::Gl2Distance:
         return "gl2_prefetch_distance must be 0 (off) or 2..8 tiles";
+    case MxTdmScheduledReason::LdsBuffers: return "lds_buffers must be 2 or 3";
+    case MxTdmScheduledReason::LdsBuffersRow:
+        return "lds_buffers 3 cannot take A and B rows of a K tile that divide a 256 B GL2 line "
+               "(64 or 128 B)";
     case MxTdmScheduledReason::ClusterDim: return "cluster_dim must be a positive (x, y, z) triple";
     case MxTdmScheduledReason::ClusterSize:
         return "cluster_dim must be 2D with at most 16 workgroups";
@@ -127,6 +170,20 @@ CK_TILE_HOST_DEVICE constexpr const char* mx_tdm_scheduled_reason_message(MxTdmS
     case MxTdmScheduledReason::InterleaveCapacity:
         return "InterleaveLdsRegions: the aligned layout needs more LDS than fits";
     case MxTdmScheduledReason::LdsCapacity: return "LDS bytes exceed the 327680 B of gfx1250";
+    case MxTdmScheduledReason::TailSteps:
+        return "tail_steps must be 0 or more and below the WMMA K steps of a tile";
+    case MxTdmScheduledReason::EdgeM:
+        return "M is not a multiple of tile_m: needs an EdgeM instance";
+    case MxTdmScheduledReason::EdgeN:
+        return "N is not a multiple of tile_n: needs an EdgeN instance";
+    case MxTdmScheduledReason::WideA: return "A's offsets pass 2^31: needs a WideA instance";
+    case MxTdmScheduledReason::WideB: return "B's offsets pass 2^31: needs a WideB instance";
+    case MxTdmScheduledReason::WideD: return "D's offsets pass 2^31: needs a WideD instance";
+    case MxTdmScheduledReason::KTail:
+        return "the K tail (K mod tile_k, in WMMA K steps) is not the instance's TailSteps";
+    case MxTdmScheduledReason::TailNum:
+        return "the loop's K tile count modulo the LDS buffer count is not the instance's "
+               "TailNum (the pipeline's TailHandler picks it)";
     }
     return "unknown";
 }
@@ -144,7 +201,8 @@ CK_TILE_HOST_DEVICE constexpr const char* mx_tdm_scheduled_reason_message(MxTdmS
  * The edge and wide paths are
  * supersets of the ones they replace (an edge kernel runs whole tiles, a wide one narrow offsets),
  * so one instance serves every problem its traits cover; TailSteps must be the problem's. The
- * parity of the loop's tile count is the pipeline's TailNumber, chosen at run time.
+ * loop's tile count modulo the LDS buffer count (its parity with 2 buffers) is the pipeline's
+ * TailNumber, chosen at run time.
  * MxTdmScheduledSelectTraits gives the values an M x N x K problem needs.
  */
 template <bool EdgeM_        = false,
@@ -191,6 +249,45 @@ struct MxTdmScheduledShapeTraits
     index_t tail_steps;
 };
 
+namespace mx_tdm_scheduled {
+
+/// Bits per K value of an A or B type, whose sizeof(T) bytes hold numeric_traits<T>::PackedSize
+/// values: 4 for pk_fp4_t, 6 for pk_fp6x16_t, 8 for fp8_t and bf8_t. Wider types count as 8: the
+/// policy takes only the 4-, 6- and 8-bit MX types (GetReason rejects the others), and 8 keeps the
+/// byte math of such a rejected instance defined.
+template <typename T>
+CK_TILE_HOST_DEVICE constexpr index_t elem_bits()
+{
+    constexpr index_t packed = numeric_traits<remove_cvref_t<T>>::PackedSize;
+    // Protects k_bytes and the row strides (sizeof(T) / PackedSize bytes per K value): sizeof(T)
+    // must hold PackedSize values of a whole number of bits. They then agree for every type of at
+    // most 8 bits; GetReason's Dtype rule rejects the wider ones, which count as 8 here.
+    static_assert(sizeof(T) * 8 % packed == 0,
+                  "comp_tdm_scheduled: sizeof(T) * 8 must be a multiple of PackedSize");
+    constexpr index_t bits = static_cast<index_t>(sizeof(T) * 8) / packed;
+    return bits < 8 ? bits : 8;
+}
+
+/// Bytes of k K values of an A or B row of T, for k >= 0 (a multiple of 4 with 6-bit types, which
+/// take 3 bytes per 4 values). The policy's GetKBytes (in index_t, which divides by a power of two
+/// with a shift) and MxTdmScheduledSelectTraits (in long_index_t) both count K bytes with it.
+template <typename T, typename Int>
+CK_TILE_HOST_DEVICE constexpr Int k_bytes(Int k)
+{
+    constexpr index_t bits = elem_bits<T>();
+    if constexpr(std::is_same_v<Int, index_t>)
+    {
+        if constexpr(bits == 6)
+            return integer_divide_nonnegative<4>(k) * 3;
+        else
+            return integer_divide_nonnegative<8 / bits>(k);
+    }
+    else
+        return bits == 6 ? k / 4 * 3 : k / (8 / bits);
+}
+
+} // namespace mx_tdm_scheduled
+
 /**
  * @brief The MxTdmScheduledGemmTraits an M x N x K problem needs from an instance of Problem's
  *        tile and types.
@@ -201,13 +298,13 @@ MxTdmScheduledSelectTraits(long_index_t M, long_index_t N, long_index_t K)
 {
     using Shape                 = typename Problem::BlockGemmShape;
     constexpr long_index_t span = 1ll << 31;
-    constexpr index_t k_per_byte =
-        std::is_same_v<remove_cvref_t<typename Problem::ADataType>, pk_fp4_t> ? 2 : 1;
     const long_index_t span_m   = integer_least_multiple(M, Shape::kM);
     const long_index_t span_n   = integer_least_multiple(N, Shape::kN);
-    const long_index_t packed_k = K / k_per_byte;
-    constexpr index_t atom_k    = Shape::WarpTile::at(number<2>{});
-    const long_index_t k_tail   = K % Shape::kK;
+    // Bytes of an A or B row, as the policy's GetKBytes in 64-bit arithmetic.
+    const long_index_t packed_k =
+        mx_tdm_scheduled::k_bytes<remove_cvref_t<typename Problem::ADataType>>(K);
+    constexpr index_t atom_k  = Shape::WarpTile::at(number<2>{});
+    const long_index_t k_tail = K % Shape::kK;
     return {M % Shape::kM != 0,
             N % Shape::kN != 0,
             span_m * packed_k > span,
@@ -223,9 +320,12 @@ MxTdmScheduledSelectTraits(long_index_t M, long_index_t N, long_index_t K)
  * @brief Problem of MxGemmPipelineAgBgCrCompTDMScheduled: E = A @ B^T.
  *
  * A is M x K and B is N x K, both K-contiguous (RCR); E is M x N row-major. A and B are
- * pk_fp4_t, fp8_t or bf8_t of the same width, with one E8M0 scale per 32 K values in the K-major
- * layout [ceil(K / 128)][M or N][4] (see mx_scale_to_kmajor in host/mx_processing.hpp). ODataType
- * (E) is fp8_t (saturating), half_t or bf16_t.
+ * pk_fp4_t, pk_fp6x16_t, fp8_t or bf8_t of the same width, with one E8M0 scale per 32 K values in
+ * the K-major layout [ceil(K / 128)][M or N][4] (see mx_scale_to_kmajor in
+ * host/mx_processing.hpp). ODataType (E) is fp8_t (saturating), half_t or bf16_t. K is a multiple
+ * of 32 and at least tile_k; FP6 K is any multiple of 16 (whole 16-value packs). A partial last
+ * tile is zero-filled past K by the TDM, so the last FP6 scale may cover the K % 32 values left;
+ * every scale, padding included, must be finite.
  *
  * BlockGemmShape is a TileGemmShape: block tile (tile_m, tile_n, tile_k), block warps 2x2x1,
  * 4x1x1 or 1x4x1 and warp tile 32x16x128 (FP4) or 16x16x128: the scaled WMMA atom. A
@@ -238,9 +338,10 @@ MxTdmScheduledSelectTraits(long_index_t M, long_index_t N, long_index_t K)
  * pipeline is one explicitly scheduled loop in which every wave interleaves its LDS reads and
  * WMMAs.
  *
- * TailNum is the K loop's variant, as in CK's GemmPipelineProblem: TailNumber::One (an odd count
- * of whole K tiles) or Two (even), picked on the host by the pipeline's TailHandler, one kernel
- * per variant; TailNumber::Full runs any count, its odd tile chosen at run time.
+ * TailNum is the K loop's variant, as in CK's GemmPipelineProblem: TailNumber N for a count of
+ * whole K tiles congruent to N modulo the policy's LdsBuffers (One and Two; Three with 3 buffers;
+ * with 2, One is odd and Two even), picked on the host by the pipeline's TailHandler, one kernel
+ * per variant; TailNumber::Full runs any count, its remainder chosen at run time.
  */
 template <typename ADataType_,
           typename BDataType_,
@@ -257,8 +358,9 @@ struct MxGemmTdmScheduledProblem
 
     static constexpr auto TailNum = TailNum_;
     static_assert(TailNum == TailNumber::One || TailNum == TailNumber::Two ||
-                      TailNum == TailNumber::Full,
-                  "comp_tdm_scheduled: TailNum is TailNumber::One, Two or Full");
+                      TailNum == TailNumber::Three || TailNum == TailNumber::Full,
+                  "comp_tdm_scheduled: TailNum is TailNumber::One, Two, Three (3 LDS buffers) or "
+                  "Full");
     /// This Problem with TailNum T.
     template <TailNumber T>
     using WithTailNum = MxGemmTdmScheduledProblem<ADataType_,
@@ -305,24 +407,52 @@ struct InvalidTuning<MxTdmScheduledReason::Ok>
  *                              Needs PrefetchLdsRead and an even N wave repeat.
  * @tparam InterleaveLdsRegions Place the A and B components in different 64 KiB LDS segments
  *                              (GetInterleavePlacement). Off: the regions follow one another.
+ * @tparam LdsBuffers           K tiles the LDS holds, each in its own buffer: 2 or 3. Tile k
+ *                              refills its buffer with tile k + LdsBuffers, so a tile's loads
+ *                              have LdsBuffers - 1 tiles of compute to land. A and B rows that
+ *                              divide a GL2 line (64 or 128 B) need 2: their GL2 prefetch
+ *                              follows the parity of the tile index (GetGl2DataLines).
+ * @tparam GroupLdsReads        A K step's WMMAs run in L order (GetLOrderWmma) in GetReadGroups
+ *                              WMMA chunks, and the next K step's reads go out in as many groups:
+ *                              group g after chunk g and the last group after the same chunk as
+ *                              the one before it, so that none follows the last of two or more
+ *                              chunks (GetGroupWmmaChunk). Group g reads A row g and B fragment g,
+ *                              group 0 the scales first. Off: the hot loop hints spread the reads
+ *                              over the WMMAs (one block in the source order). Needs
+ *                              PrefetchLdsRead, no SplitBLdsRead and the 16x16 atom.
+ * @tparam RegisterScales       The E8M0 scale words bypass LDS: each tile loads the next tile's
+ *                              from the K-major scales in global memory into registers with
+ *                              buffer loads (the first tile's before the K loop), so there are no
+ *                              scale TDM loads, scale LDS regions or scale reads. Off: the TDM
+ *                              stages the scales in LDS with the tile. A lane holds GetScaleWords
+ *                              words of an operand per K step: lanes 0-15 those of the first half
+ *                              of the wave's repeats, lanes 16-31 those of the second (with one
+ *                              repeat both hold its word), and each WMMA's scale selector picks
+ *                              the half. Needs PrefetchLdsRead off, the 16x16 atom and wave
+ *                              repeats of at most 8 along M and N.
  */
 template <index_t Gl2PrefetchDistance = 4,
           bool PrefetchLdsRead        = true,
           bool SplitBLdsRead          = true,
-          bool InterleaveLdsRegions   = true>
+          bool InterleaveLdsRegions   = true,
+          index_t LdsBuffers          = 2,
+          bool GroupLdsReads          = false,
+          bool RegisterScales         = false>
 struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
 {
     static constexpr index_t kGl2PrefetchDistance = Gl2PrefetchDistance;
     static constexpr bool kPrefetchLdsRead        = PrefetchLdsRead;
     static constexpr bool kSplitBLdsRead          = SplitBLdsRead;
     static constexpr bool kInterleaveLdsRegions   = InterleaveLdsRegions;
+    static constexpr index_t kLdsBuffers          = LdsBuffers;
+    static constexpr bool kGroupLdsReads          = GroupLdsReads;
+    static constexpr bool kRegisterScales         = RegisterScales;
 
     /// K of the scaled WMMA atom, the warp tile's K.
     static constexpr index_t kAtomK = 128;
     /// gfx1250 runs wave32; get_warp_size() is the compiler pass's wave size, 64 in the host pass.
     static constexpr index_t kWaveSize = 32;
-    /// A lane's K chunk of a row and K step; the lane groups (lane / 16) read side by side.
-    static constexpr index_t kChunkBytes = 16;
+    /// Lane groups (lane / 16) of a K step: their K chunks (GetChunkBytes) lie side by side.
     static constexpr index_t kLaneGroups = 2;
     /// The GL2 prefetch's granule.
     static constexpr index_t kGl2LineBytes = 256;
@@ -330,20 +460,30 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
     static constexpr index_t kLdsCapacityBytes = 327680;
     /// The largest s_wait_dscnt immediate.
     static constexpr index_t kDscntMax = 63;
+    /// The widest LDS read of a lane: 16 B (ds_load_b128, ds_load_2addr_b64).
+    static constexpr index_t kLdsReadMaxBytes = 16;
     /// VGPRs per lane, which bound the accumulators.
     static constexpr index_t kVgprs = 1024;
+    /// The largest FP6 wave repeat along M or N with PrefetchLdsRead: at 16 the read-ahead
+    /// fragments (12 VGPRs each, two K steps' worth) and the accumulators spill inside the K loop.
+    static constexpr index_t kFp6ReadAheadRepeatMax = 8;
+    /// The largest wave repeat along M or N with RegisterScales: at 16 a lane holds 8 words of
+    /// the operand per K step, twice (the tile's and the next tile's), beside the fragments and
+    /// accumulators, and the K loop spills.
+    static constexpr index_t kRegisterScalesRepeatMax = 8;
 
-    /// Whether T is an A or B type: pk_fp4_t, fp8_t or bf8_t.
+    /// Whether T is an A or B type: pk_fp4_t, pk_fp6x16_t, fp8_t or bf8_t.
     template <typename T>
     CK_TILE_HOST_DEVICE static constexpr bool IsMxDataType()
     {
-        return std::is_same_v<T, pk_fp4_t> || std::is_same_v<T, fp8_t> || std::is_same_v<T, bf8_t>;
+        return std::is_same_v<T, pk_fp4_t> || std::is_same_v<T, pk_fp6x16_t> ||
+               std::is_same_v<T, fp8_t> || std::is_same_v<T, bf8_t>;
     }
-    /// Bits of an A or B element.
+    /// Bits per K value of an A or B type.
     template <typename T>
     CK_TILE_HOST_DEVICE static constexpr index_t GetElemBits()
     {
-        return std::is_same_v<T, pk_fp4_t> ? 4 : 8;
+        return mx_tdm_scheduled::elem_bits<T>();
     }
     /// Whether ODataType is fp8_t, half_t or bf16_t.
     template <typename T>
@@ -426,31 +566,68 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
         return IsMma32<Problem>() ? 16 : 8;
     }
 
-    /// K values per byte of A and B (2 for FP4).
+    /// Bytes of k K values of an A or B row, for k >= 0 (mx_tdm_scheduled::k_bytes).
     template <typename Problem>
-    CK_TILE_HOST_DEVICE static constexpr index_t GetKPerByte()
+    CK_TILE_HOST_DEVICE static constexpr index_t GetKBytes(index_t k)
     {
-        return 8 / GetElemBits<typename Problem::ADataType>();
+        return mx_tdm_scheduled::k_bytes<remove_cvref_t<typename Problem::ADataType>>(k);
+    }
+
+    /// The multiple of K: 32 (one E8M0 scale per 32 K values), or 16 for FP6 (whole 16-value
+    /// packs of 12 bytes; the last scale may then cover the K % 32 values left).
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr index_t GetKMultiple()
+    {
+        return GetElemBits<typename Problem::ADataType>() == 6 ? 16 : 32;
+    }
+
+    /// Whether K may be shorter than tile_k (FP6): its one partial tile (a K tail, or a loop tile
+    /// when it needs every K step) is then the only tile, and the loads past K reload tile 0.
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr bool IsKShortAllowed()
+    {
+        return GetElemBits<typename Problem::ADataType>() == 6;
     }
 
     /// Bytes of a 128-wide K step in an A or B row.
     template <typename Problem>
     CK_TILE_HOST_DEVICE static constexpr index_t GetStepBytes()
     {
-        return kAtomK / GetKPerByte<Problem>();
+        return GetKBytes<Problem>(kAtomK);
     }
 
-    /// 16-byte LDS reads per lane per A or B row fragment, and the byte offset of read i; lane
-    /// group g reads kChunkBytes * g further.
+    /// Bytes of a lane's K chunk of a row and K step: 32 K values of FP4 (16 B) or FP6 (24 B),
+    /// 16 K values of the 8-bit types (16 B).
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr index_t GetChunkBytes()
+    {
+        return GetElemBits<typename Problem::ADataType>() == 6 ? 24 : 16;
+    }
+
+    /// K chunks per lane of an A or B row fragment, and the byte offset of chunk i; lane group g
+    /// reads GetChunkBytes() * g further.
     template <typename Problem>
     CK_TILE_HOST_DEVICE static constexpr index_t GetChunksPerLane()
     {
-        return GetStepBytes<Problem>() / (kLaneGroups * kChunkBytes);
+        return GetStepBytes<Problem>() / (kLaneGroups * GetChunkBytes<Problem>());
     }
     template <typename Problem>
     CK_TILE_HOST_DEVICE static constexpr index_t GetChunkOffset(index_t i)
     {
-        return i * kLaneGroups * kChunkBytes;
+        return i * kLaneGroups * GetChunkBytes<Problem>();
+    }
+
+    /// LDS reads (ds_loads) per lane of an A or B row fragment of one K step: the fewest that
+    /// carry its chunks' bytes, no LDS read taking more than kLdsReadMaxBytes per lane. FP4 and
+    /// the 8-bit types read each 16 B chunk in one ds_load (2 and 4); FP6 reads its two 24 B
+    /// chunks (48 B: 3) in 8 B pieces (MakeLdsReadDistribution), which LLVM pairs into
+    /// ds_load_2addr_b64. The waits that count reads (GetReadsPerStep, the refill's s_wait_dscnt)
+    /// hold only while this is at most the ds_loads a fragment issues, which the fewest possible
+    /// always is.
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr index_t GetReadsPerFragment()
+    {
+        return GetChunksPerLane<Problem>() * GetChunkBytes<Problem>() / kLdsReadMaxBytes;
     }
 
     /// Whether the next K step's fragments are read while this one's WMMAs run.
@@ -467,25 +644,248 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
         return kPrefetchLdsRead && kSplitBLdsRead;
     }
 
+    /// Whether a K step's WMMAs run in L-order chunks with the next K step's reads in groups
+    /// between them: GroupLdsReads with PrefetchLdsRead and B read whole.
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr bool GetGroupLdsReads()
+    {
+        return kPrefetchLdsRead && !kSplitBLdsRead && kGroupLdsReads;
+    }
+
+    /// Whether the scale words bypass LDS, loaded from global memory into registers:
+    /// RegisterScales with PrefetchLdsRead off.
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr bool GetRegisterScales()
+    {
+        return !kPrefetchLdsRead && kRegisterScales;
+    }
+
+    /// With RegisterScales, the scale words a lane holds of A's (IsA) or B's repeats per K step:
+    /// half the repeats, or one for a single repeat (GetScalePlace places each repeat).
+    template <typename Problem, bool IsA>
+    CK_TILE_HOST_DEVICE static constexpr index_t GetScaleWords()
+    {
+        constexpr index_t repeats = GetRepeats<Problem, IsA>();
+        return repeats >= 2 ? repeats / 2 : 1;
+    }
+
+    /// A repeat's scale word in a lane and the lane half holding it (half 0: lanes 0-15, half 1:
+    /// lanes 16-31), which the WMMA's scale selector (OpSelA, OpSelB) names.
+    struct ScalePlace
+    {
+        index_t word;
+        index_t half;
+    };
+
+    /// With RegisterScales, where A's (IsA) or B's repeat r is: word r % words of lane half
+    /// r / words (GetScaleWords). With one repeat both halves hold it, and half 0 is named.
+    template <typename Problem, bool IsA>
+    CK_TILE_HOST_DEVICE static constexpr ScalePlace GetScalePlace(index_t r)
+    {
+        constexpr index_t words = GetScaleWords<Problem, IsA>();
+        return {r % words, r / words};
+    }
+
+    /// With RegisterScales, the row of the wave's 16 * repeats A (IsA) or B rows whose scale lane
+    /// `lane` loads as word j: row (lane % 16) * repeats + r in the fragment order
+    /// (MakeLdsBlockDescriptor), where r = half * words + j is the repeat GetScalePlace puts at
+    /// word j of the lane's half (r = j with one repeat, which both halves hold).
+    template <typename Problem, bool IsA>
+    CK_TILE_HOST_DEVICE static constexpr index_t GetScaleWordRow(index_t lane, index_t j)
+    {
+        // Protects the lane-half row split: with the 16x16 atom the 16 lanes of a half hold the 16
+        // rows of a repeat (GetReason rejects RegisterScales with the 32x16 atom).
+        static_assert(!IsMma32<Problem>(),
+                      "comp_tdm_scheduled: RegisterScales needs the 16x16 atom");
+        constexpr index_t repeats = GetRepeats<Problem, IsA>();
+        constexpr index_t words   = GetScaleWords<Problem, IsA>();
+        const index_t half = repeats >= 2 ? integer_divide_nonnegative<16>(lane) : index_t{0};
+        return integer_modulo_nonnegative<16>(lane) * repeats + half * words + j;
+    }
+
+    /// Read groups of a K step with GroupLdsReads, as many as its WMMA chunks: max(rm, rn), group
+    /// g with A row g and B fragment g.
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr index_t GetReadGroups()
+    {
+        return max_i(GetWaveRepeatM<Problem>(), GetWaveRepeatN<Problem>());
+    }
+
+    /// A WMMA of a K step: its A row and B fragment.
+    struct WmmaPos
+    {
+        index_t m;
+        index_t n;
+    };
+
+    /// WMMA i of a K step in L order: part p is A row p with B fragments 0 .. p, then B fragment
+    /// p with A rows 0 .. p - 1 (rows and fragments past the repeats left out), so part p needs
+    /// only A rows and B fragments 0 .. p, read groups 0 .. p. {-1, -1} for i past the K step's
+    /// rm * rn WMMAs.
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr WmmaPos GetLOrderWmma(index_t i)
+    {
+        const index_t rm = GetWaveRepeatM<Problem>();
+        const index_t rn = GetWaveRepeatN<Problem>();
+        for(index_t p = 0; p < max_i(rm, rn); ++p)
+        {
+            if(p < rm)
+            {
+                const index_t row_wmmas = min_i(p + 1, rn);
+                if(i < row_wmmas)
+                    return {p, i};
+                i -= row_wmmas;
+            }
+            if(p < rn)
+            {
+                const index_t column_wmmas = min_i(p, rm);
+                if(i < column_wmmas)
+                    return {i, p};
+                i -= column_wmmas;
+            }
+        }
+        return {-1, -1};
+    }
+
+    /// The first L-order WMMA of WMMA chunk c: the GetReadGroups chunks hold min(rm, rn) WMMAs
+    /// each (rm * rn = max(rm, rn) * min(rm, rn)); c = GetReadGroups gives rm * rn, the end of the
+    /// last chunk. A WMMA chunk is a slice of a K step's WMMAs, not a lane's K chunk
+    /// (GetChunkBytes).
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr index_t GetWmmaChunkBegin(index_t c)
+    {
+        return c * min_i(GetWaveRepeatM<Problem>(), GetWaveRepeatN<Problem>());
+    }
+
+    /// The WMMA chunk read group g follows: min(g, max(chunks - 2, 0)), so that with two or more
+    /// chunks no group follows a K step's last chunk (with one or two chunks, chunk 0).
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr index_t GetGroupWmmaChunk(index_t g)
+    {
+        return min_i(g, max_i(GetReadGroups<Problem>() - 2, 0));
+    }
+
+    /// LDS reads of one K step's A and B scales: a lane's word per repeat, up to four words
+    /// (16 B) per read, at least one read each; none with RegisterScales.
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr index_t GetScaleReads()
+    {
+        if(GetRegisterScales<Problem>())
+            return 0;
+        return max_i(1, GetWaveRepeatM<Problem>() / 4) + max_i(1, GetWaveRepeatN<Problem>() / 4);
+    }
+
+    /// LDS reads of read group g: the scales (group 0), A row g (g < rm) and B fragment g
+    /// (g < rn), with GetLdsReads' counts; the groups' reads add up to GetLdsReads.
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr index_t GetGroupReads(index_t g)
+    {
+        const index_t scales   = g == 0 ? GetScaleReads<Problem>() : 0;
+        const index_t a_halves = g < GetWaveRepeatM<Problem>() ? GetAtomM<Problem>() / 16 : 0;
+        const index_t b_frags  = g < GetWaveRepeatN<Problem>() ? 1 : 0;
+        return scales + GetReadsPerFragment<Problem>() * (a_halves + b_frags);
+    }
+
     /// LDS reads of a K step, clamped to the 6-bit s_wait_dscnt immediate. Above the clamp (FP8
-    /// and BF8 tiles with 16 repeats, or 8 x 8) each wait also drains the oldest reads of the
-    /// next K step before the WMMAs: still correct, but less read latency is hidden. The waits
-    /// are only correct while GetLdsReads is at most the ds_loads a K step issues.
+    /// and BF8 tiles with 16 repeats or 8 x 8, FP6 tiles with 16 x 4) each wait also drains the
+    /// oldest reads of the next K step before the WMMAs: still correct, but less read latency is
+    /// hidden. The waits are only correct while GetLdsReads is at most the ds_loads a K step
+    /// issues.
     template <typename Problem>
     CK_TILE_HOST_DEVICE static constexpr index_t GetReadsPerStep()
     {
         return min_i(GetLdsReads<Problem>(), kDscntMax);
     }
 
-    /// Reads of the other buffer left in flight at the cluster late wait, clamped.
+    /// Reads of the next buffer left in flight at the cluster late wait, clamped.
     template <typename Problem>
     CK_TILE_HOST_DEVICE static constexpr index_t GetLatePendingReads()
     {
         return kPrefetchLdsRead ? GetReadsPerStep<Problem>() : 0;
     }
 
+    /// Whether an A or B row of a K tile neither holds whole GL2 lines nor divides one (FP6 rows:
+    /// 96, 192 or 384 B).
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr bool IsGl2LineStraddle()
+    {
+        constexpr index_t row = GetKBytes<Problem>(Problem::BlockGemmShape::kK);
+        return row % kGl2LineBytes != 0 && kGl2LineBytes % row != 0;
+    }
+
+    /// GL2 lines the prefetch takes per A or B row of a K tile whose index has parity
+    /// AheadParity: a straddling row's ceil(row / line); else the row's whole lines, and for rows
+    /// that divide a line one line for an even tile only (that line holds the next tile too).
+    template <typename Problem, index_t AheadParity>
+    CK_TILE_HOST_DEVICE static constexpr index_t GetGl2DataLines()
+    {
+        constexpr index_t row = GetKBytes<Problem>(Problem::BlockGemmShape::kK);
+        if constexpr(IsGl2LineStraddle<Problem>())
+            return integer_divide_ceil(row, kGl2LineBytes);
+        else
+            return row / kGl2LineBytes == 0 && AheadParity == 0 ? 1 : row / kGl2LineBytes;
+    }
+
+    /// The byte offset in an A or B row of packed_k bytes of GL2 line `line` of the K tile at row
+    /// byte k_byte: line by line from the tile's first byte or, for a straddling tile row, back
+    /// from the tile's last byte, so the tiles of a row that starts on a line together reach
+    /// every line of it. A partial tile's lines are clamped to the row's last byte; a straddling
+    /// row's are counted back from it and clamped at byte 0, which they would cross only with
+    /// K < tile_k (FP6, IsKShortAllowed): with K >= tile_k, (GetGl2DataLines - 1) *
+    /// kGl2LineBytes < row keeps them at or after byte 0.
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr index_t
+    GetGl2DataOffset(index_t k_byte, index_t packed_k, index_t line)
+    {
+        if constexpr(IsGl2LineStraddle<Problem>())
+        {
+            constexpr index_t row = GetKBytes<Problem>(Problem::BlockGemmShape::kK);
+            return max(min(k_byte + row - 1, packed_k - 1) - line * kGl2LineBytes, index_t{0});
+        }
+        else
+            return min(k_byte + line * kGl2LineBytes, packed_k - 1);
+    }
+
+    /// Whether the GL2 prefetch of a K tile's scales can reach rows past the last scale row of
+    /// K, ceil(K / kAtomK) - 1: only with a K tail (Traits::kHasTail), whose tail_steps K steps
+    /// are fewer than the tile_k / kAtomK rows prefetched. Every other tile the prefetch takes is
+    /// whole, a partial loop tile, which needs every K step (K mod tile_k above
+    /// tile_k - kAtomK), or past the end of K the tile where the pipeline's ClampK moves the K
+    /// window: the last tile_k values of K, or tile 0 with FP6's K below tile_k
+    /// (IsKShortAllowed), which without a K tail needs every K step too.
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr bool IsGl2ScaleRowPastK()
+    {
+        return Problem::Traits::kHasTail;
+    }
+
+    /// The scale row of the GL2 prefetch's K step `step` of the tile at scale row k_step, of
+    /// k_atoms rows. With IsGl2ScaleRowPastK, a row past the last is the last row; no other
+    /// Problem prefetches one. Its byte offset, row * row_bytes, is i32 and stays below 2^31 only
+    /// for a row of K (the pipeline's ScaleSpan rule bounds k_atoms * row_bytes).
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr index_t
+    GetGl2ScaleRow(index_t k_step, index_t k_atoms, index_t step)
+    {
+        if constexpr(IsGl2ScaleRowPastK<Problem>())
+            return min(k_step + step, k_atoms - 1);
+        else
+            return k_step + step;
+    }
+
+    /// The byte offset in an A or B scale tensor, k_atoms K-major rows of row_bytes, of the GL2
+    /// line at lane_offset bytes of scale row `row`, a row of K (GetGl2ScaleRow). A line past the
+    /// tensor's end, an edge tile's line past M or N in the last row, is clamped to its last byte;
+    /// in earlier rows such lines fall in the next row.
+    CK_TILE_HOST_DEVICE static constexpr index_t
+    GetGl2ScaleOffset(index_t row, index_t k_atoms, index_t row_bytes, index_t lane_offset)
+    {
+        return min(row * row_bytes + lane_offset, k_atoms * row_bytes - 1);
+    }
+
     /// The first compile-time rule the Problem and this policy break, or Ok. The rules that need
-    /// M, N and K are the pipeline's GetUnsupportedReason.
+    /// M, N and K are the pipeline's GetUnsupportedReasonCode (GetUnsupportedReason gives its
+    /// message).
     template <typename Problem>
     CK_TILE_HOST_DEVICE static constexpr MxTdmScheduledReason GetReason()
     {
@@ -506,7 +906,9 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
         if(GetElemBits<BDataType>() != GetElemBits<ADataType>())
             return R::DtypeWidth;
         constexpr bool fp4 = std::is_same_v<ADataType, pk_fp4_t>;
-        if(!(tile_k == 128 || tile_k == 256 || (fp4 && (tile_k == 512 || tile_k == 1024))))
+        constexpr bool fp6 = std::is_same_v<ADataType, pk_fp6x16_t>;
+        if(!(tile_k == 128 || tile_k == 256 || ((fp4 || fp6) && tile_k == 512) ||
+             (fp4 && tile_k == 1024)))
             return R::TileK;
         constexpr index_t warp_m = GetWarps<Problem, true>();
         constexpr index_t warp_n = GetWarps<Problem, false>();
@@ -523,14 +925,27 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
         const index_t rn = GetWaveRepeatN<Problem>();
         if(kSplitBLdsRead && (!kPrefetchLdsRead || rn % 2))
             return R::SplitBRead;
+        if(kGroupLdsReads && (!kPrefetchLdsRead || kSplitBLdsRead || wt_m != 16))
+            return R::GroupedReads;
+        if(fp6 && kPrefetchLdsRead && (rm > kFp6ReadAheadRepeatMax || rn > kFp6ReadAheadRepeatMax))
+            return R::Fp6ReadAheadRepeat;
+        if(kRegisterScales && (kPrefetchLdsRead || wt_m != 16 || rm > kRegisterScalesRepeatMax ||
+                               rn > kRegisterScalesRepeatMax))
+            return R::RegisterScales;
         if(kGl2PrefetchDistance != 0 && !(2 <= kGl2PrefetchDistance && kGl2PrefetchDistance <= 8))
             return R::Gl2Distance;
+        if(kLdsBuffers != 2 && kLdsBuffers != 3)
+            return R::LdsBuffers;
+        // The GL2 prefetch of rows that divide a line follows the parity of the tile index, which
+        // a tile's buffer gives at compile time only with two buffers.
+        const index_t row_bytes = GetKBytes<Problem>(tile_k);
+        if(kLdsBuffers != 2 && row_bytes < kGl2LineBytes && kGl2LineBytes % row_bytes == 0)
+            return R::LdsBuffersRow;
         if(Shape::kclusterN < 1 || Shape::kclusterM < 1 || Shape::kclusterK < 1)
             return R::ClusterDim;
         if(Shape::kclusterK != 1 || Shape::kclusterN * Shape::kclusterM > 16)
             return R::ClusterSize;
-        const DerivedPads pads  = GetDerivedLdsPads<Problem>();
-        const index_t row_bytes = tile_k / GetKPerByte<Problem>();
+        const DerivedPads pads = GetDerivedLdsPads<Problem>();
         struct PadCheck
         {
             LdsPad pad;
@@ -547,7 +962,7 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
             const R reason = GetPadReason(c.pad, c.data ? row_bytes : 0, c.rows, c.chunk);
             if(reason != R::Ok)
                 return reason;
-            if(c.data && c.pad.on() && c.pad.block_bytes <= kTdmPadPeriodMax &&
+            if(c.data && c.pad.on() && IsPadPeriod(c.pad.block_bytes) &&
                c.pad.block_bytes % row_bytes)
                 return R::LdsPad;
         }
@@ -558,12 +973,16 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
             return layout.reason;
         if(layout.lds_bytes > kLdsCapacityBytes)
             return R::LdsCapacity;
+        // A K tail is shorter than a tile: tail_tile reads its first TailSteps K steps.
+        constexpr index_t tail_steps = Problem::Traits::kTailSteps;
+        if(tail_steps < 0 || tail_steps >= GetKSteps<Problem>())
+            return R::TailSteps;
         return R::Ok;
     }
 
     /// nullptr if the Problem and this policy build, else the reason code (see
     /// mx_tdm_scheduled_reason_code). The rules that need M, N and K are the pipeline's
-    /// GetUnsupportedReason.
+    /// GetUnsupportedReasonCode (GetUnsupportedReason gives its message).
     template <typename Problem>
     CK_TILE_HOST_DEVICE static constexpr const char* Validate()
     {
@@ -571,14 +990,14 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
         return r == MxTdmScheduledReason::Ok ? nullptr : mx_tdm_scheduled_reason_code(r);
     }
 
-    /// Bytes of LDS: both buffers.
+    /// Bytes of LDS: every buffer.
     template <typename Problem>
     CK_TILE_HOST_DEVICE static constexpr index_t GetSmemSize()
     {
         return GetLdsLayout<Problem>().lds_bytes;
     }
 
-    /// Bytes between the two LDS buffers.
+    /// Bytes between consecutive LDS buffers.
     template <typename Problem>
     CK_TILE_HOST_DEVICE static constexpr index_t GetLdsBufferStride()
     {
@@ -594,8 +1013,8 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
 
     /// The LDS placement of A's or B's data or scales in one buffer: two TDM components (one per
     /// wave pair) of `rows` rows, component c at base + c * stride, padded by pad_bytes after every
-    /// block_bytes; a data load in iterate mode (a pad period above 1024 B) writes iterate_rows
-    /// rows per iteration, iterate_stride apart.
+    /// block_bytes; a data load in iterate mode (a padded block that is not a TDM pad period, see
+    /// IsPadPeriod) writes iterate_rows rows per iteration, iterate_stride apart.
     template <typename Problem, bool IsA, bool IsScale = false>
     CK_TILE_HOST_DEVICE static constexpr auto GetLdsOperand()
     {
@@ -633,22 +1052,39 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
     /// A's or B's data in LDS as the TDM loads write it, over [tile row, K] in elements of the
     /// operand: component c's op.rows rows start op.stride bytes after component c - 1's. The
     /// offset is from the operand's base.
+    ///
+    /// Widths without whole K values per byte (FP6: 3 bytes per 4 values) have no such
+    /// descriptor: their 16 B pads are no whole number of K values. They take the unpadded box of
+    /// MakeDramTdmTileDistribution (an iterate-mode block's rows by tile_k) instead:
+    /// make_tdm_groups uses only the LDS address of the window's origin, the component's first
+    /// byte, and the load's TDMConfig places the blocks iterate_stride apart (FP6 data always
+    /// loads in iterate mode, see GetDataPadBlock).
     template <typename Problem, bool IsA>
     CK_TILE_HOST_DEVICE static constexpr auto MakeLdsTdmBlockDescriptor()
     {
-        constexpr auto runs       = MakeLdsRunsDescriptor<Problem, IsA, true>();
-        constexpr auto lengths    = runs.get_lengths();
-        constexpr index_t comps   = lengths[number<0>{}];
-        constexpr index_t outer   = lengths[number<1>{}];
-        constexpr index_t inner   = lengths[number<2>{}];
-        constexpr index_t k_elems = lengths[number<3>{}];
-        return transform_tensor_descriptor(
-            runs,
-            make_tuple(
-                make_merge_transform(make_tuple(number<comps>{}, number<outer>{}, number<inner>{})),
-                make_pass_through_transform(number<k_elems>{})),
-            make_tuple(sequence<0, 1, 2>{}, sequence<3>{}),
-            make_tuple(sequence<0>{}, sequence<1>{}));
+        if constexpr(8 % GetElemBits<typename Problem::ADataType>() != 0)
+        {
+            constexpr LdsOperand op    = GetLdsOperand<Problem, IsA>();
+            constexpr index_t box_rows = op.iterate_rows > 0 ? op.iterate_rows : op.rows;
+            return make_naive_tensor_descriptor_packed(
+                make_tuple(number<box_rows>{}, number<Problem::BlockGemmShape::kK>{}));
+        }
+        else
+        {
+            constexpr auto runs       = MakeLdsRunsDescriptor<Problem, IsA, true>();
+            constexpr auto lengths    = runs.get_lengths();
+            constexpr index_t comps   = lengths[number<0>{}];
+            constexpr index_t outer   = lengths[number<1>{}];
+            constexpr index_t inner   = lengths[number<2>{}];
+            constexpr index_t k_elems = lengths[number<3>{}];
+            return transform_tensor_descriptor(
+                runs,
+                make_tuple(make_merge_transform(
+                               make_tuple(number<comps>{}, number<outer>{}, number<inner>{})),
+                           make_pass_through_transform(number<k_elems>{})),
+                make_tuple(sequence<0, 1, 2>{}, sequence<3>{}),
+                make_tuple(sequence<0>{}, sequence<1>{}));
+        }
     }
 
     /// The DRAM distribution of one TDM component load of A or B: one box of the component's
@@ -739,8 +1175,15 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
         static_assert(rows % op.rows == 0 && op.rows % inner == 0 && row_bytes % 4 == 0 &&
                           op.stride % 4 == 0 && outer_stride % 4 == 0 && row_stride % 4 == 0,
                       "comp_tdm_scheduled: the LDS layout is not a whole number of words per run");
+        constexpr index_t elem_bits = GetElemBits<typename Problem::ADataType>();
+        // Protects unit(): in elements it scales bytes by 8 / elem_bits, a whole number of K values
+        // per byte only for FP4 (2) and the 8-bit types (1); for 6-bit elements (4 values per
+        // 3 bytes) 8 / 6 would truncate to 1.
+        static_assert(!InElements || 8 % elem_bits == 0,
+                      "comp_tdm_scheduled: MakeLdsRunsDescriptor<..., InElements = true> needs "
+                      "whole K values per byte (FP4 or 8-bit A and B)");
         constexpr auto unit = [](index_t bytes) {
-            return InElements ? bytes * GetKPerByte<Problem>() : bytes / 4;
+            return InElements ? bytes * (8 / elem_bits) : bytes / 4;
         };
         return make_naive_tensor_descriptor(make_tuple(number<rows / op.rows>{},
                                                        number<op.rows / inner>{},
@@ -772,28 +1215,55 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
     }
 
     /// One wave's read of an A or B fragment of one K step, in words: lane l reads row l % 16 of
-    /// each half and, per 32-byte chunk, the 16 bytes l / 16 selects.
-    ///   rows: (half, l % 16)   K words: (chunk, l / 16, 4)
+    /// each half and, for each chunk index, the chunk (GetChunkBytes) of its lane group l / 16.
+    /// A chunk of whole 16-byte reads (FP4 and the 8-bit types) is read at once:
+    ///   rows: (half, l % 16)   K words: (chunk index, l / 16, 4)
+    /// Any other chunk (FP6's 24 bytes, 8-byte aligned; one half: the 16x16 atom) is read in
+    /// chunk bytes / 8 reads of 8 bytes:
+    ///   rows: l % 16   K words: (chunk index, l / 16, chunk bytes / 8, 2)
     template <typename Problem, bool IsA>
     CK_TILE_HOST_DEVICE static constexpr auto MakeLdsReadDistribution()
     {
         constexpr index_t chunks = GetChunksPerLane<Problem>();
-        if constexpr(GetFragmentHalves<Problem, IsA>() == 2)
+        if constexpr(GetChunkBytes<Problem>() % 16 != 0)
+        {
+            constexpr index_t pieces = GetChunkBytes<Problem>() / 8;
+            // Protects the rows and pieces below: one 16-row half (FP6 runs the 16x16 atom only)
+            // and chunks of whole 8-byte pieces, so that `pieces` reads cover the chunk.
+            static_assert(GetFragmentHalves<Problem, IsA>() == 1 &&
+                              GetChunkBytes<Problem>() % 8 == 0,
+                          "comp_tdm_scheduled: FP6 reads 16-row fragments in 8-byte pieces");
             return make_static_tile_distribution(
                 tile_distribution_encoding<sequence<>,
-                                           tuple<sequence<2, 16>, sequence<chunks, 2, 4>>,
-                                           tuple<sequence<2, 1>>,
-                                           tuple<sequence<1, 1>>,
-                                           sequence<1, 2, 2>,
-                                           sequence<0, 0, 2>>{});
-        else
-            return make_static_tile_distribution(
-                tile_distribution_encoding<sequence<>,
-                                           tuple<sequence<16>, sequence<chunks, 2, 4>>,
+                                           tuple<sequence<16>, sequence<chunks, 2, pieces, 2>>,
                                            tuple<sequence<2, 1>>,
                                            tuple<sequence<1, 0>>,
-                                           sequence<2, 2>,
-                                           sequence<0, 2>>{});
+                                           sequence<2, 2, 2>,
+                                           sequence<0, 2, 3>>{});
+        }
+        else
+        {
+            // Protects the K words below (4 per lane group and chunk): the distribution reads
+            // 16-byte chunks, so GetChunkBytes must be 16.
+            static_assert(GetChunkBytes<Problem>() == 16,
+                          "comp_tdm_scheduled: the LDS read distribution reads 16-byte chunks");
+            if constexpr(GetFragmentHalves<Problem, IsA>() == 2)
+                return make_static_tile_distribution(
+                    tile_distribution_encoding<sequence<>,
+                                               tuple<sequence<2, 16>, sequence<chunks, 2, 4>>,
+                                               tuple<sequence<2, 1>>,
+                                               tuple<sequence<1, 1>>,
+                                               sequence<1, 2, 2>,
+                                               sequence<0, 0, 2>>{});
+            else
+                return make_static_tile_distribution(
+                    tile_distribution_encoding<sequence<>,
+                                               tuple<sequence<16>, sequence<chunks, 2, 4>>,
+                                               tuple<sequence<2, 1>>,
+                                               tuple<sequence<1, 0>>,
+                                               sequence<2, 2>,
+                                               sequence<0, 2>>{});
+        }
     }
 
     /// Word offset of fragment-order row t of A's or B's data from the operand's base, as
@@ -801,14 +1271,8 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
     template <typename Problem, bool IsA>
     CK_TILE_HOST_DEVICE static constexpr index_t GetLdsRowOffset(index_t t)
     {
-        constexpr LdsOperand op   = GetLdsOperand<Problem, IsA>();
-        constexpr index_t atom    = GetAtom<Problem, IsA>();
-        constexpr index_t repeats = GetRepeats<Problem, IsA>();
-        const index_t wave        = t / (repeats * atom);
-        const index_t r           = t / atom % repeats;
-        const index_t l           = t % atom;
-        const index_t row         = wave * atom * repeats + l * repeats + r;
-        return (GetLdsRowByteOffset<index_t>(op, GetLdsRowBytes<Problem>(), row) - op.base) / 4;
+        constexpr LdsOperand op = GetLdsOperand<Problem, IsA>();
+        return GetLdsRowWordOffset<Problem, IsA>(op, t);
     }
 
     /// Whether a fragment read can take its repeat and half offsets as constants: for every
@@ -824,7 +1288,9 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
         constexpr index_t halves  = GetFragmentHalves<Problem, IsA>();
         constexpr index_t rows    = warps * repeats * atom;
         constexpr auto desc       = MakeLdsBlockDescriptor<Problem, IsA>();
-        const auto offset         = [](index_t t) { return GetLdsRowOffset<Problem, IsA>(t); };
+        // The placement once for the whole check, not once per offset.
+        constexpr LdsOperand op = GetLdsOperand<Problem, IsA>();
+        const auto offset = [op](index_t t) { return GetLdsRowWordOffset<Problem, IsA>(op, t); };
         for(const index_t t : {index_t{1}, atom - 1, atom, rows / 2 + 1, rows - 1})
             if(desc.calculate_offset(make_multi_index(t, 0)) != offset(t))
                 return false;
@@ -950,8 +1416,10 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
         constexpr index_t repeats = GetRepeats<Problem, IsA>();
         constexpr index_t steps   = GetKSteps<Problem>();
         constexpr auto desc       = MakeLdsScaleDescriptor<Problem, IsA>();
-        const auto offset         = [](index_t step, index_t row) {
-            constexpr LdsOperand op = GetLdsOperand<Problem, IsA, true>();
+        // The placement once for the whole check, not once per offset (the loops below take
+        // an offset of every row, K step and repeat).
+        constexpr LdsOperand op = GetLdsOperand<Problem, IsA, true>();
+        const auto offset       = [op](index_t step, index_t row) {
             return (GetLdsScaleByteOffset<index_t>(op, step, row) - op.base) / 4;
         };
         const index_t step_words = offset(1, 0);
@@ -1015,10 +1483,11 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
 
     /// The block GEMM: BlockGemmARegBRegCRegV1 with PackMNIter (M and N in the fragment order of
     /// MakeLdsBlockDescriptor) and one K step per sub-tile, reading this policy's LDS layout. The
-    /// warp GEMM's operands take one access per 16-byte chunk, as MakeLdsReadDistribution reads
-    /// them. The warp GEMM is the gfx1250 WMMA WarpGemmDispatcher picks on the device, built from
-    /// its traits because the dispatcher has no gfx1250 16x16x128 WMMA in the host pass (which also
-    /// instantiates the pipeline) nor named WMMAs with USE_NEW_UNIFIED_FRAMEWORK.
+    /// warp GEMM's operands take one access per chunk (GetChunksPerLane), in the register order
+    /// of MakeLdsReadDistribution. The warp GEMM is the gfx1250 WMMA WarpGemmDispatcher picks on
+    /// the device, built from its traits because the dispatcher has no gfx1250 16x16x128 WMMA in
+    /// the host pass (which also instantiates the pipeline) nor named WMMAs with
+    /// USE_NEW_UNIFIED_FRAMEWORK.
     template <typename Problem>
     CK_TILE_HOST_DEVICE static constexpr auto GetBlockGemm()
     {
@@ -1060,7 +1529,8 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
      * @brief The tuning part of a kernel name: the cluster, then every value that is not its
      *        default, each with a leading "_": the out dtype, the wave group, pf<N> (a GL2
      *        prefetch distance other than 4), lp0 (PrefetchLdsRead off), hplrnone (SplitBLdsRead
-     *        off), lsi0 (InterleaveLdsRegions off) and mma16 (the 16x16 atom for FP4).
+     *        off), lsi0 (InterleaveLdsRegions off), lb<N> (LdsBuffers other than 2), rg
+     *        (GroupLdsReads on), sreg (RegisterScales on) and mma16 (the 16x16 atom, any type).
      *
      * @param with_shape_parts  Include the out dtype, wave group and mma16, which a CK kernel name
      *                          already carries in its tile and type fields.
@@ -1088,29 +1558,48 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
             name += "_hplrnone";
         if(!kInterleaveLdsRegions)
             name += "_lsi0";
+        if(kLdsBuffers != 2)
+            name += "_lb" + std::to_string(kLdsBuffers);
+        if(kGroupLdsReads)
+            name += "_rg";
+        if(kRegisterScales)
+            name += "_sreg";
         if(with_shape_parts && !IsMma32<Problem>())
             name += "_mma16";
         return name;
     }
 
     private:
-    // The LDS layout. A and B rows are padded by 16 B per bank cycle-aligned block, so the rows a
-    // K step reads start in different banks; the scales take 16 B per 256 B when their reads
-    // would otherwise conflict; regions start at 2048-bit boundaries; with InterleaveLdsRegions
-    // the components are placed by 64 KiB segment (GetInterleavePlacement).
+    // The LDS layout. A and B rows are padded by 16 B per GetDataPadBlock, so the rows a K step
+    // reads start in different banks; the scales take 16 B per 256 B when their reads would
+    // otherwise conflict; regions start at GetRegionAlign boundaries; with InterleaveLdsRegions the
+    // components are placed by 64 KiB segment (GetInterleavePlacement).
     static constexpr index_t kDataPadBytes    = 16;
     static constexpr index_t kBankCycleBytes  = 256;
     static constexpr index_t kMxsBlockBytes   = 256;
     static constexpr index_t kMxsPadBytes     = 16;
-    static constexpr index_t kRegionAlignBits = 2048;
     static constexpr index_t kSegmentBytes    = 1 << 16;
+    static constexpr index_t kTdmPadPeriodMin = 8;
     static constexpr index_t kTdmPadPeriodMax = 1024;
     static constexpr index_t kTdmPadMaxBytes  = 128 * 4;
     static constexpr index_t kLdsPadStepBytes = 8;
+    /// The alignment of the LDS regions, in bytes: 256 for the 8-bit types, 512 for FP4 and FP6.
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr index_t GetRegionAlign()
+    {
+        return GetElemBits<typename Problem::ADataType>() == 8 ? 256 : 512;
+    }
 
     CK_TILE_HOST_DEVICE static constexpr bool is_pow2(long_index_t v)
     {
         return v > 0 && (v & (v - 1)) == 0;
+    }
+    /// Whether the TDM pads every block_bytes itself: a power of two of 8..1024 B. A data load
+    /// with another padded block runs in iterate mode, one block of whole rows per iteration.
+    CK_TILE_HOST_DEVICE static constexpr bool IsPadPeriod(index_t block_bytes)
+    {
+        return block_bytes >= kTdmPadPeriodMin && block_bytes <= kTdmPadPeriodMax &&
+               is_pow2(block_bytes);
     }
     CK_TILE_HOST_DEVICE static constexpr long_index_t round_up(long_index_t v, long_index_t m)
     {
@@ -1142,14 +1631,15 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
         return t == 16 || t == 32 || t == 64 || t == 128 || t == 256;
     }
 
-    /// LDS reads of one K step: scales, then one per K chunk of each A row and B fragment.
+    /// LDS reads of one K step: GetScaleReads, then GetReadsPerFragment for each A row and B
+    /// fragment.
     template <typename Problem>
     CK_TILE_HOST_DEVICE static constexpr index_t GetLdsReads()
     {
         const index_t rm = GetWaveRepeatM<Problem>();
         const index_t rn = GetWaveRepeatN<Problem>();
-        return max_i(1, rm / 4) + max_i(1, rn / 4) +
-               GetChunksPerLane<Problem>() * (GetAtomM<Problem>() / 16 * rm + rn);
+        return GetScaleReads<Problem>() +
+               GetReadsPerFragment<Problem>() * (GetAtomM<Problem>() / 16 * rm + rn);
     }
 
     /// pad_bytes of LDS padding after every block_bytes written.
@@ -1173,8 +1663,9 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
         index_t iterate_stride = 0;
     };
 
-    /// The two LDS buffers. Buffer 1 starts buffer_stride after buffer 0; buffer_bytes is where
-    /// buffer 0's last region ends. reason is not Ok when InterleaveLdsRegions does not apply.
+    /// The kLdsBuffers LDS buffers. Buffer i starts i * buffer_stride after buffer 0; buffer_bytes
+    /// is where buffer 0's last region ends. reason is not Ok when InterleaveLdsRegions does not
+    /// apply.
     struct LdsLayout
     {
         MxTdmScheduledReason reason = MxTdmScheduledReason::Ok;
@@ -1189,20 +1680,21 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
         index_t lds_bytes     = 0;
     };
 
-    /// The bytes after which an A or B component takes kDataPadBytes: the K row of `repeat`
-    /// interleaved rows (the operand's wave repeat, see MakeLdsBlockDescriptor), rounded up to a
-    /// bank cycle, so the rows a K step reads start in different banks.
+    /// The bytes after which an A or B component takes kDataPadBytes: the 16 lanes of a lane
+    /// group read rows `repeat` apart (the operand's wave repeat, see MakeLdsBlockDescriptor), a
+    /// lane step of repeat * k_bytes. A lane's first bank (64 banks of 4 B) comes round again
+    /// after lcm(lane step, kBankCycleBytes) bytes, so 16 B there move the next lanes' first
+    /// banks on by 4: the 16 lanes start in different banks. The block is a power of two for
+    /// FP4 and the 8-bit types; FP6 rows are 96 B per K step, so their block never is and the
+    /// TDM writes it in iterate mode.
     CK_TILE_HOST_DEVICE static constexpr index_t GetDataPadBlock(index_t k_bytes, index_t repeat)
     {
-        index_t block = static_cast<index_t>(round_up(k_bytes, kBankCycleBytes));
-        if(k_bytes * repeat > kBankCycleBytes)
-            block = static_cast<index_t>(round_up(k_bytes * repeat, kBankCycleBytes));
-        return block;
+        return lcm(repeat * k_bytes, kBankCycleBytes);
     }
 
     /// The scale padding of an operand with wave repeat `repeat`: a K step of its scales is
-    /// 4 * repeat bytes per row group. When that is an odd multiple of 16 B (repeat 4, 12, ...),
-    /// 16 B follow every 256 B; else no padding.
+    /// 4 * repeat bytes per row group. When that is an even multiple of 16 B (repeat 8, 16), 16 B
+    /// follow every 256 B; else no padding.
     CK_TILE_HOST_DEVICE static constexpr LdsPad GetScalePad(index_t repeat)
     {
         const index_t per_block = (kAtomK / 32) * repeat;
@@ -1219,17 +1711,19 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
         LdsPad b_scale{};
     };
 
-    /// The LDS padding of A, B and their scales, from the tile's K bytes and the wave repeats.
+    /// The LDS padding of A, B and their scales, from the tile's K bytes and the wave repeats;
+    /// with RegisterScales the scales have no LDS region and no padding.
     template <typename Problem>
     CK_TILE_HOST_DEVICE static constexpr DerivedPads GetDerivedLdsPads()
     {
-        const index_t k_bytes = Problem::BlockGemmShape::kK / GetKPerByte<Problem>();
-        const index_t rm      = GetWaveRepeatM<Problem>();
-        const index_t rn      = GetWaveRepeatN<Problem>();
+        const index_t k_bytes     = GetKBytes<Problem>(Problem::BlockGemmShape::kK);
+        const index_t rm          = GetWaveRepeatM<Problem>();
+        const index_t rn          = GetWaveRepeatN<Problem>();
+        constexpr bool lds_scales = !GetRegisterScales<Problem>();
         return {{kDataPadBytes, GetDataPadBlock(k_bytes, rm)},
                 {kDataPadBytes, GetDataPadBlock(k_bytes, rn)},
-                GetScalePad(rm),
-                GetScalePad(rn)};
+                lds_scales ? GetScalePad(rm) : LdsPad{},
+                lds_scales ? GetScalePad(rn) : LdsPad{}};
     }
 
     struct DataComponent
@@ -1242,7 +1736,7 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
     CK_TILE_HOST_DEVICE static constexpr DataComponent
     GetDataComponent(index_t rows, index_t row_bytes, LdsPad pad)
     {
-        if(pad.on() && pad.block_bytes > kTdmPadPeriodMax)
+        if(pad.on() && !IsPadPeriod(pad.block_bytes))
         {
             const index_t iterate_rows = pad.block_bytes / row_bytes;
             const index_t stride       = pad.block_bytes + pad.pad_bytes;
@@ -1384,29 +1878,37 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
 
     /// The LDS layout of a Problem whose tile, types and wave group are valid. Baseline
     /// (InterleaveLdsRegions off) is [B0 B1][B scales][A scales][A0 A1]; InterleaveLdsRegions
-    /// places the components so the two LDS read ports read different 64 KiB segments.
+    /// places the components so the two LDS read ports read different 64 KiB segments. With
+    /// RegisterScales the scale regions are empty: both scale operands start at the B scales'
+    /// base, with components of 0 bytes.
     template <typename Problem>
     CK_TILE_HOST_DEVICE static constexpr LdsLayout GetLdsLayout()
     {
-        const DerivedPads pads  = GetDerivedLdsPads<Problem>();
-        const index_t row_bytes = Problem::BlockGemmShape::kK / GetKPerByte<Problem>();
-        const index_t steps     = GetKSteps<Problem>();
-        const index_t a_rows    = Problem::BlockGemmShape::kM / 2;
-        const index_t b_rows    = Problem::BlockGemmShape::kN / 2;
-        const DataComponent a   = GetDataComponent(a_rows, row_bytes, pads.a);
-        const DataComponent b   = GetDataComponent(b_rows, row_bytes, pads.b);
+        const DerivedPads pads    = GetDerivedLdsPads<Problem>();
+        const index_t row_bytes   = GetKBytes<Problem>(Problem::BlockGemmShape::kK);
+        const index_t steps       = GetKSteps<Problem>();
+        const index_t a_rows      = Problem::BlockGemmShape::kM / 2;
+        const index_t b_rows      = Problem::BlockGemmShape::kN / 2;
+        const DataComponent a     = GetDataComponent(a_rows, row_bytes, pads.a);
+        const DataComponent b     = GetDataComponent(b_rows, row_bytes, pads.b);
+        constexpr bool lds_scales = !GetRegisterScales<Problem>();
 
         const auto scale_component = [&](index_t rows, LdsPad pad) {
+            if(!lds_scales)
+                return index_t{0};
             const index_t size = steps * rows * 4;
             return size + (pad.on() ? size / pad.block_bytes * pad.pad_bytes : 0);
         };
 
-        const index_t align = kRegionAlignBits / GetElemBits<typename Problem::ADataType>();
-        const index_t b_scale_region =
-            static_cast<index_t>(round_up(GetScaleRegionBytes(b_rows, steps, pads.b_scale), align));
-        const index_t a_scale_region =
-            static_cast<index_t>(round_up(GetScaleRegionBytes(a_rows, steps, pads.a_scale), align));
-        const index_t b_end = static_cast<index_t>(round_up(2 * b.bytes, align));
+        const index_t align     = GetRegionAlign<Problem>();
+        const auto scale_region = [&](index_t rows, LdsPad pad) {
+            return lds_scales ? static_cast<index_t>(
+                                    round_up(GetScaleRegionBytes(rows, steps, pad), align))
+                              : index_t{0};
+        };
+        const index_t b_scale_region = scale_region(b_rows, pads.b_scale);
+        const index_t a_scale_region = scale_region(a_rows, pads.a_scale);
+        const index_t b_end          = static_cast<index_t>(round_up(2 * b.bytes, align));
         Placement baseline{};
         baseline.a_base             = b_end + b_scale_region + a_scale_region;
         baseline.a_stride           = a.bytes;
@@ -1432,25 +1934,30 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
                 return out;
             }
         }
+        // Buffer i starts i * buffer_stride in. Not aligned, the stride is natural_stride rounded
+        // up to a power of two when the last buffer still fits, else natural_stride. Aligned, it
+        // is the power of two at or above natural_stride and the placement's span, so that every
+        // buffer has the same place in the 64 KiB segments, and kLdsBuffers strides must fit.
         index_t buffer_stride = 0;
         index_t lds_bytes     = 0;
         if(placement.aligned)
         {
             buffer_stride = static_cast<index_t>(
                 pow2_ceil(natural_stride > placement.span ? natural_stride : placement.span));
-            if(2ll * buffer_stride > kLdsCapacityBytes)
+            if(long_index_t{kLdsBuffers} * buffer_stride > kLdsCapacityBytes)
             {
                 out.reason = MxTdmScheduledReason::InterleaveCapacity;
                 return out;
             }
-            lds_bytes = max_i(buffer_stride + baseline_span, buffer_stride + placement.span);
+            const index_t last = (kLdsBuffers - 1) * buffer_stride;
+            lds_bytes          = max_i(last + baseline_span, last + placement.span);
         }
         else
         {
             buffer_stride = natural_stride;
-            if(natural_stride + pow2_ceil(natural_stride) <= kLdsCapacityBytes)
+            if((kLdsBuffers - 1) * pow2_ceil(natural_stride) + natural_stride <= kLdsCapacityBytes)
                 buffer_stride = static_cast<index_t>(pow2_ceil(natural_stride));
-            lds_bytes = buffer_stride + baseline_span;
+            lds_bytes = (kLdsBuffers - 1) * buffer_stride + baseline_span;
         }
         const index_t b_scale_base = placement.scale_base;
         const index_t a_scale_base = b_scale_base + b_scale_region;
@@ -1518,6 +2025,23 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
         return op.base + component * op.stride + linear;
     }
 
+    /// GetLdsRowOffset of row t for the operand's placement op (GetLdsOperand<Problem, IsA>()),
+    /// which a caller that takes many offsets evaluates once. The row bytes are GetLdsRowBytes's,
+    /// without evaluating the layout.
+    template <typename Problem, bool IsA>
+    CK_TILE_HOST_DEVICE static constexpr index_t GetLdsRowWordOffset(const LdsOperand& op,
+                                                                     index_t t)
+    {
+        constexpr index_t atom      = GetAtom<Problem, IsA>();
+        constexpr index_t repeats   = GetRepeats<Problem, IsA>();
+        constexpr index_t row_bytes = GetKBytes<Problem>(Problem::BlockGemmShape::kK);
+        const index_t wave          = t / (repeats * atom);
+        const index_t r             = t / atom % repeats;
+        const index_t l             = t % atom;
+        const index_t row           = wave * atom * repeats + l * repeats + r;
+        return (GetLdsRowByteOffset<index_t>(op, row_bytes, row) - op.base) / 4;
+    }
+
     /// LDS byte offset of the four E8M0 scales of row `row` at K step `step`.
     template <typename T>
     CK_TILE_HOST_DEVICE static constexpr T
@@ -1538,20 +2062,63 @@ struct MxGemmPipelineAgBgCrCompTDMScheduledPolicy
             return MxTdmScheduledReason::Ok;
         if(pad.pad_bytes % kLdsPadStepBytes || pad.pad_bytes > kTdmPadMaxBytes)
             return MxTdmScheduledReason::LdsPad;
+        // A block that is not a pad period needs iterate mode: data only (row_bytes 0 for the
+        // scales), at least one row, whole rows per block and whole blocks per component.
         const index_t block = pad.block_bytes;
-        if(block <= kTdmPadPeriodMax)
-        {
-            if(block < 8 || !is_pow2(block))
-                return MxTdmScheduledReason::LdsPad;
-        }
-        else if(row_bytes == 0)
-            return MxTdmScheduledReason::LdsPad;
-        else if(block % row_bytes || rows % (block / row_bytes))
+        if(!IsPadPeriod(block) &&
+           (row_bytes == 0 || block < row_bytes || block % row_bytes || rows % (block / row_bytes)))
             return MxTdmScheduledReason::LdsPad;
         if(block % chunk)
             return MxTdmScheduledReason::LdsPad;
         return MxTdmScheduledReason::Ok;
     }
 };
+
+/// MxGemmPipelineAgBgCrCompTDMScheduledPolicy named by how a K step reads A and B from LDS, so that
+/// the four linked flags (PrefetchLdsRead, SplitBLdsRead, GroupLdsReads, RegisterScales) are not
+/// spelled positionally; the other parameters are the policy's.
+///
+/// Direct reads: each K step reads its fragments, waits for them, then computes (PrefetchLdsRead
+/// off); RegisterScales loads the E8M0 scales into registers instead of LDS.
+template <index_t Gl2PrefetchDistance = 4,
+          bool InterleaveLdsRegions   = true,
+          index_t LdsBuffers          = 2,
+          bool RegisterScales         = false>
+using MxTdmScheduledDirectReadsPolicy =
+    MxGemmPipelineAgBgCrCompTDMScheduledPolicy<Gl2PrefetchDistance,
+                                               false,
+                                               false,
+                                               InterleaveLdsRegions,
+                                               LdsBuffers,
+                                               false,
+                                               RegisterScales>;
+
+/// Read-ahead with B read whole: K step s + 1's fragments are read while K step s's WMMAs run
+/// (PrefetchLdsRead on, SplitBLdsRead off); GroupLdsReads issues the reads in groups between
+/// chunks of the K step's WMMAs.
+template <index_t Gl2PrefetchDistance = 4,
+          bool InterleaveLdsRegions   = true,
+          index_t LdsBuffers          = 2,
+          bool GroupLdsReads          = false>
+using MxTdmScheduledReadAheadPolicy =
+    MxGemmPipelineAgBgCrCompTDMScheduledPolicy<Gl2PrefetchDistance,
+                                               true,
+                                               false,
+                                               InterleaveLdsRegions,
+                                               LdsBuffers,
+                                               GroupLdsReads,
+                                               false>;
+
+/// Read-ahead with B read in two halves (PrefetchLdsRead and SplitBLdsRead on): the policy's
+/// defaults.
+template <index_t Gl2PrefetchDistance = 4, bool InterleaveLdsRegions = true, index_t LdsBuffers = 2>
+using MxTdmScheduledSplitBReadPolicy =
+    MxGemmPipelineAgBgCrCompTDMScheduledPolicy<Gl2PrefetchDistance,
+                                               true,
+                                               true,
+                                               InterleaveLdsRegions,
+                                               LdsBuffers,
+                                               false,
+                                               false>;
 
 } // namespace ck_tile

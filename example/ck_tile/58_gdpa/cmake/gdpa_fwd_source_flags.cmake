@@ -4,8 +4,8 @@
 # Per-instance compile options of the GDPA forward instances.
 function(ck_tile_gdpa_fwd_get_source_compile_options fwd_blob_name out_var)
   set(compile_options)
-  # The compiler scheduling mode the qr_tdm_pingpong instances GDPA's pipeline grew out of were
-  # tuned with, which GDPA's were measured with too.
+  # The compiler scheduling mode of the qr_tdm_pingpong instances GDPA's pipeline grew out of:
+  # GDPA's read schedules assume it as well.
   if(fwd_blob_name MATCHES "^gdpa_fwd_d128_(fp16|bf16)_.*_gfx125\\.cpp$")
     list(APPEND compile_options -mllvm -amdgpu-expert-scheduling-mode)
   endif()

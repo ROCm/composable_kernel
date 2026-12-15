@@ -9,14 +9,19 @@
 #include "ck_tile/ops/epilogue.hpp"
 #include "ck_tile/ops/fmha.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
 // GDPA forward: O = act(scale_s * Q K^T) V per head, an activation in place of softmax and no
 // row normalization. It runs FmhaFwdKernel's GDPA pipeline
-// (BlockFmhaPipelineQRKSVSTdmGdpa): gfx1250, fp16/bf16, head dim 128, FAST_GELU, no mask.
+// (BlockFmhaPipelineQRKSVSTdmGdpa): gfx1250, fp16/bf16, head dim 128; the activation, the
+// masks, the Q encodings and the fused norms are gdpa_fwd_args'.
 
 struct GdpaFwdFp16
 {
@@ -141,11 +146,38 @@ struct gdpa_fwd_args
     //   i + shift - window_size_left <= j <= i + shift + window_size_right,
     // a bound below 0 (or of gdpa_fwd_window_none or more) being none; shift 0 from the
     // top-left, the batch's seqlen_k - seqlen_q from the bottom-right (the windows aligned at
-    // the batch's last query and key, those of its queries max_seqlen_q leaves out counted).
+    // the batch's last query and key, the queries max_seqlen_q leaves out counted).
     // Causal attention is window_size_right 0 with no left bound. mask_type 0: every key.
     ck_tile::index_t mask_type         = 0;
     ck_tile::index_t window_size_left  = -1;
     ck_tile::index_t window_size_right = -1;
+    // ... and, among the keys the windows keep, the keys a bit mask of (query, key) pairs keeps
+    // (null: all; device memory): a pair the mask leaves out contributes nothing, as a key out of
+    // the window. It is a record a query tile -- gdpa_fwd_attn_mask_tile_rows (128) queries of a
+    // batch, counted from the batch's first -- the batch's tiles one after another, each of
+    // gdpa_fwd_attn_mask_record_words(attn_mask_ktiles) 32-bit words, laid out as
+    // ck_tile::QrTdmGdpaPairMask::records says (word 0: the key tiles of 32 keys the tile keeps
+    // a key of; then a bit a pair).
+    // Bits of queries and keys past the batch's are ignored. attn_mask_ktiles is the key tiles
+    // a record has room for, the longest batch's at least (below 32768). Batch b's first
+    // record is record attn_mask_seqstart_ptr[b] (a device array of batch int32; batches may
+    // share records), or in batch mode, without it, b * ceil(seqlen_q / 128). The query
+    // tiles are the batch's before max_seqlen_q cuts it; with broadcast_q every batch still
+    // has its own records. gdpa_fwd_attn_mask_pack() builds the records on the host.
+    const uint32_t* attn_mask_ptr         = nullptr;
+    const int32_t* attn_mask_seqstart_ptr = nullptr;
+    ck_tile::index_t attn_mask_ktiles     = 0;
+    // A context / target mask, on top of the masks above: the first context_len_ptr[b]
+    // positions of batch b (a device array of batch int32; null: context_len of every batch,
+    // below 0 none) are its context, queries and keys alike, the positions past it its
+    // targets. A query of the context keeps the context's keys -- with context_causal the keys
+    // up to its own position --, a target keeps the context's keys and, with target_self, the
+    // key at its own position. A context no shorter than the keys leaves every key in it
+    // (cross attention); a query tile takes only the key tiles it keeps a key of.
+    const int32_t* context_len_ptr = nullptr;
+    int32_t context_len            = -1;
+    bool context_causal            = false;
+    bool target_self               = false;
 
     // Group mode, which rows a batch's queries, keys and output are (device arrays of int32):
     // - seqstart_pairs: seqstart_q_ptr / seqstart_k_ptr hold a (start, end) pair a batch
@@ -156,8 +188,8 @@ struct gdpa_fwd_args
     // - seqstart_o_ptr [batch]: batch b's first row of O (null: its queries' first row; needed
     //   with broadcast_q on more than one batch). With seqstart_pairs it is laid out as the
     //   pairs are: batch b's first row is seqstart_o_ptr[2 b].
-    // A batch's queries past max_seqlen_q are left out: their rows of O are not written.
-    // Batch mode has none of these (gdpa_fwd() takes no such call).
+    // A batch's queries past max_seqlen_q are left out: the rows of O of such queries are not
+    // written. Batch mode has none of these (gdpa_fwd() takes no such call).
     const int32_t* kv_batch_ptr = nullptr;
     // (the key batches kv_batch_ptr points into, if known: fewer than the batches, a
     // workgroup takes the batches in a row on the same keys at once; 0: not known)
@@ -183,7 +215,7 @@ struct gdpa_fwd_args
 
     // The fused norms on more than three query heads: scratch memory of
     // gdpa_fwd_norm_scratch_floats() floats, whatever its contents (the workgroups of a row's
-    // heads tell each other their sums through it).
+    // heads exchange the row sums through it).
     void* norm_scratch_ptr = nullptr;
 
     // set to the selected instance's name when not null
@@ -194,16 +226,113 @@ struct gdpa_fwd_args
 // (a batch has fewer rows).
 inline constexpr ck_tile::index_t gdpa_fwd_window_none = 0x40000000;
 
+// gdpa_fwd_args::attn_mask_ptr's records: the queries a record covers, the keys of a key
+// tile, and the words of a record with room for ktiles key tiles.
+inline constexpr ck_tile::index_t gdpa_fwd_attn_mask_tile_rows = 128;
+inline constexpr ck_tile::index_t gdpa_fwd_attn_mask_tile_keys = 32;
+inline constexpr std::size_t gdpa_fwd_attn_mask_record_words(ck_tile::index_t ktiles)
+{
+    return 1 + static_cast<std::size_t>(gdpa_fwd_attn_mask_tile_rows) * ktiles;
+}
+
+// The records of gdpa_fwd_args::attn_mask_ptr for batches of seqlens_q[b] queries and
+// seqlens_k[b] keys, built on the host: kept(b, i, j) says whether batch b's query i keeps its
+// key j. words: the records; seqstart: each batch's first record (attn_mask_seqstart_ptr);
+// ktiles: the key tiles a record holds (attn_mask_ktiles). With tight false the records'
+// first words name every key tile and no tile as wholly kept (the kernels then test every
+// pair: the same result).
+struct gdpa_fwd_attn_mask
+{
+    std::vector<uint32_t> words;
+    std::vector<int32_t> seqstart;
+    ck_tile::index_t ktiles = 0;
+};
+template <typename Kept>
+gdpa_fwd_attn_mask gdpa_fwd_attn_mask_pack(const std::vector<int>& seqlens_q,
+                                           const std::vector<int>& seqlens_k,
+                                           Kept&& kept,
+                                           bool tight = true)
+{
+    std::vector<int32_t> seqstart;
+    constexpr int kRows = gdpa_fwd_attn_mask_tile_rows;
+    constexpr int kKeys = gdpa_fwd_attn_mask_tile_keys;
+    int max_k           = 1;
+    for(int sk : seqlens_k)
+        max_k = std::max(max_k, sk);
+    const ck_tile::index_t ktiles = (max_k + kKeys - 1) / kKeys;
+    const std::size_t record      = gdpa_fwd_attn_mask_record_words(ktiles);
+    int32_t tiles                 = 0;
+    for(int sq : seqlens_q)
+    {
+        seqstart.push_back(tiles);
+        tiles += (sq + kRows - 1) / kRows;
+    }
+    std::vector<uint32_t> words(std::max<std::size_t>(tiles, 1) * record, 0u);
+    // one batch at a time on each thread (kept is called from several)
+    const auto pack_batch = [&](std::size_t b) {
+        const int sq = seqlens_q[b], sk = seqlens_k[b];
+        const int nk = (sk + kKeys - 1) / kKeys;
+        std::vector<int> kept_of(std::max(nk, 1));
+        for(int tile = 0; tile * kRows < sq; ++tile)
+        {
+            uint32_t* const rec = words.data() + (seqstart[b] + tile) * record;
+            const int rows      = std::min(sq, (tile + 1) * kRows) - tile * kRows;
+            std::fill(kept_of.begin(), kept_of.end(), 0);
+            for(int r = 0; r < rows; ++r)
+                for(int j = 0; j < sk; ++j)
+                {
+                    if(!kept(static_cast<int>(b), tile * kRows + r, j))
+                        continue;
+                    const int key = j % kKeys;
+                    rec[1 + ((r / 16) * ktiles + j / kKeys) * 16 + 8 * (key / 16) + key % 8] |=
+                        1u << (r % 16 + 16 * ((key % 16) / 8));
+                    ++kept_of[j / kKeys];
+                }
+            // the key tiles with a pair kept, and whether every pair of these key tiles is
+            int lo = nk, hi = 0;
+            for(int t = 0; t < nk; ++t)
+                if(kept_of[t] > 0)
+                {
+                    lo = std::min(lo, t);
+                    hi = t + 1;
+                }
+            if(hi <= lo)
+                lo = hi = 0;
+            bool all = hi > lo;
+            for(int t = lo; t < hi; ++t)
+                all = all && kept_of[t] == rows * (std::min(sk, (t + 1) * kKeys) - t * kKeys);
+            rec[0] = tight ? static_cast<uint32_t>(lo) | static_cast<uint32_t>(hi) << 15 |
+                                 (all ? 1u << 30 : 0u)
+                           : static_cast<uint32_t>(nk) << 15;
+        }
+    };
+    const std::size_t batches     = seqlens_q.size();
+    const std::size_t num_threads = std::max<std::size_t>(
+        1, std::min<std::size_t>(std::thread::hardware_concurrency(), batches));
+    std::vector<std::thread> threads;
+    for(std::size_t t = 0; t < num_threads; ++t)
+        threads.emplace_back([&, t] {
+            for(std::size_t b = t; b < batches; b += num_threads)
+                pack_batch(b);
+        });
+    for(auto& t : threads)
+        t.join();
+    return {std::move(words), std::move(seqstart), ktiles};
+}
+
 // The floats gdpa_fwd_args::norm_scratch_ptr holds for the fused norms on nhead_q query heads
 // of query_rows rows (group mode: the packed total; batch mode: batch * seqlen_q). 0: none
 // needed.
+// (the heads a workgroup takes and the floats it has in the scratch: the pre-norm kernels'
+// kTeams and kHeadClusterFloats, checked where the kernel is known)
+inline constexpr ck_tile::index_t gdpa_fwd_norm_group_heads  = 3;
+inline constexpr ck_tile::index_t gdpa_fwd_norm_group_floats = 3;
 inline std::size_t gdpa_fwd_norm_scratch_floats(ck_tile::index_t nhead_q, std::size_t query_rows)
 {
-    constexpr ck_tile::index_t kHeadsPerGroup = 3;
-    constexpr ck_tile::index_t kGroupFloats   = 3;
-    if(nhead_q <= kHeadsPerGroup)
+    if(nhead_q <= gdpa_fwd_norm_group_heads)
         return 0;
-    return query_rows * ((nhead_q + kHeadsPerGroup - 1) / kHeadsPerGroup) * kGroupFloats;
+    return query_rows * ((nhead_q + gdpa_fwd_norm_group_heads - 1) / gdpa_fwd_norm_group_heads) *
+           gdpa_fwd_norm_group_floats;
 }
 
 template <typename Kernel>
@@ -340,12 +469,19 @@ auto gdpa_fwd_create_kargs_and_grids(gdpa_fwd_args args)
         kargs.out_scale           = args.out_scale;
         kargs.mask_type           = args.mask_type;
         // (a bound of gdpa_fwd_window_none or more is past any batch: none, as the kernels'
-        // own; their row arithmetic stays within 32 bits)
+        // own; the kernels' row arithmetic stays within 32 bits)
         const auto window = [&](ck_tile::index_t size) -> int32_t {
             return args.mask_type != 0 && size < gdpa_fwd_window_none ? size : -1;
         };
-        kargs.window_size_left  = window(args.window_size_left);
-        kargs.window_size_right = window(args.window_size_right);
+        kargs.window_size_left       = window(args.window_size_left);
+        kargs.window_size_right      = window(args.window_size_right);
+        kargs.attn_mask_ptr          = args.attn_mask_ptr;
+        kargs.attn_mask_seqstart_ptr = args.attn_mask_seqstart_ptr;
+        kargs.attn_mask_ktiles       = args.attn_mask_ktiles;
+        kargs.context_len_ptr        = args.context_len_ptr;
+        kargs.context_len            = args.context_len;
+        kargs.context_causal         = args.context_causal;
+        kargs.target_self            = args.target_self;
         if constexpr(Kernel::kIsGroupMode)
         {
             kargs.kv_batch_ptr   = args.kv_batch_ptr;
@@ -373,6 +509,9 @@ auto gdpa_fwd_create_kargs_and_grids(gdpa_fwd_args args)
     }
     if constexpr(Kernel::kHasGdpaNormKargs)
     {
+        static_assert(Kernel::HeadClusterSize(gdpa_fwd_norm_group_heads + 1) == 2 &&
+                      Kernel::HeadClusterSize(gdpa_fwd_norm_group_heads) == 1 &&
+                      Kernel::kHeadClusterFloats == gdpa_fwd_norm_group_floats);
         kargs.rms_norm_weight_ptr  = args.rms_norm_weight_ptr;
         kargs.layernorm_weight_ptr = args.layernorm_weight_ptr;
         kargs.layernorm_bias_ptr   = args.layernorm_bias_ptr;
@@ -382,16 +521,19 @@ auto gdpa_fwd_create_kargs_and_grids(gdpa_fwd_args args)
         kargs.layernorm_eps        = args.layernorm_eps;
     }
 
-    // (the stream kernel orders its tiles itself: no uniform_seqlens hint, no padded-seqlen_k grid)
-    // Several batches on one set of keys (kv_batch_ptr), K and V resident: a workgroup takes a
-    // run of consecutive batches and those in a row on the same keys at once, the keys staged
+    // (the rotating kernel orders its tiles itself: no uniform_seqlens hint, no padded-seqlen_k
+    // grid) Several batches on one set of keys (kv_batch_ptr), K and V resident: a workgroup takes
+    // a run of consecutive batches, the batches in a row on the same keys at once, the keys staged
     // once (FmhaFwdBatchRunKernel). The run is a few times the batches a key batch has on
     // average (key_batches: without it, or with a key batch each, a workgroup a batch as ever),
     // and leaves the grid its workgroups (the dispatch's two a CU).
     ck_tile::index_t grid_batches = args.batch;
     if constexpr(Kernel::kBatchRuns)
     {
-        if(args.kv_batch_ptr != nullptr && args.key_batches > 0 && args.key_batches < args.batch)
+        // (not with a mask of pairs or a context: such calls keep a workgroup a batch, on
+        // the run-time copy)
+        if(args.kv_batch_ptr != nullptr && args.key_batches > 0 && args.key_batches < args.batch &&
+           args.attn_mask_ptr == nullptr && args.context_len_ptr == nullptr && args.context_len < 0)
         {
             const ck_tile::long_index_t workgroups =
                 static_cast<ck_tile::long_index_t>(args.batch) * args.nhead_q *
@@ -419,7 +561,7 @@ auto gdpa_fwd_create_kargs_and_grids(gdpa_fwd_args args)
 template <ck_tile::index_t HDim_,
           typename DataType_,
           bool kIsGroupMode_,
-          ck_tile::index_t kBlockPerCu_, // 1: K and V resident, -1: the stream kernel
+          ck_tile::index_t kBlockPerCu_, // 1: K and V resident, -1: the rotating kernel
           bool kPadS_,
           bool kPadSK_,
           ck_tile::BlockAttentionActivationEnum Activation_,
@@ -441,9 +583,9 @@ struct gdpa_fwd_traits_
 template <typename Traits_, typename Arch = void>
 float gdpa_fwd_(const ck_tile::stream_config&, gdpa_fwd_args);
 
-// Runs the GDPA instance the arguments select; -1 when none supports them (other data types,
-// head dims or activations, a bad O layout, nhead_q not a positive multiple of a positive
-// nhead_k, negative lengths, norm arguments without their norm, Q encoding tables without their
+// Runs the GDPA instance the arguments select; -1 when none supports the arguments (other data
+// types, head dims or activations, a bad O layout, nhead_q not a positive multiple of a positive
+// nhead_k, negative lengths, norm arguments without the norm, Q encoding tables without
 // buckets). With no batches or no queries it
 // launches nothing and returns 0.
 float gdpa_fwd(gdpa_fwd_traits, gdpa_fwd_args, const ck_tile::stream_config&);

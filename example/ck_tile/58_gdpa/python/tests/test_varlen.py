@@ -5,8 +5,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from ck_tile_gdpa import gdpa_infer, gdpa_varlen_func
-from reference import ACTIVATIONS, gdpa_ref, masked_ref
+from ck_tile_gdpa import GdpaAttnMask, gdpa_attn_mask, gdpa_infer, gdpa_varlen_func
+from reference import ACTIVATIONS, attn_ref, context_kept, gdpa_ref, masked_ref
 from utils import is_gfx125, offsets, rel_l2, tolerance, jagged
 
 pytestmark = pytest.mark.skipif(not is_gfx125(), reason="GDPA is gfx1250 forward")
@@ -118,7 +118,16 @@ def test_gdpa_plain_call_and_listed_default_agree(fused, keys):
     norms = dict(fused_rms_norm=fused, fused_q_residual_add=fused, fused_layernorm=fused)
     plain = gdpa_varlen_func(q, k, v, qo, ko, 300, keys, scale=1 / 16, **norms)
     listed = gdpa_varlen_func(
-        q, k, v, qo, ko, 300, keys, scale=1 / 16, ensemble_activation_list=["fast_gelu"] * 3, **norms
+        q,
+        k,
+        v,
+        qo,
+        ko,
+        300,
+        keys,
+        scale=1 / 16,
+        ensemble_activation_list=["fast_gelu"] * 3,
+        **norms,
     )
     assert rel_l2(listed, plain) < tolerance(torch.bfloat16)
 
@@ -137,18 +146,25 @@ def test_gdpa_q_encoding_tables(per_head):
     ts_b = torch.randint(0, 7, (n,), device="cuda", dtype=torch.int32)
     pos_b = torch.randint(0, 5, (n,), device="cuda", dtype=torch.int32)
     out = gdpa_varlen_func(
-        q, k, v, qo, ko, 300, 200, scale=1 / 16,
-        ts_encoding_params=ts, ts_encoding_bucket_values=ts_b,
-        pos_emb_params=pos, pos_emb_bucket_values=pos_b,
+        q,
+        k,
+        v,
+        qo,
+        ko,
+        300,
+        200,
+        scale=1 / 16,
+        ts_encoding_params=ts,
+        ts_encoding_bucket_values=ts_b,
+        pos_emb_params=pos,
+        pos_emb_bucket_values=pos_b,
     )
     add = ts[ts_b.long()].float().view(n, -1, 128) + pos[pos_b.long()].float().view(n, -1, 128)
     q_enc = (q.float() + add).to(q.dtype)
-    # (the kernel adds them: the values of the same kernel on the encoded q, the one of the
+    # (the kernel adds the encodings: the values of the same kernel on the encoded q, the one of the
     # calls with run-time arguments)
     listed = dict(ensemble_activation_list=["fast_gelu"] * 3)
-    assert torch.equal(
-        out, gdpa_varlen_func(q_enc, k, v, qo, ko, 300, 200, scale=1 / 16, **listed)
-    )
+    assert torch.equal(out, gdpa_varlen_func(q_enc, k, v, qo, ko, 300, 200, scale=1 / 16, **listed))
     assert rel_l2(out, gdpa_ref(q_enc, k, v, q_lens, k_lens, 1 / 16)) < tolerance(q.dtype)
 
 
@@ -169,8 +185,13 @@ def test_gdpa_q_encoding_tables_with_run_time_arguments(options, dtype):
     q, k, v = jagged(q_lens, k_lens, 3, 3, dtype)
     qo, ko = offsets(q_lens, "cuda"), offsets(k_lens, "cuda")
     n = q.shape[0]
-    names = ("ts_encoding", "ts_event_request_even", "ts_event_request_log",
-             "ts_adjacent_event_log", "pos_emb")
+    names = (
+        "ts_encoding",
+        "ts_event_request_even",
+        "ts_event_request_log",
+        "ts_adjacent_event_log",
+        "pos_emb",
+    )
     tables, add = {}, 0
     for i, name in enumerate(names):
         shape = (4 + i, 3, 128) if i % 2 else (4 + i, 128)
@@ -180,7 +201,9 @@ def test_gdpa_q_encoding_tables_with_run_time_arguments(options, dtype):
         add = add + params[buckets].float().view(n, -1, 128)
     q_enc = (q.float() + add).to(q.dtype)
     out = gdpa_varlen_func(q, k, v, qo, ko, 300, 200, scale=1 / 16, **options, **tables)
-    assert torch.equal(out, gdpa_varlen_func(q_enc, k, v, qo, ko, 300, 200, scale=1 / 16, **options))
+    assert torch.equal(
+        out, gdpa_varlen_func(q_enc, k, v, qo, ko, 300, 200, scale=1 / 16, **options)
+    )
 
 
 @pytest.mark.parametrize("heads", [3, 6])
@@ -204,13 +227,33 @@ def test_gdpa_q_encoding_tables_under_the_fused_norms(residual, keys, heads):
     # (the reference: the same kernel, the one of the calls with run-time arguments)
     listed = dict(ensemble_activation_list=["fast_gelu"] * heads)
     out = gdpa_varlen_func(
-        q, k, v, qo, ko, 300, keys, scale=1 / 16, residual=q if residual else None,
-        pos_emb_params=pos, pos_emb_bucket_values=pos_b,
-        ts_encoding_params=ts, ts_encoding_bucket_values=ts_b, **norms,
+        q,
+        k,
+        v,
+        qo,
+        ko,
+        300,
+        keys,
+        scale=1 / 16,
+        residual=q if residual else None,
+        pos_emb_params=pos,
+        pos_emb_bucket_values=pos_b,
+        ts_encoding_params=ts,
+        ts_encoding_bucket_values=ts_b,
+        **norms,
     )
     ref = gdpa_varlen_func(
-        q_enc, k, v, qo, ko, 300, keys, scale=1 / 16,
-        residual=q_enc if residual else None, **norms, **listed,
+        q_enc,
+        k,
+        v,
+        qo,
+        ko,
+        300,
+        keys,
+        scale=1 / 16,
+        residual=q_enc if residual else None,
+        **norms,
+        **listed,
     )
     assert torch.equal(out, ref)
 
@@ -227,8 +270,17 @@ def test_gdpa_q_encoding_tables_with_the_norms_around_the_kernel():
     q_enc = (q.float() + pos[pos_b.long()].float().view(n, 1, 128)).to(q.dtype)
     norms = dict(fused_rms_norm=True, fused_layernorm=True)
     out = gdpa_varlen_func(
-        q, k, v, qo, ko, 300, 100, scale=1 / 16,
-        pos_emb_params=pos, pos_emb_bucket_values=pos_b, **norms,
+        q,
+        k,
+        v,
+        qo,
+        ko,
+        300,
+        100,
+        scale=1 / 16,
+        pos_emb_params=pos,
+        pos_emb_bucket_values=pos_b,
+        **norms,
     )
     assert torch.equal(out, gdpa_varlen_func(q_enc, k, v, qo, ko, 300, 100, scale=1 / 16, **norms))
 
@@ -246,8 +298,12 @@ def test_gdpa_out_scale(activation, dtype):
     ref = 0.25 * gdpa_ref(q, k, v, q_lens, k_lens, 1 / 16, (activation,))
     assert rel_l2(out, ref) < tolerance(dtype)
     out = gdpa_varlen_func(
-        *args, scale=1 / 16, activation=activation, out_scale=0.25,
-        fused_rms_norm=True, fused_q_residual_add=True,
+        *args,
+        scale=1 / 16,
+        activation=activation,
+        out_scale=0.25,
+        fused_rms_norm=True,
+        fused_q_residual_add=True,
     )
     n, c = q.shape[0], 3 * 128
     x = ref.view(n, c) + q.view(n, c).float()
@@ -260,14 +316,14 @@ def test_gdpa_out_scale(activation, dtype):
 @pytest.mark.parametrize("k_len", [100, 700])
 def test_gdpa_window_size(k_len, window, dtype):
     # query i takes the keys j with |i - j| <= window; the K/V-resident kernel too (many
-    # batches of up to 384 keys)
+    # batches of up to 384 keys, one of the batches long)
     torch.random.manual_seed(0)
     cus = torch.cuda.get_device_properties(0).multi_processor_count
     b = -(-2 * cus // 3) + 3 if k_len <= 384 else 3
-    q_lens, k_lens = [300] * (b - 1) + [129], [k_len] * b
+    q_lens, k_lens = [300] * (b - 2) + [1700, 129], [k_len] * b
     q, k, v = jagged(q_lens, k_lens, 3, 3, dtype)
     qo, ko = offsets(q_lens, "cuda"), offsets(k_lens, "cuda")
-    out = gdpa_varlen_func(q, k, v, qo, ko, 300, k_len, scale=1 / 16, window_size=window)
+    out = gdpa_varlen_func(q, k, v, qo, ko, 1700, k_len, scale=1 / 16, window_size=window)
     ref = torch.zeros(q.shape, dtype=torch.float32, device="cuda")
     qs = ks = 0
     for lq, lk in zip(q_lens, k_lens):
@@ -287,15 +343,25 @@ def test_gdpa_window_size(k_len, window, dtype):
 )
 @pytest.mark.parametrize("fused", [False, True])
 def test_gdpa_causal_and_windows(window, causal, fused):
-    # (left, right) windows aligned at a batch's last query and key, causal among them; under
-    # the fused norms too
+    # (left, right) windows aligned at a batch's last query and key, with and without causal;
+    # under the fused norms too
     torch.random.manual_seed(0)
     q_lens, k_lens = [300, 129, 40], [300, 200, 100]
     q, k, v = jagged(q_lens, k_lens, 3, 3, torch.bfloat16)
     qo, ko = offsets(q_lens, "cuda"), offsets(k_lens, "cuda")
     out = gdpa_varlen_func(
-        q, k, v, qo, ko, 300, 300, scale=1 / 16, window_size=window, causal=causal,
-        fused_rms_norm=fused, fused_q_residual_add=fused,
+        q,
+        k,
+        v,
+        qo,
+        ko,
+        300,
+        300,
+        scale=1 / 16,
+        window_size=window,
+        causal=causal,
+        fused_rms_norm=fused,
+        fused_q_residual_add=fused,
     )
     left, right = window if window is not None else (None, 0)
     right = 0 if causal else right
@@ -318,7 +384,7 @@ def test_gdpa_causal_and_windows(window, causal, fused):
 
 
 def test_gdpa_fused_qkv_and_kv():
-    # k (and v) None: q's (k's) last dim holds them one after another
+    # k (and v) None: q's (k's) last dim holds the tensors one after another
     torch.random.manual_seed(0)
     lens = [200, 130]
     q, k, v = jagged(lens, lens, 2, 2, torch.bfloat16)
@@ -337,7 +403,14 @@ def test_gdpa_batches_share_keys():
     q, k, v = jagged(q_lens, kb_lens, 4, 2, torch.bfloat16)
     qo, ko = offsets(q_lens, "cuda"), offsets(kb_lens, "cuda")
     out = gdpa_varlen_func(
-        q, k, v, qo, ko, 200, 257, scale=1 / 16,
+        q,
+        k,
+        v,
+        qo,
+        ko,
+        200,
+        257,
+        scale=1 / 16,
         ad_to_request_offset=torch.tensor(to_kb, dtype=torch.int32, device="cuda"),
     )
     kos = [0] + torch.tensor(kb_lens).cumsum(0).tolist()
@@ -349,17 +422,20 @@ def test_gdpa_batches_share_keys():
 
 @pytest.mark.parametrize("max_seqlen_q", [48, 30])
 def test_gdpa_batches_in_a_row_on_the_same_keys(max_seqlen_q):
-    # many batches, a few in a row on each batch of keys (a grid the kernel with K and V
-    # resident takes): those batches' queries are taken at once, with the result of each
-    # batch on its keys alone; a batch longer than max_seqlen_q keeps its cut
+    # many short batches, sixteen and more in a row on each batch of keys (which the kernel
+    # with K and V resident takes): the queries of such batches are taken at once, with the
+    # result of each batch on its keys alone; a batch longer than max_seqlen_q keeps its cut
     torch.random.manual_seed(0)
-    runs = [5, 1, 16, 3, 9, 2, 20, 7] * 12
+    runs = [20, 16, 33, 17, 25, 16, 40, 21] * 6
     to_kb = [kb for kb, n in enumerate(runs) for _ in range(n)]
     q_lens = [(7 * b) % 48 + (b % 3 == 0) for b in range(len(to_kb))]
     kb_lens = [40 + (5 * kb) % 60 for kb in range(len(runs))]
     q, k, v = jagged(q_lens, kb_lens, 3, 3, torch.bfloat16)
     qo, ko = offsets(q_lens, "cuda"), offsets(kb_lens, "cuda")
-    ints = lambda x: torch.tensor(x, dtype=torch.int32, device="cuda")
+
+    def ints(x):
+        return torch.tensor(x, dtype=torch.int32, device="cuda")
+
     out = gdpa_varlen_func(
         q, k, v, qo, ko, max_seqlen_q, 100, scale=1 / 16, ad_to_request_offset=ints(to_kb)
     )
@@ -374,7 +450,13 @@ def test_gdpa_batches_in_a_row_on_the_same_keys(max_seqlen_q):
     assert rel_l2(out[kept], ref[kept]) < tolerance(torch.bfloat16)
     # (the same batches one at a time: the keys of each given as its own batch)
     one = gdpa_varlen_func(
-        q, k2, v2, qo, offsets([kb_lens[b] for b in to_kb], "cuda"), max_seqlen_q, 100,
+        q,
+        k2,
+        v2,
+        qo,
+        offsets([kb_lens[b] for b in to_kb], "cuda"),
+        max_seqlen_q,
+        100,
         scale=1 / 16,
     )
     assert rel_l2(out[kept], one[kept]) < tolerance(torch.bfloat16)
@@ -392,7 +474,15 @@ def test_gdpa_broadcast_q_and_output_offset():
     assert out.shape == (3 * lq, 2, 128) and rel_l2(out, ref) < tolerance(torch.bfloat16)
     order = [2, 0, 1]
     out = gdpa_varlen_func(
-        q, k, v, qo, ko, lq, 257, scale=1 / 16, broadcast_q=True,
+        q,
+        k,
+        v,
+        qo,
+        ko,
+        lq,
+        257,
+        scale=1 / 16,
+        broadcast_q=True,
         output_offset=torch.tensor([o * lq for o in order], dtype=torch.int32, device="cuda"),
     )
     moved = torch.cat([ref[order.index(i) * lq : (order.index(i) + 1) * lq] for i in range(3)])
@@ -407,8 +497,16 @@ def test_gdpa_start_end_offsets():
     q_pairs = torch.tensor([0, 200, 200, 330], dtype=torch.int32, device="cuda")
     k_pairs = torch.tensor([0, 200, 100, 300], dtype=torch.int32, device="cuda")
     out = gdpa_varlen_func(
-        q, k, v, q_pairs, k_pairs, 200, 200, scale=1 / 16,
-        use_start_end_offsets=True, total_num_objects=330,
+        q,
+        k,
+        v,
+        q_pairs,
+        k_pairs,
+        200,
+        200,
+        scale=1 / 16,
+        use_start_end_offsets=True,
+        total_num_objects=330,
     )
     k2, v2 = torch.cat([k[0:200], k[100:300]]), torch.cat([v[0:200], v[100:300]])
     ref = gdpa_ref(q, k2, v2, q_lens, [200, 200], 1 / 16)
@@ -417,7 +515,7 @@ def test_gdpa_start_end_offsets():
 
 @pytest.mark.parametrize("norms", [False, True])
 def test_gdpa_q_encoding_tables_with_batch_maps(norms):
-    # the tables' buckets are the query rows' as q has them, whichever rows a batch takes:
+    # the tables' buckets are the query rows' in q's order, whichever rows a batch takes:
     # batches sharing keys, one batch of queries for every batch of keys, (start, end) pairs
     torch.random.manual_seed(0)
     fused = dict(fused_rms_norm=norms, fused_q_residual_add=norms, fused_layernorm=norms)
@@ -430,8 +528,10 @@ def test_gdpa_q_encoding_tables_with_batch_maps(norms):
         ts_b = torch.randint(0, 7, (n,), device="cuda", dtype=torch.int32)
         add = pos[pos_b.long()].float().view(n, 1, 128) + ts[ts_b.long()].float()
         kwargs = dict(
-            pos_emb_params=pos, pos_emb_bucket_values=pos_b,
-            ts_encoding_params=ts, ts_encoding_bucket_values=ts_b,
+            pos_emb_params=pos,
+            pos_emb_bucket_values=pos_b,
+            ts_encoding_params=ts,
+            ts_encoding_bucket_values=ts_b,
         )
         return kwargs, (q.float() + add).to(q.dtype)
 
@@ -451,9 +551,7 @@ def test_gdpa_q_encoding_tables_with_batch_maps(norms):
     q, k, v = jagged([lq], k_lens, 3, 3, torch.bfloat16)
     tables, q_enc = tables_of(q)
     args = (k, v, offsets([lq], "cuda"), offsets(k_lens, "cuda"), lq, 257)
-    maps = dict(
-        scale=1 / 16, broadcast_q=True, output_offset=ints([2 * lq, 0, lq]), **fused
-    )
+    maps = dict(scale=1 / 16, broadcast_q=True, output_offset=ints([2 * lq, 0, lq]), **fused)
     assert torch.equal(
         gdpa_varlen_func(q, *args, **maps, **tables), gdpa_varlen_func(q_enc, *args, **maps)
     )
@@ -482,14 +580,12 @@ def test_gdpa_queries_past_max_seqlen_q_are_left_out():
 
 def test_gdpa_bottom_right_window_under_max_seqlen_q():
     # the windows are aligned at a batch's last query and key, whichever of its queries
-    # max_seqlen_q leaves out: the queries kept take the keys they take in the whole batch
+    # max_seqlen_q leaves out: the queries kept take the same keys as in the whole batch
     torch.random.manual_seed(0)
     q_lens, k_lens = [300, 100], [300, 300]
     q, k, v = jagged(q_lens, k_lens, 2, 2, torch.bfloat16)
     qo, ko = offsets(q_lens, "cuda"), offsets(k_lens, "cuda")
-    ref = masked_ref(
-        q, k, v, q_lens, k_lens, 1 / 16, lambda i, j, lq, lk: j - (i + lk - lq) <= 0
-    )
+    ref = masked_ref(q, k, v, q_lens, k_lens, 1 / 16, lambda i, j, lq, lk: j - (i + lk - lq) <= 0)
     whole = gdpa_varlen_func(q, k, v, qo, ko, 300, 300, scale=1 / 16, causal=True)
     assert rel_l2(whole, ref) < tolerance(torch.bfloat16)
     cut = gdpa_varlen_func(q, k, v, qo, ko, 200, 300, scale=1 / 16, causal=True)
@@ -505,7 +601,15 @@ def test_gdpa_broadcast_q_with_shared_keys():
     q, k, v = jagged([lq], kb_lens, 2, 2, torch.bfloat16)
     qo, ko = offsets([lq], "cuda"), offsets(kb_lens, "cuda")
     out = gdpa_varlen_func(
-        q, k, v, qo, ko, lq, 257, scale=1 / 16, broadcast_q=True,
+        q,
+        k,
+        v,
+        qo,
+        ko,
+        lq,
+        257,
+        scale=1 / 16,
+        broadcast_q=True,
         ad_to_request_offset=torch.tensor(to_kb, dtype=torch.int32, device="cuda"),
     )
     kos = [0] + torch.tensor(kb_lens).cumsum(0).tolist()
@@ -527,8 +631,16 @@ def test_gdpa_start_end_offsets_with_output_offset():
         return torch.tensor(values, dtype=torch.int32, device="cuda")
 
     out = gdpa_varlen_func(
-        q, k, v, ints([0, 200, 200, 330]), ints([0, 200, 100, 300]), 200, 200, scale=1 / 16,
-        use_start_end_offsets=True, total_num_objects=500,
+        q,
+        k,
+        v,
+        ints([0, 200, 200, 330]),
+        ints([0, 200, 100, 300]),
+        200,
+        200,
+        scale=1 / 16,
+        use_start_end_offsets=True,
+        total_num_objects=500,
         output_offset=ints([130, 330, 0, 130]),
     )
     k2, v2 = torch.cat([k[0:200], k[100:300]]), torch.cat([v[0:200], v[100:300]])
@@ -554,7 +666,7 @@ def test_gdpa_huge_window_is_no_bound(k_len, huge):
 
 
 def test_gdpa_rows_left_out_are_zero():
-    # a batch's queries past max_seqlen_q: their rows of a new output are 0
+    # a batch's queries past max_seqlen_q: the rows of a new output are 0
     torch.random.manual_seed(0)
     q_lens, k_lens = [300, 100], [64, 64]
     q, k, v = jagged(q_lens, k_lens, 2, 2, torch.bfloat16)
@@ -577,3 +689,375 @@ def test_gdpa_max_seqlen_q_of_0_with_queries_raises():
         gdpa_varlen_func(q, k, v, lens, lens, 0, 64)
     with pytest.raises(RuntimeError):
         gdpa_infer(q, k, v, lens, lens, 0, 64)
+
+
+# attn_mask: a mask of (query, key) pairs, as torch's scaled_dot_product_attention has it
+
+
+def _pair_masks(q_lens, k_lens, density, seed=0):
+    """A random [lq, lk] bool mask a batch, and the batches' in gdpa_varlen_func's form
+    without attn_offset: [total_q, max(k_lens)], a row a query row."""
+    g = torch.Generator().manual_seed(seed)
+    kept = [torch.rand(lq, lk, generator=g) < density for lq, lk in zip(q_lens, k_lens)]
+    dense = torch.zeros(sum(q_lens), max(max(k_lens), 1), dtype=torch.bool)
+    row = 0
+    for m in kept:
+        dense[row : row + m.shape[0], : m.shape[1]] = m
+        row += m.shape[0]
+    return kept, dense.cuda()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("density", [0.0, 0.1, 0.5, 1.0])
+@pytest.mark.parametrize(
+    "q_lens, k_lens",
+    [
+        ([300, 17, 0, 555, 128], [100, 300, 40, 0, 64]),  # resident: partial tiles, empty batches
+        ([600, 129], [1024, 700]),  # the keys rotate
+    ],
+)
+def test_gdpa_attn_mask(q_lens, k_lens, density, dtype):
+    torch.random.manual_seed(0)
+    q, k, v = jagged(q_lens, k_lens, 4, 2, dtype)
+    qo, ko = offsets(q_lens, "cuda"), offsets(k_lens, "cuda")
+    kept, dense = _pair_masks(q_lens, k_lens, density)
+    out = gdpa_varlen_func(q, k, v, qo, ko, max(q_lens), max(k_lens), scale=1 / 16, attn_mask=dense)
+    ref = attn_ref(q, k, v, q_lens, k_lens, 1 / 16, kept)
+    assert out.shape == q.shape and out.dtype == dtype
+    if density == 0.0:
+        assert (out == 0).all()
+    else:
+        assert rel_l2(out, ref) < tolerance(dtype)
+    if density == 1.0:  # every pair kept: the unmasked call
+        plain = gdpa_varlen_func(q, k, v, qo, ko, max(q_lens), max(k_lens), scale=1 / 16)
+        assert rel_l2(out, plain) < 1e-6
+
+
+def test_gdpa_attn_mask_forms_agree():
+    # bool, the additive form (0 kept, -inf masked), jagged with attn_offset, and packed once
+    torch.random.manual_seed(0)
+    q_lens, k_lens = [300, 17, 200], [100, 300, 65]
+    q, k, v = jagged(q_lens, k_lens, 2, 2, torch.bfloat16)
+    qo, ko = offsets(q_lens, "cuda"), offsets(k_lens, "cuda")
+    kept, dense = _pair_masks(q_lens, k_lens, 0.4)
+    args = (q, k, v, qo, ko, 300, 300)
+    out = gdpa_varlen_func(*args, scale=1 / 16, attn_mask=dense)
+    assert rel_l2(out, attn_ref(q, k, v, q_lens, k_lens, 1 / 16, kept)) < tolerance(q.dtype)
+    additive = torch.zeros(dense.shape, device="cuda").masked_fill(~dense, float("-inf"))
+    assert torch.equal(gdpa_varlen_func(*args, scale=1 / 16, attn_mask=additive), out)
+    flat = torch.cat([m.reshape(-1) for m in kept]).cuda()
+    starts = [0] + torch.tensor([m.numel() for m in kept]).cumsum(0).tolist()
+    for offs in (starts, starts[:-1]):  # (the last block's end is not read)
+        jag = gdpa_varlen_func(
+            *args,
+            scale=1 / 16,
+            attn_mask=flat,
+            attn_offset=torch.tensor(offs, dtype=torch.int32, device="cuda"),
+        )
+        assert torch.equal(jag, out)
+    packed = gdpa_attn_mask(dense, qo, ko, 300, 300)
+    assert isinstance(packed, GdpaAttnMask)
+    assert torch.equal(gdpa_varlen_func(*args, scale=1 / 16, attn_mask=packed), out)
+
+
+def test_gdpa_attn_mask_takes_no_bias():
+    q, k, v = jagged([200], [100], 2, 2, torch.bfloat16)
+    qo, ko = offsets([200], "cuda"), offsets([100], "cuda")
+    bias = torch.zeros(200, 100, device="cuda")
+    bias[3, 5] = 0.5
+    with pytest.raises(NotImplementedError, match="bias"):
+        gdpa_varlen_func(q, k, v, qo, ko, 200, 100, attn_mask=bias)
+    with pytest.raises(TypeError):
+        gdpa_varlen_func(q, k, v, qo, ko, 200, 100, attn_mask=bias.long())
+    with pytest.raises(ValueError, match="attn_offset"):
+        gdpa_varlen_func(q, k, v, qo, ko, 200, 100, attn_offset=qo)
+    with pytest.raises(ValueError, match="query row"):
+        gdpa_varlen_func(q, k, v, qo, ko, 200, 100, attn_mask=bias[:100] == 0)
+
+
+@pytest.mark.parametrize("activation", ["relu", "raw", "leaky_relu", "silu"])
+def test_gdpa_attn_mask_with_an_activation_and_a_window(activation):
+    torch.random.manual_seed(0)
+    q_lens, k_lens = [300, 260], [300, 900]
+    q, k, v = jagged(q_lens, k_lens, 2, 2, torch.bfloat16)
+    qo, ko = offsets(q_lens, "cuda"), offsets(k_lens, "cuda")
+    kept, dense = _pair_masks(q_lens, k_lens, 0.5)
+    out = gdpa_varlen_func(
+        q,
+        k,
+        v,
+        qo,
+        ko,
+        300,
+        900,
+        scale=1 / 16,
+        activation=activation,
+        attn_mask=dense,
+        causal=True,
+    )
+    # (causal: aligned at the batch's last query and key)
+    both = []
+    for m, lq, lk in zip(kept, q_lens, k_lens):
+        i, j = torch.arange(lq)[:, None], torch.arange(lk)[None]
+        both.append(m & (j <= i + lk - lq))
+    ref = attn_ref(q, k, v, q_lens, k_lens, 1 / 16, both, activation)
+    assert rel_l2(out, ref) < tolerance(torch.bfloat16)
+
+
+@pytest.mark.parametrize("keep", [0.25, 0.5])
+@pytest.mark.parametrize("k_len", [256, 1024])
+def test_gdpa_attn_mask_of_whole_key_tiles(k_len, keep):
+    # whole key tiles kept or masked a query tile: the masked ones at the ends are skipped
+    torch.random.manual_seed(0)
+    q_lens, k_lens = [700, 300], [k_len, k_len - 31]
+    q, k, v = jagged(q_lens, k_lens, 2, 2, torch.bfloat16)
+    qo, ko = offsets(q_lens, "cuda"), offsets(k_lens, "cuda")
+    g = torch.Generator().manual_seed(1)
+    kept = []
+    for lq, lk in zip(q_lens, k_lens):
+        m = torch.zeros(lq, lk, dtype=torch.bool)
+        tiles = -(-lk // 32)
+        n = max(int(keep * tiles), 1)
+        for t0 in range(0, lq, 128):
+            first = int(torch.randint(0, tiles - n + 1, (1,), generator=g))
+            m[t0 : t0 + 128, first * 32 : (first + n) * 32] = True
+        kept.append(m)
+    flat = torch.cat([m.reshape(-1) for m in kept]).cuda()
+    starts = [0, kept[0].numel()]
+    out = gdpa_varlen_func(
+        q,
+        k,
+        v,
+        qo,
+        ko,
+        700,
+        k_len,
+        scale=1 / 16,
+        attn_mask=flat,
+        attn_offset=torch.tensor(starts, dtype=torch.int32, device="cuda"),
+    )
+    ref = attn_ref(q, k, v, q_lens, k_lens, 1 / 16, kept)
+    assert rel_l2(out, ref) < tolerance(torch.bfloat16)
+
+
+def test_gdpa_attn_mask_with_batch_maps():
+    torch.random.manual_seed(0)
+
+    def ints(values):
+        return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+    # ad_to_request_offset: a batch's keys are the key batch's it names
+    q_lens, kb_lens, to_kb = [200, 1, 130, 64], [100, 257], [1, 0, 0, 1]
+    k_lens = [kb_lens[b] for b in to_kb]
+    q, k, v = jagged(q_lens, kb_lens, 4, 2, torch.bfloat16)
+    qo, ko = offsets(q_lens, "cuda"), offsets(kb_lens, "cuda")
+    kept, dense = _pair_masks(q_lens, k_lens, 0.5)
+    kos = [0] + torch.tensor(kb_lens).cumsum(0).tolist()
+    k2 = torch.cat([k[kos[b] : kos[b + 1]] for b in to_kb])
+    v2 = torch.cat([v[kos[b] : kos[b + 1]] for b in to_kb])
+    ref = attn_ref(q, k2, v2, q_lens, k_lens, 1 / 16, kept)
+    out = gdpa_varlen_func(
+        q,
+        k,
+        v,
+        qo,
+        ko,
+        200,
+        257,
+        scale=1 / 16,
+        ad_to_request_offset=ints(to_kb),
+        attn_mask=dense,
+    )
+    assert rel_l2(out, ref) < tolerance(torch.bfloat16)
+    flat = torch.cat([m.reshape(-1) for m in kept]).cuda()
+    starts = [0] + torch.tensor([m.numel() for m in kept]).cumsum(0).tolist()
+    jag = gdpa_varlen_func(
+        q,
+        k,
+        v,
+        qo,
+        ko,
+        200,
+        257,
+        scale=1 / 16,
+        ad_to_request_offset=ints(to_kb),
+        attn_mask=flat,
+        attn_offset=ints(starts),
+    )
+    assert torch.equal(jag, out)
+
+    # broadcast_q: one Q block for every batch of keys. Without attn_offset every batch has
+    # the mask's rows; with it a block a batch
+    lq, k_lens = 150, [100, 257, 64]
+    q, k, v = jagged([lq], k_lens, 2, 2, torch.bfloat16)
+    qo, ko = offsets([lq], "cuda"), offsets(k_lens, "cuda")
+    shared = torch.rand(lq, 257) < 0.5
+    out = gdpa_varlen_func(
+        q, k, v, qo, ko, lq, 257, scale=1 / 16, broadcast_q=True, attn_mask=shared.cuda()
+    )
+    ref = attn_ref(
+        q.repeat(3, 1, 1), k, v, [lq] * 3, k_lens, 1 / 16, [shared[:, :lk] for lk in k_lens]
+    )
+    assert out.shape == (3 * lq, 2, 128) and rel_l2(out, ref) < tolerance(torch.bfloat16)
+    kept, _ = _pair_masks([lq] * 3, k_lens, 0.5, seed=3)
+    flat = torch.cat([m.reshape(-1) for m in kept]).cuda()
+    starts = [0] + torch.tensor([m.numel() for m in kept]).cumsum(0).tolist()
+    out = gdpa_varlen_func(
+        q,
+        k,
+        v,
+        qo,
+        ko,
+        lq,
+        257,
+        scale=1 / 16,
+        broadcast_q=True,
+        attn_mask=flat,
+        attn_offset=ints(starts),
+    )
+    ref = attn_ref(q.repeat(3, 1, 1), k, v, [lq] * 3, k_lens, 1 / 16, kept)
+    assert rel_l2(out, ref) < tolerance(torch.bfloat16)
+
+    # use_start_end_offsets: attn_offset a (start, end) pair a batch, as output_offset
+    q_lens = [200, 130]
+    q, k, v = jagged(q_lens, [300], 2, 2, torch.bfloat16)
+    kept, _ = _pair_masks(q_lens, [200, 200], 0.5, seed=4)
+    flat = torch.cat([m.reshape(-1) for m in kept]).cuda()
+    n0, n1 = kept[0].numel(), kept[1].numel()
+    out = gdpa_varlen_func(
+        q,
+        k,
+        v,
+        ints([0, 200, 200, 330]),
+        ints([0, 200, 100, 300]),
+        200,
+        200,
+        scale=1 / 16,
+        use_start_end_offsets=True,
+        total_num_objects=330,
+        attn_mask=flat,
+        attn_offset=ints([0, n0, n0, n0 + n1]),
+    )
+    k2, v2 = torch.cat([k[0:200], k[100:300]]), torch.cat([v[0:200], v[100:300]])
+    ref = attn_ref(q, k2, v2, q_lens, [200, 200], 1 / 16, kept)
+    assert rel_l2(out, ref) < tolerance(torch.bfloat16)
+
+
+def test_gdpa_attn_mask_under_max_seqlen_q():
+    # a batch's queries past max_seqlen_q are left out; the mask's rows are the batch's
+    torch.random.manual_seed(0)
+    q_lens, k_lens = [300, 100], [200, 64]
+    q, k, v = jagged(q_lens, k_lens, 2, 2, torch.bfloat16)
+    qo, ko = offsets(q_lens, "cuda"), offsets(k_lens, "cuda")
+    kept, dense = _pair_masks(q_lens, k_lens, 0.5)
+    out = gdpa_varlen_func(q, k, v, qo, ko, 200, 200, scale=1 / 16, attn_mask=dense)
+    ref = attn_ref(q, k, v, q_lens, k_lens, 1 / 16, kept)
+    assert rel_l2(out[:200], ref[:200]) < tolerance(torch.bfloat16)
+    assert rel_l2(out[300:], ref[300:]) < tolerance(torch.bfloat16)
+
+
+# context_lens: the context / target mask
+
+
+@pytest.mark.parametrize("target_self", [True, False])
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize(
+    "q_lens, k_lens, lens",
+    [
+        ([700, 300, 129, 1], [700, 300, 129, 1], [300, 0, 129, 1]),  # the same positions
+        ([600, 300], [100, 64], [200, 64]),  # the keys the context alone, or a part of it
+        ([300, 200], [1024, 700], [150, 333]),  # queries within the keys' positions
+    ],
+)
+def test_gdpa_context_mask(q_lens, k_lens, lens, causal, target_self):
+    torch.random.manual_seed(0)
+    dtype = torch.bfloat16
+    q, k, v = jagged(q_lens, k_lens, 4, 2, dtype)
+    qo, ko = offsets(q_lens, "cuda"), offsets(k_lens, "cuda")
+    kept = [context_kept(lq, lk, c, causal, target_self) for lq, lk, c in zip(q_lens, k_lens, lens)]
+    out = gdpa_varlen_func(
+        q,
+        k,
+        v,
+        qo,
+        ko,
+        max(q_lens),
+        max(k_lens),
+        scale=1 / 16,
+        context_lens=torch.tensor(lens, dtype=torch.int32, device="cuda"),
+        context_causal=causal,
+        target_self=target_self,
+    )
+    ref = attn_ref(q, k, v, q_lens, k_lens, 1 / 16, kept)
+    assert rel_l2(out, ref) < tolerance(dtype)
+    # ... and as the bit mask of the same pairs
+    flat = torch.cat([m.flatten() for m in kept]).cuda()
+    starts = [0]
+    for m in kept[:-1]:
+        starts.append(starts[-1] + m.numel())
+    bits = gdpa_varlen_func(
+        q,
+        k,
+        v,
+        qo,
+        ko,
+        max(q_lens),
+        max(k_lens),
+        scale=1 / 16,
+        attn_mask=flat,
+        attn_offset=torch.tensor(starts, dtype=torch.int64, device="cuda"),
+    )
+    assert rel_l2(out, bits) < 1e-6
+
+
+def test_gdpa_context_mask_of_one_length_with_the_other_masks():
+    torch.random.manual_seed(0)
+    dtype = torch.bfloat16
+    q_lens = k_lens = [500, 420]
+    q, k, v = jagged(q_lens, k_lens, 2, 2, dtype)
+    lens = offsets(q_lens, "cuda")
+    pairs, dense = _pair_masks(q_lens, k_lens, 0.5)
+    kept = []
+    for lq, lk, m in zip(q_lens, k_lens, pairs):
+        i = torch.arange(lq).view(-1, 1)
+        j = torch.arange(lk).view(1, -1)
+        window = (j - i >= -250) & (j - i <= 40)
+        kept.append(context_kept(lq, lk, 200) & m & window)
+    out = gdpa_varlen_func(
+        q,
+        k,
+        v,
+        lens,
+        lens,
+        500,
+        500,
+        scale=1 / 16,
+        activation="relu",
+        context_lens=200,
+        attn_mask=dense,
+        window_size=(250, 40),
+    )
+    ref = attn_ref(q, k, v, q_lens, k_lens, 1 / 16, kept, "relu")
+    assert rel_l2(out, ref) < tolerance(dtype)
+
+
+def test_gdpa_context_mask_arguments():
+    q, k, v = jagged([64, 64], [64, 64], 2, 2, torch.bfloat16)
+    lens = offsets([64, 64], "cuda")
+    with pytest.raises(ValueError):
+        gdpa_varlen_func(q, k, v, lens, lens, 64, 64, context_lens=-1)
+    with pytest.raises(ValueError):
+        gdpa_varlen_func(
+            q, k, v, lens, lens, 64, 64, context_lens=torch.tensor([1.0, 2.0], device="cuda")
+        )
+    with pytest.raises((ValueError, RuntimeError)):
+        gdpa_varlen_func(
+            q,
+            k,
+            v,
+            lens,
+            lens,
+            64,
+            64,
+            context_lens=torch.tensor([1, 2, 3], dtype=torch.int32, device="cuda"),
+        )

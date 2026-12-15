@@ -103,7 +103,7 @@ class GdpaBuildExtension(BuildExtension):
         )
 
         # PyTorch hipifies private build copies. The source checkout stays untouched,
-        # and unchanged copies retain their timestamps for Ninja's dependency checks.
+        # and unchanged copies retain the timestamps for Ninja's dependency checks.
         binding_dir = build_dir / "bindings"
         sources = []
         for source in sorted((PACKAGE_ROOT / "csrc").iterdir()):

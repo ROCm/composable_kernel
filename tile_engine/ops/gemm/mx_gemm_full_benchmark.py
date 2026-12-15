@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
-"""Full MX GEMM (fp4/fp8 microscaling) benchmark sweep driven through the
-Dispatcher bridge.
+"""Full MX GEMM (fp4/fp6/fp8 microscaling) benchmark sweep driven through the
+Dispatcher bridge. fp6 builds the gfx1250 TDM kernels only (comp_tdm, comp_tdm_v2 and
+comp_tdm_scheduled).
 
 Same three phases as gemm_full_benchmark.py, whose multi-GPU Phase 3 runner it
 reuses:
@@ -30,6 +31,18 @@ Examples:
     python mx_gemm_full_benchmark.py mx_gemm/configs/default_config.json \\
         --dtype fp8 --verify --devices 4 --csv mx_out.csv
 
+    # FP6 with a bf16 C on the comp_tdm_scheduled kernels for compute-bound problems:
+    python mx_gemm_full_benchmark.py comp_tdm_scheduled_fp6_comp_gfx1250.json \\
+        --dtype fp6 --c-dtype bf16 --problems my_problems.json --verify
+
+    # FP6 with a bf16 C on TDM V1 and V2 (the gfx1250 full sweep):
+    python mx_gemm_full_benchmark.py default_config_gfx1250.json \\
+        --dtype fp6 --c-dtype bf16 --verify
+
+    # Problems with any K, each kernel padding K with zeros to the smallest K it runs:
+    python mx_gemm_full_benchmark.py comp_tdm_scheduled_fp6_small_gfx1250.json \\
+        --dtype fp6 --c-dtype bf16 --pad-k kernel --max-instances 200 --problems my_problems.json
+
 A bare config file name is looked up in mx_gemm/configs/. When no config is
 given the driver uses bridge_ci_config_<arch>.json, a small sweep covering every
 MX pipeline of the arch; default_config[_<arch>].json is the Old-TE full sweep.
@@ -53,12 +66,14 @@ from mx_gemm_shape_fit import (  # noqa: E402
     sweep_tuning_format,
 )
 from mx_gemm_utils import (  # noqa: E402
+    C_DTYPE_VERIFY_TOL,
+    C_DTYPES,
     _get_arch,
     expand_mx_sweep,
     setup_multiple_mx_gemm_dispatchers,
 )
 
-SUPPORTED_DTYPES = ("fp4", "fp8")
+SUPPORTED_DTYPES = ("fp4", "fp6", "fp8")
 EXAMPLE_PROBLEMS = _CONFIG_DIR / "example_problems.json"
 
 
@@ -123,6 +138,14 @@ def main():
     )
     parser.add_argument("--dtype", default="fp4", choices=SUPPORTED_DTYPES)
     parser.add_argument(
+        "--c-dtype",
+        default="fp16",
+        choices=C_DTYPES,
+        help="C type of the kernels (default fp16); the kernels of pipelines that do not "
+        "write it are left out (comp_tdm_scheduled writes every one; comp_tdm and "
+        "comp_tdm_v2 write bf16 from fp6)",
+    )
+    parser.add_argument(
         "--problems",
         default=str(EXAMPLE_PROBLEMS),
         help="JSON file of M,N,K problems (default: mx_gemm/configs/example_problems.json)",
@@ -173,21 +196,36 @@ def main():
         "--verify",
         action="store_true",
         help="Check each kernel's output against the numpy microscaled "
-        "reference (global max|out-ref|/max|ref|); a mismatch counts as a failure",
+        "reference (global max|out-ref|/max|ref|; for an fp8 C, also every element "
+        "within one e4m3 step); a mismatch counts as a failure",
     )
     parser.add_argument(
         "--verify-tol",
         type=float,
-        default=gfb.DEFAULT_VERIFY_TOL,
-        help=f"Relative tolerance for --verify (default {gfb.DEFAULT_VERIFY_TOL})",
+        default=None,
+        help=f"Relative tolerance for --verify (default {gfb.DEFAULT_VERIFY_TOL}; "
+        f"for an fp8 C, {C_DTYPE_VERIFY_TOL['fp8']}: one e4m3 step at the largest value)",
     )
     parser.add_argument(
         "--init",
-        choices=("grid", "trig"),
+        choices=("grid", "trig", "random"),
         default="grid",
-        help="A, B and scale data: grid (exact fp4/fp8 grid values, scales 2^-3..2^2) "
-        "or trig (fp4 only: example 56's -data=trig, E2M1 codes of sin/cos of the "
-        "element index, scales 2^-3..2^3)",
+        help="A, B and scale data: grid (exact fp4/fp6/fp8 grid values, scales 2^-3..2^2), "
+        "trig (fp4 only: example 56's -data=trig, E2M1 codes of sin/cos of the "
+        "element index, scales 2^-3..2^3) or random (fp6 only: example 56's fp6 bench data, "
+        "random E2M3 codes with the exponent's top bit clear, scales 2^-3..2^3)",
+    )
+    parser.add_argument(
+        "--pad-k",
+        choices=("storage", "kernel"),
+        default="storage",
+        help="The K each kernel runs: storage pads a problem's K to whole A and B storage "
+        "elements (fp6 to a multiple of 16, fp4 to an even K); kernel pads it further to "
+        "the smallest K the kernel runs, so kernels without the problem's K tail run it too. "
+        "With --shape-specialize the fitted kernels already run the problem's K tail, so "
+        "kernel only changes the configs that are not fitted (pipelines without shape traits). "
+        "The padding is zeros: C, --verify and the TFLOPS are the problem's own K; the CSV "
+        "column run_k gives the K run",
     )
     parser.add_argument(
         "--compile-only",
@@ -204,6 +242,11 @@ def main():
         "configured)",
     )
     args = parser.parse_args()
+    for init, dtype in (("trig", "fp4"), ("random", "fp6")):
+        if args.init == init and args.dtype != dtype:
+            parser.error(f"--init {init} supports --dtype {dtype} only")
+    if args.verify_tol is None:
+        args.verify_tol = C_DTYPE_VERIFY_TOL.get(args.c_dtype, gfb.DEFAULT_VERIFY_TOL)
 
     arch = normalize_arch(args.arch) if args.arch else _get_arch()
     config_paths = resolve_configs(args.configs, arch)
@@ -239,7 +282,7 @@ def main():
     print("Phase 1: Compile MX GEMM kernels")
     print(f"{'=' * 80}")
     print(f"  Configs: {', '.join(map(str, config_paths))}")
-    print(f"  Arch: {arch}  Dtype: {args.dtype}  Layout: rcr")
+    print(f"  Arch: {arch}  Dtype: {args.dtype}  C: {args.c_dtype}  Layout: rcr")
 
     all_configs = []
     for cfg_path in config_paths:
@@ -250,6 +293,7 @@ def main():
                 dtype=args.dtype,
                 max_instances=args.max_instances,
                 seed=args.seed,
+                c_datatype=args.c_dtype,
             )
         )
     specialize = args.shape_specialize and any(map(has_shape_traits, all_configs))
@@ -258,7 +302,9 @@ def main():
 
     print(f"  Expanded configs: {len(all_configs)}")
     if not all_configs:
-        print(f"  ERROR: 0 configs expanded for {args.dtype} on {arch}")
+        print(
+            f"  ERROR: 0 configs expanded for {args.dtype} with a {args.c_dtype} C on {arch}"
+        )
         return 1
 
     problems = None
@@ -330,7 +376,7 @@ def main():
 
     if problems is None:
         problems = gfb.load_problems(args.problems, gfb.DEFAULT_VARIANT)
-    print(f"  Problems: {len(problems)}  Init: {args.init}")
+    print(f"  Problems: {len(problems)}  Init: {args.init}  Pad K: {args.pad_k}")
     if specialize:
         kernel_of = built_kernel_indices(build_configs, lib_paths, built_kernels)
         pairs = []
@@ -362,7 +408,14 @@ def main():
         _THIS_DIR / "run_one_mx_gemm_kernel.py",
         base_env,
         csv_path,
-        extra={"dtype": args.dtype, "arch": arch, "init": args.init},
+        extra={
+            "dtype": args.dtype,
+            "c_dtype": args.c_dtype,
+            "arch": arch,
+            "init": args.init,
+            "pad_k": args.pad_k,
+        },
+        extra_fields=("run_k",),
     )
     # A pair fitting dropped is the SKIPPED (unsupported problem) a kernel reports at run time.
     stats["skipped"] += sum(dropped)

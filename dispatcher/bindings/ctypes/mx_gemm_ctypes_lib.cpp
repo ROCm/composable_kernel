@@ -26,15 +26,22 @@
  * profiler. A/B/C byte sizes come from HostTensor::get_element_space_size_in_bytes(),
  * which divides the logical element count by numeric_traits<T>::PackedSize -- so
  * fp8 (PackedSize==1) allocates M*K bytes while fp4 (pk_fp4_t PackedSize==2, two
- * e2m1 elements per byte) allocates M*K/2 bytes. The incoming A/B host buffers
+ * e2m1 elements per byte) allocates M*K/2 bytes and fp6 (pk_fp6x16_t, sixteen
+ * e2m3 elements in 12 bytes) 3*M*K/4. The incoming A/B host buffers
  * are therefore expected PHYSICALLY packed ([M,K/PackedSize]/[N,K/PackedSize]
- * bytes); strides passed to the kernel stay in LOGICAL element units.
+ * objects); strides passed to the kernel stay in LOGICAL element units.
  * Layout is fixed by the compiled-in ALayout/BLayout/CLayout (rcr: A row-major
- * [M,K], B col-major [K,N] == [N,K] storage, C row-major [M,N]). K % 32 == 0.
+ * [M,K], B col-major [K,N] == [N,K] storage, C row-major [M,N]). K is a whole
+ * number of storage elements (any K for fp8, even for fp4, a multiple of 16 for fp6);
+ * the last E8M0 scale covers the K % 32 values left. TDM V1/V2 and comp_tdm_scheduled
+ * check the K they run themselves; the other pipelines take K a multiple of the tile K
+ * (and of 128 on gfx1250).
  * v1 scope: k_batch == 1 (no split-K).
  *
- * The scale pre-shuffle mirrors mx_gemm_profiler.hpp exactly: pack params are
- * derived from SelectedKernel tile dims at compile time (not hardcoded). A
+ * The scale pre-shuffle mirrors mx_gemm_profiler.hpp: pack params are derived
+ * from SelectedKernel tile dims at compile time (not hardcoded). On gfx1250 it
+ * also pads each row to whole int32 scale packs, every padding scale 0x00, for the
+ * K tails of TDM V1/V2 (the profiler takes K a multiple of 128 there). A
  * SelectedKernel with KMajorScales (comp_tdm_scheduled) skips that pre-shuffle and
  * takes K-major scales, [ceil(K/128)][MN][4], which only this library builds (the
  * profiler has no K-major path), and checks K itself.
@@ -47,6 +54,7 @@
 #include <cstring>
 #include <exception>
 #include <iostream>
+#include <numeric>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -73,6 +81,90 @@ static constexpr bool is_gfx1250 = std::string_view(GFX_ARCH) == "gfx1250";
 static bool g_initialized = false;
 
 namespace {
+
+// Whether a kernel decides on the host which M x N x K problems it runs: its generated
+// SelectedKernel::IsSupported (comp_tdm_scheduled's pipeline checks, and MxGemmKernel's TDM checks
+// for TDM V1 and V2, K tails included). The bridge's own K rules are for the other kernels.
+template <typename Kernel, typename = void>
+struct has_problem_check : std::false_type
+{
+};
+
+template <typename Kernel>
+struct has_problem_check<Kernel,
+                         std::void_t<decltype(Kernel::IsSupported(
+                             ck_tile::index_t{}, ck_tile::index_t{}, ck_tile::index_t{}))>>
+    : std::true_type
+{
+};
+
+template <typename Kernel>
+inline constexpr bool has_problem_check_v = has_problem_check<Kernel>::value;
+
+#ifdef CK_TILE_SINGLE_KERNEL_INCLUDE
+// The scale pre-shuffle pack params of a kernel, derived from its tile dims at compile time,
+// exactly mirroring mx_gemm_profiler.hpp.
+template <typename Kernel>
+struct ScalePacking
+{
+    static constexpr ck_tile::index_t m_per_xdl = Kernel::WarpTileM;
+    static constexpr ck_tile::index_t n_per_xdl = Kernel::WarpTileN;
+    static constexpr ck_tile::index_t k_per_xdl = Kernel::WarpTileK;
+    static constexpr ck_tile::index_t m_iter_per_warp =
+        Kernel::TileM / (Kernel::WarpPerBlock_M * m_per_xdl);
+    static constexpr ck_tile::index_t n_iter_per_warp =
+        Kernel::TileN / (Kernel::WarpPerBlock_N * n_per_xdl);
+    static constexpr ck_tile::index_t k_iter_per_warp = Kernel::TileK / k_per_xdl;
+    static constexpr ck_tile::index_t m_xdl_pack =
+        (m_iter_per_warp >= 2 && m_iter_per_warp % 2 == 0) ? 2 : 1;
+    static constexpr ck_tile::index_t n_xdl_pack =
+        (n_iter_per_warp >= 2 && n_iter_per_warp % 2 == 0) ? 2 : 1;
+    static constexpr ck_tile::index_t k_xdl_pack =
+        (k_iter_per_warp >= 2 && k_iter_per_warp % 2 == 0) ? 2 : 1;
+};
+
+// Whether the bridge refuses an M x N x K problem before the launch: the shapes its scale layouts
+// and B reshuffle cannot represent. A kernel with a problem check (IsSupported) checks K itself.
+template <typename Kernel>
+bool bridge_refuses(ck_tile::index_t m, ck_tile::index_t n, ck_tile::index_t k)
+{
+    using P = ScalePacking<Kernel>;
+    // shuffle_b forms complete native warp tiles before the device launch.
+    if constexpr(Kernel::Preshuffle)
+    {
+        if(n % P::n_per_xdl != 0 || k % P::k_per_xdl != 0)
+            return true;
+    }
+    if constexpr(has_problem_check_v<Kernel>)
+    {
+        // The kernel's checks take K tails, the partial last scale group included (with the
+        // scales padded as in dispatcher_run_mx_gemm), and reject the K they cannot run.
+        return false;
+    }
+    else if constexpr(is_gfx1250)
+    {
+        return k % 128 != 0 || k % Kernel::TileK != 0;
+    }
+    else
+    {
+        return m % (P::m_per_xdl * P::m_xdl_pack) != 0 || n % (P::n_per_xdl * P::n_xdl_pack) != 0 ||
+               k % Kernel::TileK != 0;
+    }
+}
+
+// Whether a kernel runs an M x N x K problem, as far as the host can tell without a device: the
+// bridge's checks, and the kernel's own (IsSupported) where it has them.
+template <typename Kernel>
+bool kernel_takes(ck_tile::index_t m, ck_tile::index_t n, ck_tile::index_t k)
+{
+    if(bridge_refuses<Kernel>(m, n, k))
+        return false;
+    if constexpr(has_problem_check_v<Kernel>)
+        return Kernel::IsSupported(m, n, k);
+    else
+        return true;
+}
+#endif
 
 int env_int(const char* name, int fallback)
 {
@@ -110,7 +202,7 @@ void dispatcher_cleanup() { g_initialized = false; }
  * Run microscaling GEMM: C[M,N] = (A[M,K] * scale_a) . (B[K,N] * scale_b).
  *
  * A, B, C are host pointers. scale_a/scale_b are raw e8m0 bytes, unpacked and
- * unshuffled, shaped [M, K/32] and [N, K/32] row-major respectively. The lib
+ * unshuffled, shaped [M, ceil(K/32)] and [N, ceil(K/32)] row-major respectively. The lib
  * builds HostTensors from them, uses the same architecture-specific scale layout
  * as the Tile Engine profiler, uploads everything, and calls SelectedKernel::launch.
  *
@@ -160,10 +252,14 @@ int dispatcher_run_mx_gemm(const void* A,
         std::cerr << "dispatcher_run_mx_gemm: M,N,K must be > 0\n";
         return -1;
     }
-    if(K % 32 != 0)
+    // A and B rows are whole storage elements: any K for fp8, an even K for fp4 (two values a
+    // byte), a multiple of 16 for fp6 (16 values in 12 bytes). Which of those K a kernel runs is
+    // checked below.
+    constexpr int k_multiple = ck_tile::numeric_traits<ADataType>::PackedSize;
+    if(K % k_multiple != 0)
     {
-        std::cerr << "dispatcher_run_mx_gemm: MX GEMM requires K to be a multiple of 32, got K="
-                  << K << "\n";
+        std::cerr << "dispatcher_run_mx_gemm: MX GEMM requires K to be a multiple of " << k_multiple
+                  << ", got K=" << K << "\n";
         return -1;
     }
     if(k_batch != 1)
@@ -213,53 +309,28 @@ int dispatcher_run_mx_gemm(const void* A,
     const ck_tile::index_t stride_c =
         static_cast<ck_tile::index_t>(ck_tile::get_default_stride(m, n, 0, is_row_major(layout_c)));
 
-    const ck_tile::index_t scale_k_size = k / 32;
+    const ck_tile::index_t scale_k_size = ck_tile::integer_divide_ceil(k, 32);
+    // The gfx1250 MN-major scales: four scales a packed int32, so whole packs per row.
+    const ck_tile::index_t scale_k_packed = ck_tile::integer_least_multiple(scale_k_size, 4);
 
-    // ---- Scale pre-shuffle pack params, derived from SelectedKernel (compile
-    // time), exactly mirroring mx_gemm_profiler.hpp. ----
-    constexpr ck_tile::index_t m_per_xdl = SelectedKernel::WarpTileM;
-    constexpr ck_tile::index_t n_per_xdl = SelectedKernel::WarpTileN;
-    constexpr ck_tile::index_t k_per_xdl = SelectedKernel::WarpTileK;
-    constexpr ck_tile::index_t m_iter_per_warp =
-        SelectedKernel::TileM / (SelectedKernel::WarpPerBlock_M * m_per_xdl);
-    constexpr ck_tile::index_t n_iter_per_warp =
-        SelectedKernel::TileN / (SelectedKernel::WarpPerBlock_N * n_per_xdl);
-    constexpr ck_tile::index_t k_iter_per_warp = SelectedKernel::TileK / k_per_xdl;
-
-    constexpr ck_tile::index_t m_xdl_pack =
-        (m_iter_per_warp >= 2 && m_iter_per_warp % 2 == 0) ? 2 : 1;
-    constexpr ck_tile::index_t n_xdl_pack =
-        (n_iter_per_warp >= 2 && n_iter_per_warp % 2 == 0) ? 2 : 1;
-    constexpr ck_tile::index_t k_xdl_pack =
-        (k_iter_per_warp >= 2 && k_iter_per_warp % 2 == 0) ? 2 : 1;
+    // ---- Scale pre-shuffle pack params (ScalePacking). ----
+    using Packing                         = ScalePacking<SelectedKernel>;
+    constexpr ck_tile::index_t m_per_xdl  = Packing::m_per_xdl;
+    constexpr ck_tile::index_t n_per_xdl  = Packing::n_per_xdl;
+    constexpr ck_tile::index_t m_xdl_pack = Packing::m_xdl_pack;
+    constexpr ck_tile::index_t n_xdl_pack = Packing::n_xdl_pack;
+    constexpr ck_tile::index_t k_xdl_pack = Packing::k_xdl_pack;
 
     constexpr ck_tile::index_t xdl_mn_thread = SelectedKernel::WarpTileM;
     constexpr ck_tile::index_t xdl_k_thread  = 64 / xdl_mn_thread;
 
-    // Validate before reshuffling: packed scale descriptors cannot represent K tails.
-    if constexpr(SelectedKernel::Preshuffle)
-    {
-        // shuffle_b forms complete native warp tiles before the device launch.
-        if(n % n_per_xdl != 0 || k % k_per_xdl != 0)
-            return -2;
-    }
-    if constexpr(ck_tile::uses_kmajor_mx_scales_v<SelectedKernel>)
-    {
-        // The kernel checks its own K tails in GetUnsupportedReason.
-    }
-    else if constexpr(is_gfx1250)
-    {
-        if(k % 128 != 0 || k % SelectedKernel::TileK != 0)
-            return -2;
-    }
-    else if(m % (m_per_xdl * m_xdl_pack) != 0 || n % (n_per_xdl * n_xdl_pack) != 0 ||
-            k % SelectedKernel::TileK != 0)
-    {
+    // Refuse, before the reshuffle, the shapes the bridge's scale layouts and B reshuffle cannot
+    // represent (bridge_refuses).
+    if(bridge_refuses<SelectedKernel>(m, n, k))
         return -2;
-    }
 
     // ---- Build unshuffled scale HostTensors from the incoming raw e8m0 bytes.
-    // scale_a: [M, K/32] row-major; scale_b: [N, K/32] row-major. ----
+    // scale_a: [M, ceil(K/32)] row-major; scale_b: [N, ceil(K/32)] row-major. ----
     ck_tile::HostTensor<ScaleType> scale_a_host(
         {static_cast<std::size_t>(m), static_cast<std::size_t>(scale_k_size)},
         {static_cast<std::size_t>(scale_k_size), static_cast<std::size_t>(1)});
@@ -277,7 +348,11 @@ int dispatcher_run_mx_gemm(const void* A,
         scale_b_host.mData[i] = ScaleType(static_cast<typename ScaleType::raw_type>(scale_b[i]));
 
     // The gfx1250 WMMA instruction consumes four consecutive E8M0 scales per
-    // lane. Pad MN before reshuffling so a partial output tile has valid storage.
+    // lane. Pad MN to whole tiles and K to whole scale packs before reshuffling, so a
+    // partial output tile and a partial last pack have storage. Every padding scale is
+    // 0x00, a finite value: a K tail multiplies the zeros past K by the last pack's
+    // padding scales and, in a K tile of several packs, by scales of later rows, and a
+    // default-constructed scale is NaN.
     auto shuffle_scales = [&](const ck_tile::HostTensor<ScaleType>& input, auto is_a) {
         constexpr bool IsA     = decltype(is_a)::value;
         constexpr auto warp_mn = IsA ? m_per_xdl : n_per_xdl;
@@ -292,11 +367,17 @@ int dispatcher_run_mx_gemm(const void* A,
         {
             const auto padded_mn = ck_tile::integer_divide_ceil(mn, tile_mn) * tile_mn;
             ck_tile::HostTensor<ScaleType> padded(
-                {static_cast<std::size_t>(padded_mn), static_cast<std::size_t>(scale_k_size)});
-            std::copy(input.mData.begin(), input.mData.end(), padded.mData.begin());
+                {static_cast<std::size_t>(padded_mn), static_cast<std::size_t>(scale_k_packed)});
+            std::fill(padded.mData.begin(),
+                      padded.mData.end(),
+                      ScaleType(static_cast<typename ScaleType::raw_type>(0)));
+            for(ck_tile::index_t r = 0; r < mn; ++r)
+                std::copy_n(input.mData.begin() + static_cast<std::size_t>(r) * scale_k_size,
+                            scale_k_size,
+                            padded.mData.begin() + static_cast<std::size_t>(r) * scale_k_packed);
             ck_tile::HostTensor<ScaleType> shuffled(padded.mDesc);
             ck_tile::preShuffleScaleBuffer_gfx1250<ScaleType, 32, true>(
-                padded.data(), shuffled.data(), padded_mn, scale_k_size, warp_mn);
+                padded.data(), shuffled.data(), padded_mn, scale_k_packed, warp_mn);
             return shuffled;
         }
         else
@@ -314,13 +395,15 @@ int dispatcher_run_mx_gemm(const void* A,
 
     // ---- Build A/B/C HostTensors with the SAME descriptors the Old-TE profiler
     // uses, then allocate/copy through ck_tile::DeviceMem. This makes the byte
-    // accounting packing-correct for BOTH fp8 (PackedSize==1) and fp4
-    // (pk_fp4_t::PackedSize==2, i.e. two logical e2m1 elements per byte):
+    // accounting packing-correct for fp8 (PackedSize==1), fp4
+    // (pk_fp4_t::PackedSize==2, i.e. two logical e2m1 elements per byte) and fp6
+    // (pk_fp6x16_t: PackedSize==16 in a 12-byte object):
     // HostTensor<T>::get_element_space_size_in_bytes() ==
     //   sizeof(T) * (logical_elems / numeric_traits<T>::PackedSize).
     // The incoming A/B host buffers are already PHYSICALLY packed
-    // ([M, K/PackedSize] and [N, K/PackedSize] bytes for fp4; [M,K]/[N,K] for
-    // fp8), so we byte-copy them into mData (which is sized in physical objects).
+    // ([M, K/PackedSize] and [N, K/PackedSize] bytes for fp4; [M, 3K/4] and
+    // [N, 3K/4] bytes for fp6; [M,K]/[N,K] for fp8), so we byte-copy them into
+    // mData (which is sized in physical objects).
     // Strides remain in LOGICAL element units (get_default_stride above uses
     // logical M,N,K), which is what the kernel expects.
     ck_tile::HostTensor<ADataType> a_m_k(
@@ -422,14 +505,54 @@ int dispatcher_run_mx_gemm(const void* A,
         return -1;
     }
 
-    // C is always a non-packed output type (fp16/bf16), so c_bytes byte-copy back
-    // to the caller buffer is a 1:1 element copy.
+    // C is always a non-packed output type (fp16, bf16 or fp8), so c_bytes byte-copy
+    // back to the caller buffer is a 1:1 element copy.
     std::memcpy(C, c_m_n.mData.data(), c_bytes);
 
     if(time_ms)
         *time_ms = exec_time;
 
     return 0;
+#endif // CK_TILE_SINGLE_KERNEL_INCLUDE
+}
+
+/**
+ * The smallest K' >= K that this kernel runs for an M x N x K' problem, as far as the host can
+ * tell without a device: a whole number of A and B storage elements that passes the bridge's
+ * checks and, for comp_tdm_scheduled and TDM V1/V2, the kernel's own K checks. A caller pads K to
+ * it with zero A and B values past K (and finite scales), which leaves C unchanged.
+ *
+ * Returns K', -2 if there is none within the kernel's limits (it refuses the problem for a reason
+ * a larger K does not remove, such as M, N or a 2^31 offset limit), or -1 for bad arguments.
+ */
+int dispatcher_mx_run_k(int M, int N, int K)
+{
+#ifndef CK_TILE_SINGLE_KERNEL_INCLUDE
+    (void)M;
+    (void)N;
+    (void)K;
+    return -2;
+#else
+    if(M <= 0 || N <= 0 || K <= 0)
+        return -1;
+    constexpr ck_tile::long_index_t pack = ck_tile::numeric_traits<ADataType>::PackedSize;
+    // Every K rule repeats with a period of lcm(128, TileK): the int32 scale packs, the whole K
+    // tiles and the K tail in 128-wide steps. A K shorter than the K tile may need to grow to it.
+    constexpr ck_tile::long_index_t period =
+        std::lcm(ck_tile::long_index_t{128}, ck_tile::long_index_t{SelectedKernel::TileK});
+    const ck_tile::long_index_t last =
+        ck_tile::integer_least_multiple(
+            std::max(ck_tile::long_index_t{K}, ck_tile::long_index_t{SelectedKernel::TileK}),
+            period) +
+        period;
+    for(ck_tile::long_index_t k = ck_tile::integer_least_multiple(ck_tile::long_index_t{K}, pack);
+        k <= last && k <= ck_tile::numeric<ck_tile::index_t>::max();
+        k += pack)
+    {
+        if(kernel_takes<SelectedKernel>(M, N, static_cast<ck_tile::index_t>(k)))
+            return static_cast<int>(k);
+    }
+    return -2;
 #endif // CK_TILE_SINGLE_KERNEL_INCLUDE
 }
 

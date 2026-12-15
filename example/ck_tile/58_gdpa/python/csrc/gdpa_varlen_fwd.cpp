@@ -51,7 +51,14 @@ at::Tensor varlen_fwd(const at::Tensor& q,
                       int window_size_right,
                       int mask_type,
                       std::vector<at::Tensor> q_encoding_params,
-                      std::vector<at::Tensor> q_encoding_buckets)
+                      std::vector<at::Tensor> q_encoding_buckets,
+                      std::optional<at::Tensor> attn_mask_records,
+                      std::optional<at::Tensor> attn_mask_seqstart,
+                      int attn_mask_ktiles,
+                      std::optional<at::Tensor> context_lens,
+                      int context_len,
+                      bool context_causal,
+                      bool target_self)
 {
     // a name, or one a query head, comma-separated (ck_tile::AttentionActivationId's)
     std::vector<int32_t> activation_ids;
@@ -190,7 +197,7 @@ at::Tensor varlen_fwd(const at::Tensor& q,
     else
     {
         // The kernel writes the rows of the batches' queries up to max_seqlen_q a batch. Rows it
-        // may leave out are 0: those no batch takes when the batches' rows are mapped, and the
+        // may leave out are 0: the rows no batch takes when the batches' rows are mapped, and the
         // queries past max_seqlen_q where the bound is known to cut some (more queries than
         // batches of max_seqlen_q; the batches' own lengths are on the device and not read here).
         const bool rows_left_out = mapped || int64_t{batch_size} * max_seqlen_q < total_q;
@@ -246,7 +253,7 @@ at::Tensor varlen_fwd(const at::Tensor& q,
     TORCH_CHECK(activation_ids.size() == 1 || static_cast<int>(activation_ids.size()) == num_heads,
                 "an activation a query head: ",
                 num_heads,
-                " of them, got ",
+                " ids, got ",
                 activation_ids.size());
     gdpa_fwd_args args{};
     args.q_ptr          = q.data_ptr();
@@ -294,7 +301,7 @@ at::Tensor varlen_fwd(const at::Tensor& q,
     if(ad_to_request_offset.has_value())
     {
         args.kv_batch_ptr = static_cast<const int32_t*>(ad_to_request_offset->data_ptr());
-        // (the key batches, from the offsets' shape: with fewer of them than batches the
+        // (the key batches, from the offsets' shape: with fewer key batches than batches the
         // kernel takes the batches in a row on the same keys at once)
         args.key_batches = batches_of(cu_seqlens_k);
     }
@@ -306,7 +313,7 @@ at::Tensor varlen_fwd(const at::Tensor& q,
     args.window_size_right = window_size_right;
     args.seqstart_pairs    = use_start_end_offsets;
     args.broadcast_q       = broadcast_q;
-    // (an activation a head: the kernel reads them from the device)
+    // (an activation a head: the kernel reads the ids from the device)
     at::Tensor head_activations;
     args.activation_id = activation_ids[0];
     if(activation_ids.size() > 1)
@@ -343,6 +350,35 @@ at::Tensor varlen_fwd(const at::Tensor& q,
             static_cast<ck_tile::index_t>(params.dim() == 3 ? num_heads * head_size : head_size);
         args.q_encoding_nhead_stride[i] = params.dim() == 3 ? head_size : 0;
     }
+    // the bit mask: whole records of 1 + 128 * attn_mask_ktiles words, and a first record a
+    // batch (the kernel reads the records its batches' query tiles name: within the tensor is
+    // the caller's part, as the offsets are)
+    TORCH_CHECK(attn_mask_records.has_value() == attn_mask_seqstart.has_value(),
+                "the attention mask's records come with each batch's first record");
+    if(attn_mask_records.has_value())
+    {
+        const auto record = static_cast<int64_t>(gdpa_fwd_attn_mask_record_words(attn_mask_ktiles));
+        TORCH_CHECK(attn_mask_ktiles > 0 && attn_mask_ktiles < 32768 &&
+                        int64_t{max_seqlen_k} <= int64_t{32} * attn_mask_ktiles,
+                    "the attention mask's records must hold max_seqlen_k keys");
+        TORCH_CHECK(attn_mask_records->is_cuda() && attn_mask_records->device() == q.device() &&
+                        attn_mask_records->scalar_type() == at::ScalarType::Int &&
+                        attn_mask_records->is_contiguous() &&
+                        attn_mask_records->numel() % record == 0,
+                    "the attention mask's records must be a contiguous int32 tensor of whole "
+                    "records on query's device");
+        check_batch_ints(attn_mask_seqstart, "the attention mask's first records", batch_size);
+        args.attn_mask_ptr          = static_cast<const uint32_t*>(attn_mask_records->data_ptr());
+        args.attn_mask_seqstart_ptr = static_cast<const int32_t*>(attn_mask_seqstart->data_ptr());
+        args.attn_mask_ktiles       = attn_mask_ktiles;
+    }
+    // the context / target mask: a context length a batch, or one for all
+    check_batch_ints(context_lens, "context_lens", batch_size);
+    if(context_lens.has_value())
+        args.context_len_ptr = static_cast<const int32_t*>(context_lens->data_ptr());
+    args.context_len    = context_len;
+    args.context_causal = context_causal;
+    args.target_self    = target_self;
     // (the fused norms on more than three heads: the kernel's scratch)
     at::Tensor norm_scratch;
     if(fused_rms_norm)

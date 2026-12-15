@@ -23,7 +23,7 @@ export PIP_BREAK_SYSTEM_PACKAGES=1
 export GPU_ARCHS=${GPU_ARCHS:-gfx1250}
 export MAX_JOBS=${MAX_JOBS:-$(nproc)}
 # One kernel instance; a filter that selects none would leave the bindings unchecked.
-FILTER="gdpa_fwd_d128_bf16_group_*_stream_*"
+FILTER="gdpa_fwd_d128_bf16_group_*_rotating_*"
 BLOBS=$(mktemp)
 "$PYTHON" "$SCRIPT_DIR/../generate.py" --targets "${GPU_ARCHS//;/,}" --list_blobs "$BLOBS" --filter "$FILTER"
 if ! grep -q 'gdpa_fwd_d128_' "$BLOBS"; then

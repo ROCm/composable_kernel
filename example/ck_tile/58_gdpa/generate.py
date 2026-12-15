@@ -1,7 +1,7 @@
 # Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
 
-# generate the GDPA kernel instances and their dispatcher
+# generate the GDPA kernel instances and the dispatcher
 
 import argparse
 from pathlib import Path

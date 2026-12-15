@@ -182,7 +182,7 @@ struct FmhaFwdTypeConfig<FmhaFwdMxFp8>
     static constexpr ck_tile::index_t kVScaleGranularity  = 32;
 };
 
-// MXFP8 inputs with a BF16 output (gfx125x qr_tdm_fp8_sched only).
+// MXFP8 inputs with a BF16 output (gfx125x qr_tdm and qr_tdm_fp8_sched).
 template <>
 struct FmhaFwdTypeConfig<FmhaFwdMxFp8Bf16> : FmhaFwdTypeConfig<FmhaFwdMxFp8>
 {
@@ -232,6 +232,9 @@ struct fmha_fwd_args
     const void* v_ptr;
     const void* bias_ptr; // bias or alibi_slope pointer
     const void* q_descale_ptr;
+    // With BLOCKSCALE and no bias on gfx1250 the K descale scales the softmax exponent as a
+    // plain float, so it must be positive; zero is clamped to a tiny positive value, keeping
+    // masked scores at -inf. With bias, qr_tdm multiplies the scores by it unmodified.
     const void* k_descale_ptr;
     // With BLOCKSCALE on gfx1250 the V descale rides an E8M0 scale operand, which keeps
     // only the exponent: a value that is not a power of two is truncated toward zero
@@ -363,20 +366,18 @@ struct fmha_fwd_args
     // (the qr_tdm family pipelines)
     bool lse_log2 = false;
 
-    // Group mode: a hint that the batches' query and key lengths are about equal. FmhaFwdKernel
-    // then keeps the m-tiles of a (batch, head), which stream the same K/V, on one XCD, as it
-    // does for batch mode (and always for broadcast_q); with uneven lengths whole-batch XCD
-    // segments would leave the XCDs unbalanced. Performance only: any value gives the same
-    // results.
-    bool uniform_seqlens = false;
-    // Group mode: the longest batch's keys, or 0 if not known: a hint for dispatch (the GDPA
-    // kernel with K and V resident is the fast one for batches of up to its LDS's keys; a longer
-    // batch it stages a chunk at a time, so a wrong hint costs time only).
+    // Group mode: the longest batch's keys, or 0 if not known: a hint for dispatch.
     ck_tile::index_t max_seqlen_k = 0;
     // Optional fp32 per-row max logits: the max of scale_s * q.k over the unmasked keys, excluding
     // the sink; -inf for fully masked rows. Same layout and strides as lse_ptr. Setting it selects
     // the instances that store them (kStoreMaxLogits); fmha_fwd returns -1 if none matches.
     void* max_logits_ptr = nullptr;
+
+    // Group mode: a hint that the batches' query and key lengths are about equal. FmhaFwdKernel
+    // then keeps the m-tiles of a (batch, head), which stream the same K/V, on one XCD, as it
+    // does in batch mode; with uneven lengths whole-batch XCD segments would leave the XCDs
+    // unbalanced. Either value gives the same results.
+    bool uniform_seqlens = false;
 };
 
 struct fmha_fwd_pagedkv_args
@@ -476,6 +477,9 @@ struct fmha_fwd_splitkv_args
     ck_tile::index_t batch_stride_block_table; // only used if 'block_table_ptr' is not nullptr
     // only used if 'block_table_ptr' is not nullptr. Must be a multiple of the
     // kernel's kN0; the kernel does not check it, a violation gives wrong results.
+    // With traits.kv_memory_layout == VECTORIZED_LAYOUT (sglang's 5D pages) it must be 64;
+    // batch_stride_k/v are then the page strides and nhead_stride_k/v the head strides inside a
+    // page, the same for K and V, and seqlen_k_ptr gives the lengths.
     ck_tile::index_t page_block_size;
     bool is_gappy; // differentiate seqstart_k_ptr usage. only used if 'block_table_ptr' is not
                    // nullptr.
@@ -515,6 +519,7 @@ struct fmha_fwd_splitkv_args
     ck_tile::index_t hdim_v;
     ck_tile::index_t nhead_q;
     ck_tile::index_t nhead_k;
+    // the splits the workspace has room for; a launch may take fewer (see fmha_fwd_splitkv_)
     ck_tile::index_t num_splits;
 
     float scale_s;
@@ -553,24 +558,17 @@ struct fmha_fwd_splitkv_args
     ck_tile::index_t sink_size;
     ck_tile::index_t mask_type;
 
-    // quantization descales, as in fmha_fwd_args (gfx1250 qr_tdm_pingpong's split-KV)
-    const void* q_descale_ptr               = nullptr;
-    const void* k_descale_ptr               = nullptr;
-    const void* v_descale_ptr               = nullptr;
-    const void* block_scale_seqstart_q_ptr  = nullptr;
-    const void* block_scale_seqstart_k_ptr  = nullptr;
-    const void* seqstart_v_scale_ptr        = nullptr;
-    ck_tile::index_t stride_q_descale       = 0;
-    ck_tile::index_t stride_k_descale       = 0;
-    ck_tile::index_t stride_v_descale       = 0;
-    ck_tile::index_t nhead_stride_q_descale = 0;
-    ck_tile::index_t nhead_stride_k_descale = 0;
-    ck_tile::index_t nhead_stride_v_descale = 0;
-    ck_tile::index_t batch_stride_q_descale = 0;
-    ck_tile::index_t batch_stride_k_descale = 0;
-    ck_tile::index_t batch_stride_v_descale = 0;
-    ck_tile::index_t block_scale_size_q     = 0;
-    ck_tile::index_t block_scale_size_kv    = 0;
+    // device pointers to one float each, read with qscale_type == pertensor, which requires all
+    // three, and dynamic_q, which requires k and v and a null q_descale_ptr: Q is bf16 then and
+    // the kernel quantizes each row
+    const void* q_descale_ptr = nullptr;
+    const void* k_descale_ptr = nullptr;
+    const void* v_descale_ptr = nullptr;
+
+    // Optional, for decode over very long ranges on gfx1250 (several workgroup clusters per
+    // tile): batch * nhead_q * ck_tile::kMaxClusterWorkgroups int32 on the device, zero before
+    // the first launch. Every launch leaves them zero; launches that share them must not overlap.
+    void* split_counters_ptr = nullptr;
 };
 
 struct fmha_fwd_appendkv_args
@@ -851,7 +849,9 @@ auto fmha_fwd_create_kargs_and_grids(fmha_fwd_args args)
                                              args.cu_seqlen_k_ptr,
                                              args.sink_ptr,
                                              args.num_head_q_total,
-                                             args.head_start);
+                                             args.head_start,
+                                             args.batch,
+                                             args.uniform_seqlens);
         }
         else
         { // create batch mode kernel arguments
@@ -933,21 +933,26 @@ auto fmha_fwd_create_kargs_and_grids(fmha_fwd_args args)
     if constexpr(FmhaKernel::kIsGroupMode)
     {
         kargs.broadcast_q = args.broadcast_q;
-        if constexpr(FmhaKernel::kHasPingPongGroupKargs)
+        if constexpr(FmhaKernel::kIsPersistent)
         {
-            kargs.uniform_seqlens = args.uniform_seqlens;
-            kargs.num_batch       = args.batch;
+            // (group mode's seqlen_k is the batches' total)
+            dim3 grids = FmhaKernel::PersistentGridSize(args.batch,
+                                                        args.nhead_q,
+                                                        args.seqlen_k / ck_tile::max(args.batch, 1),
+                                                        args.uniform_seqlens);
+            return ck_tile::make_tuple(kargs, grids);
         }
-        if(args.broadcast_q)
-            kargs.seqlen_q = args.max_seqlen_q; // the Q block's rows
-        dim3 grids = FmhaKernel::GridSize(args.batch,
-                                          args.nhead_q,
-                                          args.max_seqlen_q,
-                                          args.hdim_v,
-                                          args.seqlen_k_ptr != nullptr,
-                                          args.seqlen_k / ck_tile::max(args.batch, 1),
-                                          args.uniform_seqlens);
-        return ck_tile::make_tuple(kargs, grids);
+        else
+        {
+            if(args.broadcast_q)
+                kargs.seqlen_q = args.max_seqlen_q; // the Q block's rows
+            dim3 grids = FmhaKernel::GridSize(args.batch,
+                                              args.nhead_q,
+                                              args.max_seqlen_q,
+                                              args.hdim_v,
+                                              args.seqlen_k_ptr != nullptr);
+            return ck_tile::make_tuple(kargs, grids);
+        }
     }
     else if constexpr(FmhaKernel::kMergeNumHeadGroupsSeqLenQ)
     {
@@ -967,18 +972,30 @@ auto fmha_fwd_create_kargs_and_grids(fmha_fwd_args args)
     }
 }
 
-// Whether folding the query heads of a KV head into one tile costs more parallelism than
-// the shared K/V loads save: a short query (up to 16 rows per head) folded past
-// qr_tdm_pingpong's 16-row tile runs nhead_ratio times fewer blocks, which loses on a grid
-// the unfolded heads fill less than twice over (d128, 32 heads, 8:1 GQA: up to -45%).
-inline bool fmha_fwd_pack_gqa_costs_parallelism(ck_tile::index_t batch,
+// The XCD-locality hint (fmha_fwd_args::uniform_seqlens) of one side: the longest of `count`
+// sequences is within 1/8 of the mean length (`total` rows over all `count`).
+inline bool fmha_fwd_seqlens_near_mean(int64_t longest, int64_t count, int64_t total)
+{
+    return 8 * longest * count <= 9 * total;
+}
+
+// The blocks a CU below which fmha_fwd_pack_gqa_leaves_grid_short keeps the heads unfolded
+inline constexpr long long fmha_fwd_pack_gqa_min_blocks_per_cu = 4;
+
+// Whether folding the query heads of a KV head into one tile leaves the grid short of blocks:
+// a short query (one head's rows fit qr_tdm_pingpong's smallest tile) folded past that tile
+// runs nhead_ratio times fewer blocks, on a grid the unfolded heads fill less than
+// fmha_fwd_pack_gqa_min_blocks_per_cu times over.
+inline bool fmha_fwd_pack_gqa_leaves_grid_short(ck_tile::index_t batch,
                                                 ck_tile::index_t nhead_q,
                                                 ck_tile::index_t nhead_ratio,
                                                 ck_tile::index_t seqlen_q,
                                                 unsigned num_cus)
 {
-    return seqlen_q >= 1 && seqlen_q <= 16 && nhead_ratio * seqlen_q > 16 &&
-           1LL * batch * nhead_q < 2LL * num_cus;
+    constexpr ck_tile::index_t smallest_tile_rows = 16; // of qr_tdm_pingpong's Q tiles
+    return seqlen_q >= 1 && seqlen_q <= smallest_tile_rows &&
+           nhead_ratio * seqlen_q > smallest_tile_rows &&
+           1LL * batch * nhead_q < fmha_fwd_pack_gqa_min_blocks_per_cu * num_cus;
 }
 
 // Batch-mode decode GQA whose query heads fold into one tile of query rows per KV head.
@@ -1271,7 +1288,10 @@ auto fmha_fwd_splitkv_create_kargs_and_grids(fmha_fwd_splitkv_args args)
                                      args.window_size_right,
                                      args.sink_size,
                                      args.mask_type,
-                                     args.sink_ptr);
+                                     args.sink_ptr,
+                                     args.q_descale_ptr,
+                                     args.k_descale_ptr,
+                                     args.v_descale_ptr);
         }
         else
         { // create batch mode kernel arguments
@@ -1320,105 +1340,16 @@ auto fmha_fwd_splitkv_create_kargs_and_grids(fmha_fwd_splitkv_args args)
                                      args.window_size_right,
                                      args.sink_size,
                                      args.mask_type,
-                                     args.sink_ptr);
+                                     args.sink_ptr,
+                                     args.q_descale_ptr,
+                                     args.k_descale_ptr,
+                                     args.v_descale_ptr);
         }
     }();
 
     dim3 grids = Kernel::GridSize(
         args.batch, args.nhead_q, args.nhead_k, args.max_seqlen_q, args.hdim_v, args.num_splits);
 
-    return ck_tile::make_tuple(kargs, grids);
-}
-
-// qr_tdm_pingpong's split-KV main kernel (FmhaFwdKernel<..., kSplitKV>): the forward kernel's
-// arguments with O and LSE on the split accumulators, and one workgroup per split of each head
-// (the head dimension of the grid runs nhead * num_splits).
-template <typename Kernel>
-auto fmha_fwd_splitkv_pingpong_create_kargs_and_grids(fmha_fwd_splitkv_args args)
-{
-    static_assert(Kernel::kSplitKV);
-    fmha_fwd_args f{};
-    // group mode: physical starts, and the logical K lengths where K is padded
-    if constexpr(Kernel::kIsGroupMode)
-    {
-        f.seqstart_q_ptr = args.seqstart_q_ptr;
-        f.seqstart_k_ptr = args.seqstart_k_ptr;
-        f.seqlen_k_ptr   = args.seqlen_k_ptr;
-    }
-    f.q_ptr                      = args.q_ptr;
-    f.k_ptr                      = args.k_ptr;
-    f.v_ptr                      = args.v_ptr;
-    f.bias_ptr                   = args.bias_ptr;
-    f.lse_ptr                    = args.lse_acc_ptr;
-    f.o_ptr                      = args.o_acc_ptr;
-    f.sink_ptr                   = args.sink_ptr;
-    f.seqlen_q                   = args.seqlen_q;
-    f.seqlen_k                   = args.seqlen_k;
-    f.batch                      = args.batch;
-    f.max_seqlen_q               = args.max_seqlen_q;
-    f.hdim_q                     = args.hdim_q;
-    f.hdim_v                     = args.hdim_v;
-    f.nhead_q                    = args.nhead_q;
-    f.nhead_k                    = args.nhead_k;
-    f.scale_s                    = args.scale_s;
-    f.logits_soft_cap            = args.logits_soft_cap;
-    f.stride_q                   = args.stride_q;
-    f.stride_k                   = args.stride_k;
-    f.stride_v                   = args.stride_v;
-    f.stride_bias                = args.stride_bias;
-    f.stride_o                   = args.stride_o_acc;
-    f.nhead_stride_q             = args.nhead_stride_q;
-    f.nhead_stride_k             = args.nhead_stride_k;
-    f.nhead_stride_v             = args.nhead_stride_v;
-    f.nhead_stride_bias          = args.nhead_stride_bias;
-    f.nhead_stride_lse           = args.nhead_stride_lse_acc;
-    f.nhead_stride_o             = args.nhead_stride_o_acc;
-    f.batch_stride_q             = args.batch_stride_q;
-    f.batch_stride_k             = args.batch_stride_k;
-    f.batch_stride_v             = args.batch_stride_v;
-    f.batch_stride_bias          = args.batch_stride_bias;
-    f.batch_stride_lse           = args.batch_stride_lse_acc;
-    f.batch_stride_o             = args.batch_stride_o_acc;
-    f.window_size_left           = args.window_size_left;
-    f.window_size_right          = args.window_size_right;
-    f.sink_size                  = args.sink_size;
-    f.mask_type                  = args.mask_type;
-    f.drop_seed_offset           = std::make_pair(uint64_t{0}, uint64_t{0});
-    f.q_descale_ptr              = args.q_descale_ptr;
-    f.k_descale_ptr              = args.k_descale_ptr;
-    f.v_descale_ptr              = args.v_descale_ptr;
-    f.block_scale_seqstart_q_ptr = args.block_scale_seqstart_q_ptr;
-    f.block_scale_seqstart_k_ptr = args.block_scale_seqstart_k_ptr;
-    f.seqstart_v_scale_ptr       = args.seqstart_v_scale_ptr;
-    f.stride_q_descale           = args.stride_q_descale;
-    f.stride_k_descale           = args.stride_k_descale;
-    f.stride_v_descale           = args.stride_v_descale;
-    f.nhead_stride_q_descale     = args.nhead_stride_q_descale;
-    f.nhead_stride_k_descale     = args.nhead_stride_k_descale;
-    f.nhead_stride_v_descale     = args.nhead_stride_v_descale;
-    f.batch_stride_q_descale     = args.batch_stride_q_descale;
-    f.batch_stride_k_descale     = args.batch_stride_k_descale;
-    f.batch_stride_v_descale     = args.batch_stride_v_descale;
-    f.block_scale_size_q         = args.block_scale_size_q;
-    f.block_scale_size_kv        = args.block_scale_size_kv;
-    // A no-mask call on qr_tdm_pingpong's masking kernel (its padded instances take every
-    // mask, qr_tdm_pingpong_any_mask): an unbounded window from the bottom right, whatever
-    // window the call left, which ALiBi then takes from the bottom right as the no-mask
-    // kernels do (no mask itself would read as AlibiMode::VERTICAL)
-    if constexpr(Kernel::FmhaMask::IsMasking)
-    {
-        if(args.mask_type == static_cast<ck_tile::index_t>(mask_enum::no_mask))
-        {
-            f.window_size_left  = -1;
-            f.window_size_right = -1;
-            f.mask_type         = static_cast<ck_tile::index_t>(mask_enum::mask_bottom_right);
-        }
-    }
-    auto [kargs, grids]    = fmha_fwd_create_kargs_and_grids<Kernel>(f);
-    kargs.num_splits       = args.num_splits;
-    kargs.split_stride_o   = args.split_stride_o_acc;
-    kargs.split_stride_lse = args.split_stride_lse_acc;
-    grids.x *= args.num_splits;
     return ck_tile::make_tuple(kargs, grids);
 }
 
@@ -1717,7 +1648,7 @@ struct fmha_fwd_traits_
     // traits but different occupancy still produce DISTINCT instantiations of
     // `fmha_fwd_<traits, arch>`, avoiding `ld: multiple definition` when
     // multiple such tiles are linked into a single shared object.
-    static constexpr int kOccupancy  = kOccupancy_;
+    static constexpr int kOccupancy = kOccupancy_;
     // Query heads sharing a KV head are packed into the tile's query rows.
     static constexpr bool kPackGqa = kPackGqa_;
 };
@@ -1874,7 +1805,9 @@ template <ck_tile::index_t HDim_,
           bool kPadDv_,
           int kOccupancy_ = -1,
           ck_tile::BlockAttentionQuantScaleEnum QScaleEnum_ =
-              ck_tile::BlockAttentionQuantScaleEnum::NO_SCALE>
+              ck_tile::BlockAttentionQuantScaleEnum::NO_SCALE,
+          ck_tile::BlockAttentionKVCacheMemoryLayoutEnum KVMemoryLayout_ =
+              ck_tile::BlockAttentionKVCacheMemoryLayoutEnum::LINEAR_LAYOUT>
 struct fmha_fwd_splitkv_traits_
 {
     static constexpr ck_tile::index_t HDim           = HDim_;
@@ -1901,7 +1834,9 @@ struct fmha_fwd_splitkv_traits_
     static constexpr bool kHasSink                   = kHasSink_;
     // See fmha_fwd_traits_::kOccupancy for rationale (per-tile symbol split
     // to keep occupancy-only variants from colliding at link time).
-    static constexpr int kOccupancy = kOccupancy_;
+    static constexpr int kOccupancy      = kOccupancy_;
+    static constexpr auto QScaleEnum     = QScaleEnum_;
+    static constexpr auto KVMemoryLayout = KVMemoryLayout_;
 };
 
 template <typename Traits_, typename Arch = void>
@@ -1910,9 +1845,10 @@ void fmha_fwd_splitkv_oneshot_(const ck_tile::stream_config&, fmha_fwd_splitkv_a
 template <typename Traits_, typename Arch = void>
 std::string fmha_fwd_splitkv_get_name_();
 
-// qr_tdm_pingpong's split-KV instances: whether their kernel (the forward one) takes the call
+// Splits of a workgroup cluster of fmha_fwd_splitkv_oneshot_, which then writes the final output
+// itself (no combine kernel needed), or 0.
 template <typename Traits_, typename Arch = void>
-bool fmha_fwd_splitkv_supported_(const fmha_fwd_splitkv_args&);
+int fmha_fwd_splitkv_cluster_splits_(const fmha_fwd_splitkv_args&);
 
 template <ck_tile::index_t HDim_,
           typename DataType_,
@@ -2008,9 +1944,21 @@ ck_tile::index_t fmha_fwd_block_scale_size_kv(const std::string& data_type,
                                               ck_tile::index_t hdim_q,
                                               ck_tile::index_t hdim_v);
 
-// Generated: whether dispatch's head-dim case for these traits holds a qr_tdm_pingpong
-// 16-row (short-query) tile serving them.
+// Generated: whether dispatch's head-dim case for these traits holds a qr_tdm_pingpong 16-row
+// tile serving these traits.
 bool fmha_fwd_has_short_query_tile(fmha_fwd_traits traits);
+
+// qr_pagedkv_tdm_sched loads each kN0 tile from a single page's view, so a tile
+// must not straddle two pages: the rows past the page would be zero-filled instead
+// of read from the next page. It takes no kv_l2p_offset either, so gappy group mode
+// (is_gappy; pass false in batch mode, where the flag has no meaning) is declined.
+// Anything declined falls back to the generic paged pipeline.
+inline bool fmha_fwd_pagedkv_tdm_sched_applicable(ck_tile::index_t page_block_size,
+                                                  bool is_gappy,
+                                                  ck_tile::index_t kN0)
+{
+    return 0 < page_block_size && (page_block_size % kN0) == 0 && !is_gappy;
+}
 
 struct fmha_fwd_pagedkv_traits
 {
@@ -2045,11 +1993,13 @@ struct fmha_fwd_splitkv_traits
     mask_enum mask_type;
     bias_enum bias_type; // 0:no bias, 1:elementwise bias, 2:alibi. sync with BlockAttentionBiasEnum
     bool has_lse;
-    bool do_fp8_static_quant = false;
-    bool has_sink            = false;
-    // TODO: padding check is inside this api
-    // gfx1250 qr_tdm_pingpong's split-KV: the forward kernel's quantization descales
+    bool do_fp8_static_quant     = false;
+    bool has_sink                = false;
     quant_scale_enum qscale_type = quant_scale_enum::no_scale;
+    // VECTORIZED_LAYOUT: sglang's 5D pages (see fmha_fwd_splitkv_args::page_block_size)
+    ck_tile::BlockAttentionKVCacheMemoryLayoutEnum kv_memory_layout =
+        ck_tile::BlockAttentionKVCacheMemoryLayoutEnum::LINEAR_LAYOUT;
+    // TODO: padding check is inside this api
 };
 float fmha_fwd_splitkv(fmha_fwd_splitkv_traits,
                        fmha_fwd_splitkv_args,

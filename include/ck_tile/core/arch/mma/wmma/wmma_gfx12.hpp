@@ -787,8 +787,7 @@ struct amdgcn_mma<fp8_t, fp8_t, fp16_t, 16u, 16u, 128u, CompilerTarget, MmaOpFam
     exec(AVecType const& aVec, BVecType const& bVec, CVecType const& cVec)
     {
 #if defined(__gfx125__)
-        return {wmma_f16_16x16x128_f8<fp8_t, fp8_t>(
-            bit_cast<int32x16_t>(aVec), bit_cast<int32x16_t>(bVec), cVec)};
+        return {wmma_f16_16x16x128_f8<fp8_t, fp8_t>(aVec, bVec, cVec)};
 #else
         ignore(aVec, bVec);
         return cVec;
@@ -819,8 +818,7 @@ struct amdgcn_mma<fp8_t, bf8_t, fp16_t, 16u, 16u, 128u, CompilerTarget, MmaOpFam
     exec(AVecType const& aVec, BVecType const& bVec, CVecType const& cVec)
     {
 #if defined(__gfx125__)
-        return {wmma_f16_16x16x128_f8<fp8_t, bf8_t>(
-            bit_cast<int32x16_t>(aVec), bit_cast<int32x16_t>(bVec), cVec)};
+        return {wmma_f16_16x16x128_f8<fp8_t, bf8_t>(aVec, bVec, cVec)};
 #else
         ignore(aVec, bVec);
         return cVec;
@@ -851,8 +849,7 @@ struct amdgcn_mma<bf8_t, fp8_t, fp16_t, 16u, 16u, 128u, CompilerTarget, MmaOpFam
     exec(AVecType const& aVec, BVecType const& bVec, CVecType const& cVec)
     {
 #if defined(__gfx125__)
-        return {wmma_f16_16x16x128_f8<bf8_t, fp8_t>(
-            bit_cast<int32x16_t>(aVec), bit_cast<int32x16_t>(bVec), cVec)};
+        return {wmma_f16_16x16x128_f8<bf8_t, fp8_t>(aVec, bVec, cVec)};
 #else
         ignore(aVec, bVec);
         return cVec;
@@ -883,8 +880,7 @@ struct amdgcn_mma<bf8_t, bf8_t, fp16_t, 16u, 16u, 128u, CompilerTarget, MmaOpFam
     exec(AVecType const& aVec, BVecType const& bVec, CVecType const& cVec)
     {
 #if defined(__gfx125__)
-        return {wmma_f16_16x16x128_f8<bf8_t, bf8_t>(
-            bit_cast<int32x16_t>(aVec), bit_cast<int32x16_t>(bVec), cVec)};
+        return {wmma_f16_16x16x128_f8<bf8_t, bf8_t>(aVec, bVec, cVec)};
 #else
         ignore(aVec, bVec);
         return cVec;
@@ -1019,8 +1015,7 @@ struct amdgcn_mma<fp8_t, fp8_t, fp32_t, 16u, 16u, 128u, CompilerTarget, MmaOpFam
     exec(AVecType const& aVec, BVecType const& bVec, CVecType const& cVec)
     {
 #if defined(__gfx125__)
-        return {wmma_f32_16x16x128_f8<fp8_t, fp8_t>(
-            bit_cast<int32x16_t>(aVec), bit_cast<int32x16_t>(bVec), cVec)};
+        return {wmma_f32_16x16x128_f8<fp8_t, fp8_t>(aVec, bVec, cVec)};
 #else
         ignore(aVec, bVec);
         return cVec;
@@ -1051,8 +1046,7 @@ struct amdgcn_mma<fp8_t, bf8_t, fp32_t, 16u, 16u, 128u, CompilerTarget, MmaOpFam
     exec(AVecType const& aVec, BVecType const& bVec, CVecType const& cVec)
     {
 #if defined(__gfx125__)
-        return {wmma_f32_16x16x128_f8<fp8_t, bf8_t>(
-            bit_cast<int32x16_t>(aVec), bit_cast<int32x16_t>(bVec), cVec)};
+        return {wmma_f32_16x16x128_f8<fp8_t, bf8_t>(aVec, bVec, cVec)};
 #else
         ignore(aVec, bVec);
         return cVec;
@@ -1083,8 +1077,7 @@ struct amdgcn_mma<bf8_t, fp8_t, fp32_t, 16u, 16u, 128u, CompilerTarget, MmaOpFam
     exec(AVecType const& aVec, BVecType const& bVec, CVecType const& cVec)
     {
 #if defined(__gfx125__)
-        return {wmma_f32_16x16x128_f8<bf8_t, fp8_t>(
-            bit_cast<int32x16_t>(aVec), bit_cast<int32x16_t>(bVec), cVec)};
+        return {wmma_f32_16x16x128_f8<bf8_t, fp8_t>(aVec, bVec, cVec)};
 #else
         ignore(aVec, bVec);
         return cVec;
@@ -1115,8 +1108,7 @@ struct amdgcn_mma<bf8_t, bf8_t, fp32_t, 16u, 16u, 128u, CompilerTarget, MmaOpFam
     exec(AVecType const& aVec, BVecType const& bVec, CVecType const& cVec)
     {
 #if defined(__gfx125__)
-        return {wmma_f32_16x16x128_f8<bf8_t, bf8_t>(
-            bit_cast<int32x16_t>(aVec), bit_cast<int32x16_t>(bVec), cVec)};
+        return {wmma_f32_16x16x128_f8<bf8_t, bf8_t>(aVec, bVec, cVec)};
 #else
         ignore(aVec, bVec);
         return cVec;

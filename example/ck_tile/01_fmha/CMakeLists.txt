@@ -86,6 +86,17 @@ if(FMHA_BWD_OPTDIM STREQUAL "")
   endif()
 endif()
 
+# gfx125x does not build the pagedkv_prefill API by default; paged KV then goes through
+# split-KV. The pagedkv pipeline gtests are built either way.
+option(FMHA_FWD_GFX125_PAGEDKV_PREFILL "Build the pagedkv_prefill API for gfx125x" OFF)
+if(FMHA_FWD_HAS_GFX125 AND NOT FMHA_FWD_GFX125_PAGEDKV_PREFILL)
+  if("pagedkv_prefill" IN_LIST FMHA_FWD_ENABLE_APIS)
+    message(STATUS "CK Tile FMHA FWD: pagedkv_prefill is not built for gfx125x "
+                   "(set FMHA_FWD_GFX125_PAGEDKV_PREFILL=ON to build it)")
+  endif()
+  list(REMOVE_ITEM FMHA_FWD_ENABLE_APIS "pagedkv_prefill")
+endif()
+
 string(REPLACE ";" "," FMHA_FWD_APIS "${FMHA_FWD_ENABLE_APIS}")
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/fmha_fwd_source_flags.cmake)
 set(FMHA_FWD_CODEGEN_RECEIPT 0 CACHE STRING "Codegen receipt for FMHA forward instances")
@@ -134,8 +145,8 @@ elseif(BUILD_TESTING)
   # also pulls in the soft-cap instances without a sink, for 524 more instances.
   set(FMHA_FWD_DEFAULT_FILTER "*_nlogits*_nskip*")
   if(FMHA_FWD_HAS_GFX125 AND FMHA_FWD_CODEGEN_RECEIPT EQUAL 0)
-    # FP8's per-head and block descales are tested at d128 only (the other head dims share
-    # their code; the tests skip a missing instance).
+    # FP8's per-head descales are tested at d128 and its block descales at d64 and d128 (the
+    # other head dims share the code; the tests skip a missing instance).
     string(JOIN "|" FMHA_FWD_DEFAULT_FILTER
       "*_fp16_*_nlogits*_ndropout*_nskip*"
       "*_bf16_*_nlogits*_ndropout*_nskip*"
@@ -143,6 +154,7 @@ elseif(BUILD_TESTING)
       "*_fp8*_nlogits*_nbias*_nskip_pertensor_*"
       "fmha_fwd_d128_fp8*_nlogits*_nbias*_nskip_perhead_*"
       "fmha_fwd_d128_fp8*_nlogits*_nbias*_nskip_blockscale_*"
+      "fmha_fwd_d64_fp8*_nlogits*_nbias*_nskip_blockscale_*"
       "*_mxfp8*_nlogits*_nbias*_nskip*")
   endif()
   list(APPEND FMHA_FWD_CODE_GEN_COMMON_ARGS --filter "${FMHA_FWD_DEFAULT_FILTER},*@*logits*_nbias*,*,*_nlogits*_nskip*_pagedkv*")
@@ -239,6 +251,17 @@ else()
   list(APPEND FMHA_FWD_PRIVATE_COMPILE_OPTIONS -DCK_TILE_FMHA_FWD_FAST_EXP2=0)
 endif()
 list(APPEND FMHA_BWD_PRIVATE_COMPILE_OPTIONS -fgpu-flush-denormals-to-zero)
+
+# The gfx1250 entries of the split-KV decode instances that combine in the kernel take the
+# arguments their prologue reads first as leading scalars (FmhaFwdSplitKVKernel::PreloadKargs):
+# preload them into SGPRs. Kernel entries whose first argument is a struct are not affected.
+if("gfx1250" IN_LIST INST_TARGETS)
+  check_cxx_compiler_flag("-mllvm -amdgpu-kernarg-preload-count=15" HAS_KERNARG_PRELOAD_COUNT)
+  if(HAS_KERNARG_PRELOAD_COUNT)
+    list(APPEND FMHA_FWD_PRIVATE_COMPILE_OPTIONS
+      "SHELL: -mllvm -amdgpu-kernarg-preload-count=15")
+  endif()
+endif()
 
 # Post-RA scheduling is off library-wide (see the top-level CMakeLists). The
 # gfx12 backward kernel wants it on, so enable it here and only here -- no other

@@ -9,7 +9,7 @@ namespace tensor_operation {
 namespace device {
 namespace instance {
 
-void add_device_grouped_conv2d_bwd_data_wmma_v3_nhwgk_gkyxc_nhwgc_f16_instances_part1(
+void add_device_grouped_conv2d_bwd_data_wmma_v3_nhwgk_gkyxc_nhwgc_f16_cv_instances(
     std::vector<std::unique_ptr<DeviceGroupedConvBwdDataMultipleD<2,
                                                                   NHWGK,
                                                                   GKYXC,
@@ -26,6 +26,16 @@ void add_device_grouped_conv2d_bwd_data_wmma_v3_nhwgk_gkyxc_nhwgc_f16_instances_
     add_device_operation_instances(
         instances,
         device_grouped_conv_bwd_data_wmma_v3_instances_part1<2,
+                                                             NHWGK,
+                                                             GKYXC,
+                                                             Empty_Tuple,
+                                                             NHWGC,
+                                                             F16,
+                                                             ConvBwdDataDefault>{});
+
+    add_device_operation_instances(
+        instances,
+        device_grouped_conv_bwd_data_wmma_v3_instances_part3<2,
                                                              NHWGK,
                                                              GKYXC,
                                                              Empty_Tuple,

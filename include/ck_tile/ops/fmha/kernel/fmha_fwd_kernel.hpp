@@ -5,6 +5,7 @@
 
 #include "ck_tile/core.hpp"
 #include "ck_tile/ops/common.hpp"
+#include "ck_tile/ops/epilogue/tdm_epilogue.hpp"
 #include "ck_tile/ops/fmha/block/block_attention_activation_enum.hpp"
 #include "ck_tile/ops/fmha/block/block_attention_bias_enum.hpp"
 #include "ck_tile/ops/fmha/block/block_attention_quant_scale_enum.hpp"
@@ -54,7 +55,7 @@ struct is_q_tile_loop<Pipeline, std::void_t<decltype(Pipeline::kQTileLoop)>>
 template <typename Pipeline>
 inline constexpr bool is_q_tile_loop_v = is_q_tile_loop<Pipeline>::value;
 
-// ... whose workgroup's teams of waves take a head each (kTeams of them: the grid has one head,
+// ... whose workgroup's teams of waves take a head each (kTeams heads: the grid has one head,
 // a wave's head is its team)
 template <typename Pipeline, typename = void>
 struct is_head_teams : std::false_type
@@ -81,7 +82,7 @@ struct q_tile_cluster<Pipeline, std::void_t<decltype(Pipeline::kQTileCluster)>>
 template <typename Pipeline>
 inline constexpr index_t q_tile_cluster_v = q_tile_cluster<Pipeline>::value;
 
-// Pipelines that take their GDPA activation at run time (an AttentionActivationId)
+// Pipelines that take the GDPA activation at run time (an AttentionActivationId)
 template <typename Pipeline, typename = void>
 struct selectable_activation : std::false_type
 {
@@ -94,33 +95,19 @@ struct selectable_activation<Pipeline, std::void_t<decltype(Pipeline::kSelectabl
 template <typename Pipeline>
 inline constexpr bool selectable_activation_v = selectable_activation<Pipeline>::value;
 
-// Persistent pipelines: a grid of a few workgroups a CU, each running RunItems over the
-// (batch, head) items first, first + grid size, ...
+// The keys of a batch a workgroup's run of batches may hold (Pipeline::kBatchRunKeys; 0: the
+// pipeline takes no runs)
 template <typename Pipeline, typename = void>
-struct is_persistent : std::false_type
+struct batch_run_keys : std::integral_constant<index_t, 0>
 {
 };
 template <typename Pipeline>
-struct is_persistent<Pipeline, std::void_t<decltype(Pipeline::kPersistent)>>
-    : std::bool_constant<Pipeline::kPersistent>
+struct batch_run_keys<Pipeline, std::void_t<decltype(Pipeline::kBatchRunKeys)>>
+    : std::integral_constant<index_t, Pipeline::kBatchRunKeys>
 {
 };
 template <typename Pipeline>
-inline constexpr bool is_persistent_v = is_persistent<Pipeline>::value;
-
-// Pipelines whose heads run in clusters of this many along grid x (0: none): GQA's query heads
-// of a KV head, multicasting K / V
-template <typename Pipeline, typename = void>
-struct head_cluster : std::integral_constant<index_t, 0>
-{
-};
-template <typename Pipeline>
-struct head_cluster<Pipeline, std::void_t<decltype(Pipeline::kHeadCluster)>>
-    : std::integral_constant<index_t, Pipeline::kHeadCluster>
-{
-};
-template <typename Pipeline>
-inline constexpr index_t head_cluster_v = head_cluster<Pipeline>::value;
+inline constexpr index_t batch_run_keys_v = batch_run_keys<Pipeline>::value;
 
 // A helper struct for detecting n0loop
 template <typename T, typename = void>
@@ -222,9 +209,6 @@ struct has_use_trload_flag<
 template <typename T>
 static inline constexpr bool is_using_trload_v = has_use_trload_flag<T>::value;
 
-template <typename T>
-using has_fixed_segmented_lds_arena = decltype(T::kUsesFixedSegmentedLdsArena);
-
 // Kernel-path marker fallback: qr_tdm used these paths before opt-in markers
 // were introduced.
 template <typename T>
@@ -239,14 +223,6 @@ template <typename T>
 static inline constexpr bool stores_output_via_tdm_v = []() {
     if constexpr(is_detected<has_tdm_output_store, T>::value)
         return static_cast<bool>(T::kStoresOutputViaTdm);
-    else
-        return false;
-}();
-
-template <typename T>
-static inline constexpr bool uses_fixed_segmented_lds_arena_v = []() {
-    if constexpr(is_detected<has_fixed_segmented_lds_arena, T>::value)
-        return static_cast<bool>(T::kUsesFixedSegmentedLdsArena);
     else
         return false;
 }();
@@ -282,16 +258,11 @@ inline constexpr bool epilogue_uses_smem_v = epilogue_uses_smem<Epilogue>::value
 
 } // namespace detail
 
-// kSplitKV_: the split-KV main kernel of qr_tdm_pingpong. The grid's head dimension runs
-// nhead * num_splits workgroups (split fastest); split i takes its share of the key tiles and
-// writes its own normalized O and LSE at split i of o_ptr / lse_ptr (fp32 accumulators), which
-// the split-KV combine kernel merges.
-template <typename FmhaPipeline_, typename EpiloguePipeline_, bool kSplitKV_ = false>
+template <typename FmhaPipeline_, typename EpiloguePipeline_>
 struct FmhaFwdKernel
 {
     using FmhaPipeline                           = ck_tile::remove_cvref_t<FmhaPipeline_>;
     using EpiloguePipeline                       = ck_tile::remove_cvref_t<EpiloguePipeline_>;
-    static constexpr bool kSplitKV               = kSplitKV_;
     static constexpr ck_tile::index_t kBlockSize = FmhaPipeline::kBlockSize;
 
     template <typename T>
@@ -343,33 +314,42 @@ struct FmhaFwdKernel
     static_assert(kStoreMaxLogits == FmhaPipeline::Problem::kStoreMaxLogits,
                   "max logits are requested from a pipeline that does not store them");
 
+    // The pipeline runs RunItems over a workgroup's (batch, head) items (run_persistent_).
+    static constexpr bool kIsPersistent = detail::runs_persistent_items_v<FmhaPipeline>;
+    // GQA's query heads of a KV head in clusters along grid x (0: none)
+    static constexpr index_t kHeadCluster = detail::head_cluster_size_v<FmhaPipeline>;
+
     static constexpr std::string_view kPipelineName = FmhaPipeline::name;
     // The qr_tdm family pipelines take lse_log2 and compute the LSE in base 2 (fmha_lse)
     static constexpr bool kStoresLseLog2 =
         kPipelineName == "qr_tdm" || kPipelineName == "qr_tdm_pingpong" ||
         kPipelineName == "qr_tdm_sched" || kPipelineName == "qr_tdm_kvshared";
 
-    // Pipelines that take the descale arguments; GetSoftmaxScale folds them as for qr_tdm
-    // (qr_tdm_pingpong's block scales and merged rows' per-head ones: see kMergedRowQScale).
-    static constexpr bool kTakesTdmDescales = kPipelineName == "qr_tdm" ||
-                                              kPipelineName == "qr_tdm_fp8_sched" ||
-                                              kPipelineName == "qr_tdm_pingpong";
+    // The pipeline's opt-in capabilities (detail/fmha_fwd_kernel_path_markers.hpp).
+    static constexpr bool kTakesQuantScaleArgs  = detail::takes_quant_scale_args_v<FmhaPipeline>;
+    static constexpr bool kTakesMergedHeadRows  = detail::takes_merged_head_rows_v<FmhaPipeline>;
+    static constexpr bool kTakesGroupBatchKargs = detail::takes_group_batch_kargs_v<FmhaPipeline>;
+    static_assert(!kIsPersistent || kTakesGroupBatchKargs,
+                  "run_persistent_ reads num_batch from FmhaFwdGroupBatchKargs");
 
-    static_assert(
-        kTakesTdmDescales || QScaleEnum != BlockAttentionQuantScaleEnum::PERHEAD,
-        "perhead scale is only supported on qr_tdm, qr_tdm_fp8_sched and qr_tdm_pingpong");
+    // Pipelines that take the descale arguments; GetSoftmaxScale folds the descales as for qr_tdm
+    // (QuantScaleArgs' block scales and merged rows' per-head ones: see kQScaleOnScores).
+    static constexpr bool kTakesTdmDescales =
+        kPipelineName == "qr_tdm" || kPipelineName == "qr_tdm_fp8_sched" || kTakesQuantScaleArgs;
+
+    static_assert(kTakesTdmDescales || QScaleEnum != BlockAttentionQuantScaleEnum::PERHEAD,
+                  "perhead scale is only supported on qr_tdm, qr_tdm_fp8_sched and the "
+                  "pipelines that take QuantScaleArgs");
     // qr_tdm_fp8_sched reads per-head data (sink logits, per-head and MX descales) of merged
-    // rows itself (MergedHeads); qr_tdm_pingpong takes the merged rows' q descales, MX scales
-    // and sink logits by their heads (BlockFmhaQuantScales), the kernel's Q/O views carrying
-    // the rest.
-    // Split-KV runs qr_tdm_pingpong, with the LSE every split must store (sink tokens: split 0
-    // takes the sink tiles, the splits share the window's); merged heads keep their rows'
-    // strides on each split.
-    static_assert(!kSplitKV || (kPipelineName == "qr_tdm_pingpong" && kStoreLSE),
-                  "split-KV is implemented for qr_tdm_pingpong with LSE");
+    // rows itself (MergedHeads); a kTakesMergedHeadRows pipeline takes the merged rows' q
+    // descales, MX scales and sink logits by head (QuantScaleArgs), the kernel's Q/O
+    // views carrying the rest.
+    static_assert(!kTakesMergedHeadRows || kTakesQuantScaleArgs,
+                  "merged head rows pass per-head data through QuantScaleArgs");
     static_assert(!kMergeNumHeadGroupsSeqLenQ || kPipelineName == "qr_tdm_fp8_sched" ||
-                      kPipelineName == "qr_tdm_pingpong",
-                  "merged query heads are implemented for qr_tdm_fp8_sched and qr_tdm_pingpong");
+                      kTakesMergedHeadRows,
+                  "merged query heads are implemented for qr_tdm_fp8_sched and the pipelines "
+                  "that take merged head rows");
 
     using AttentionVariant = ck_tile::remove_cvref_t<typename FmhaPipeline::AttentionVariant>;
     using FmhaMask         = ck_tile::remove_cvref_t<typename FmhaPipeline::FmhaMask>;
@@ -397,15 +377,17 @@ struct FmhaFwdKernel
         kPipelineName == "qr_tdm_sched" && FmhaPipeline::BlockFmhaShape::kQKHeaddim == 128;
     static constexpr bool kUseAsyncLdsOStore =
         kIsTdmSchedD128 && kUsesFixedSegmentedLdsArena && sizeof(ODataType) == 2;
-    static constexpr index_t kAsyncOStoreBytes          = 16;
+    static constexpr index_t kAsyncOStoreBytes          = kFmhaOTileAsyncStoreBytes;
     static constexpr index_t kAsyncOStoreVec            = kAsyncOStoreBytes / sizeof(ODataType);
     static constexpr uint64_t kAsyncOTileSpanLimitBytes = uint64_t{1} << 32;
-    // Match qr_tdm plus the validated sched D64/D128 variants. Sched D192 keeps
-    // the existing head-major remap. GetTileIndex additionally requires batch
-    // BHSD, square causal attention, one V tile, and no dropout for this order.
+    // Opt-in batch-local causal order (Path::BatchCausal): matched by pipelines
+    // declaring kUsesBatchLocalCausalOrder = true (validated sched D64/D128) and
+    // plain qr_tdm via detail::is_named_qr_tdm; other pipelines (such as sched
+    // D192 or subclasses of qr_tdm) do not take BatchCausal. GetTileIndex
+    // additionally requires batch BHSD, square causal attention, one V tile, and
+    // no dropout for this order.
     static constexpr bool kUseBatchLocalCausalOrder =
-        detail::uses_qr_tdm_lds_arena_v<FmhaPipeline> || kIsTdmSchedD128 ||
-        (kPipelineName == "qr_tdm_sched" && FmhaPipeline::BlockFmhaShape::kQKHeaddim == 64);
+        detail::uses_batch_local_causal_order_v<FmhaPipeline, detail::is_named_qr_tdm>;
 
     // This family was measured without LSE output. Keep LSE-writing variants
     // on their existing mapping until their performance is validated separately.
@@ -654,23 +636,14 @@ struct FmhaFwdKernel
         ck_tile::index_t min_seqlen_q = 0;
     };
 
-    // Split-KV: the split count and the split strides of the O and LSE accumulators.
-    struct FmhaFwdSplitKVKargs
-    {
-        ck_tile::index_t num_splits       = 1;
-        ck_tile::index_t split_stride_o   = 0;
-        ck_tile::index_t split_stride_lse = 0;
-    };
-
-    // qr_tdm_pingpong in group mode: the caller's hint that the batches' query and key lengths
-    // are about equal (see HasUniformSequenceLengths), and the batches (a persistent
-    // pipeline's items are num_batch x num_head_q).
-    struct FmhaFwdPingPongGroupKargs
+    // Group mode of a kTakesGroupBatchKargs pipeline: the caller's hint that the batches'
+    // query and key lengths are about equal (see HasUniformSequenceLengths), and the batches
+    // (a persistent pipeline's items are num_batch x num_head_q).
+    struct FmhaFwdGroupBatchKargs
     {
         bool uniform_seqlens       = false;
         ck_tile::index_t num_batch = 0;
     };
-    static constexpr bool kHasPingPongGroupKargs = kPipelineName == "qr_tdm_pingpong";
 
     // The GDPA pre-norm kernel's norms (is_head_teams_v): weights and a bias of num_head_q * hdim
     // values of the tensors' type (or null); prenorm_residual: Q is added past the RMS norm
@@ -691,12 +664,12 @@ struct FmhaFwdKernel
     };
     static constexpr bool kHasGdpaNormKargs = detail::is_head_teams_v<FmhaPipeline>;
     // GDPA with its activation picked at run time (a pipeline's kSelectableActivation): an
-    // AttentionActivationId, and optionally one a query head (num_head_q of them), which then
+    // AttentionActivationId, and optionally one a query head (num_head_q ids), which then
     // takes its place.
     // ... and, in group mode, which rows a batch's queries, keys and output are:
     // - seqstart_pairs: seqstart_q_ptr / seqstart_k_ptr hold a (start, end) pair a batch
     //   instead of batch + 1 starts, so the batches' rows may overlap or leave gaps;
-    // - kv_batch_ptr: batch b's keys are those of key batch kv_batch_ptr[b] (several batches
+    // - kv_batch_ptr: batch b's keys are key batch kv_batch_ptr[b]'s (several batches
     //   on one set of keys);
     // - broadcast_q: every batch's queries are batch 0's;
     // - seqstart_o_ptr: batch b's first row of O (null: its queries' first row), with
@@ -706,7 +679,7 @@ struct FmhaFwdKernel
     {
         int32_t activation = 3;
         // (A workgroup on a run of batches, kBatchRuns: the call's batches, and below how many
-        // of them a workgroup takes; the grid then counts runs.)
+        // batches a workgroup takes; the grid then counts runs.)
         int32_t batches                    = 0;
         const int32_t* head_activation_ptr = nullptr;
         const int32_t* kv_batch_ptr        = nullptr;
@@ -717,33 +690,37 @@ struct FmhaFwdKernel
         int32_t max_seqlen_q               = 0;
         // P = act(scale_s S) * out_scale
         float out_scale = 1.f;
-        // a mask: query i of a batch takes its keys j with
-        // i + shift - window_size_left <= j <= i + shift + window_size_right, a bound below 0
-        // being none; shift 0, or with mask_type MASK_FROM_BOTTOM_RIGHT the batch's
-        // seqlen_k - seqlen_q (FMHA's names; its masks are compiled in, this one is not)
+        // the windows of QrTdmGdpaRunArgs (mask_type MASK_FROM_BOTTOM_RIGHT: window_shift is
+        // the batch's seqlen_k - seqlen_q)
         int32_t window_size_left  = -1;
         int32_t window_size_right = -1;
         int32_t mask_type         = 0;
+        // QrTdmGdpaPairMask's records (null: none), attn_mask_ktiles key tiles a record.
+        // Batch b's first record is record attn_mask_seqstart_ptr[b] (null, batch mode: b *
+        // the tiles of seqlen_q).
+        const uint32_t* attn_mask_ptr         = nullptr;
+        const int32_t* attn_mask_seqstart_ptr = nullptr;
+        int32_t attn_mask_ktiles              = 0;
+        // QrTdmGdpaPairMask's context: the first context_len_ptr[b] positions of batch b
+        // (null: context_len of every batch; below 0: no context).
+        const int32_t* context_len_ptr = nullptr;
+        int32_t context_len            = -1;
+        bool context_causal            = false;
+        bool target_self               = false;
     };
     static constexpr bool kHasGdpaKargs = detail::selectable_activation_v<FmhaPipeline>;
     // (the run-time copy of a kernel with K and V resident, group mode)
-    static constexpr ck_tile::index_t kBatchRunKeys = [] {
-        if constexpr(requires { FmhaPipeline::kBatchRunKeys; })
-            return kIsGroupMode ? FmhaPipeline::kBatchRunKeys : ck_tile::index_t{0};
-        else
-            return ck_tile::index_t{0};
-    }();
+    static constexpr ck_tile::index_t kBatchRunKeys =
+        kIsGroupMode ? detail::batch_run_keys_v<FmhaPipeline> : ck_tile::index_t{0};
     static constexpr bool kBatchRuns = kBatchRunKeys > 0;
     // batches a workgroup's run may hold
     static constexpr ck_tile::index_t kBatchRunMax = 16;
-    // GDPA's Q encoding tables (the kernels' run-time copy): query row i takes Q[i] + the sum
-    // over the tables of table[bucket[i]], added in fp32 and rounded to Q's type once (with
-    // the fused norms: the block's x, which its layer norm and its residual take). Table t (null:
-    // none) has a row of hdim_q values of Q's type a bucket and head: its buckets
-    // q_encoding_stride[t] elements apart, a bucket's heads q_encoding_nhead_stride[t] (0: one row
-    // for every head). q_encoding_bucket_ptr[t] has a bucket each query row, as the rows of Q are
-    // counted (group mode: the packed rows; batch mode: seqlen_q a batch). The tables given are
-    // the first ones, without a gap.
+    // GDPA's Q encoding tables (QrTdmGdpaQEncodings). Table t (null: none) has a row of
+    // hdim_q values of Q's type a bucket and head: the buckets q_encoding_stride[t] elements
+    // apart, a bucket's heads q_encoding_nhead_stride[t] (0: one row for every head).
+    // q_encoding_bucket_ptr[t] has a bucket each query row, in the order of Q's rows (group
+    // mode: the packed rows; batch mode: seqlen_q a batch). The tables given are the first
+    // ones, without a gap.
     static constexpr ck_tile::index_t kGdpaQEncodings = 5;
     struct FmhaFwdGdpaQEncodingKargs
     {
@@ -778,12 +755,10 @@ struct FmhaFwdKernel
           std::conditional_t<kHasDropout, FmhaFwdBatchModeDropoutKargs, FmhaFwdEmptyKargs<4>>,
           std::conditional_t<kHasLogitsSoftCap, FmhaFwdLogitsSoftCapKargs, FmhaFwdEmptyKargs<5>>,
           std::conditional_t<kStoreMaxLogits, FmhaFwdMaxLogitsKargs, FmhaFwdEmptyKargs<6>>,
-          std::conditional_t<kSplitKV, FmhaFwdSplitKVKargs, FmhaFwdEmptyKargs<7>>,
-          std::conditional_t<kHasGdpaNormKargs, FmhaFwdGdpaNormKargs, FmhaFwdEmptyKargs<8>>,
-          std::conditional_t<kHasGdpaKargs, FmhaFwdGdpaKargs, FmhaFwdEmptyKargs<9>>,
-          std::conditional_t<kHasGdpaQEncodingKargs,
-                             FmhaFwdGdpaQEncodingKargs,
-                             FmhaFwdEmptyKargs<10>>
+          std::conditional_t<kHasGdpaNormKargs, FmhaFwdGdpaNormKargs, FmhaFwdEmptyKargs<7>>,
+          std::conditional_t<kHasGdpaKargs, FmhaFwdGdpaKargs, FmhaFwdEmptyKargs<8>>,
+          std::
+              conditional_t<kHasGdpaQEncodingKargs, FmhaFwdGdpaQEncodingKargs, FmhaFwdEmptyKargs<9>>
     {
         ck_tile::index_t batch_stride_q;
         ck_tile::index_t batch_stride_k;
@@ -821,15 +796,12 @@ struct FmhaFwdKernel
           std::conditional_t<kHasLogitsSoftCap, FmhaFwdLogitsSoftCapKargs, FmhaFwdEmptyKargs<5>>,
           std::conditional_t<kSkipMinSeqlenQ, FmhaFwdSkipMinSeqlenQKargs, FmhaFwdEmptyKargs<6>>,
           std::conditional_t<kStoreMaxLogits, FmhaFwdMaxLogitsKargs, FmhaFwdEmptyKargs<7>>,
-          std::conditional_t<kSplitKV, FmhaFwdSplitKVKargs, FmhaFwdEmptyKargs<8>>,
-          std::conditional_t<kHasPingPongGroupKargs,
-                             FmhaFwdPingPongGroupKargs,
-                             FmhaFwdEmptyKargs<9>>,
-          std::conditional_t<kHasGdpaNormKargs, FmhaFwdGdpaNormKargs, FmhaFwdEmptyKargs<10>>,
-          std::conditional_t<kHasGdpaKargs, FmhaFwdGdpaKargs, FmhaFwdEmptyKargs<11>>,
+          std::conditional_t<kTakesGroupBatchKargs, FmhaFwdGroupBatchKargs, FmhaFwdEmptyKargs<8>>,
+          std::conditional_t<kHasGdpaNormKargs, FmhaFwdGdpaNormKargs, FmhaFwdEmptyKargs<9>>,
+          std::conditional_t<kHasGdpaKargs, FmhaFwdGdpaKargs, FmhaFwdEmptyKargs<10>>,
           std::conditional_t<kHasGdpaQEncodingKargs,
                              FmhaFwdGdpaQEncodingKargs,
-                             FmhaFwdEmptyKargs<12>>
+                             FmhaFwdEmptyKargs<11>>
     {
         const int32_t* seqstart_q_ptr;
         const int32_t* seqstart_k_ptr;
@@ -952,7 +924,6 @@ struct FmhaFwdKernel
                     {},               // placeholder for dropout
                     {},               // placeholder for logits_soft_cap
                     {},               // placeholder for max_logits
-                    {},               // placeholder for split-kv
                     {},               // placeholder for the GDPA row norms
                     {},               // placeholder for the GDPA activation
                     {},               // placeholder for the GDPA Q encodings
@@ -1394,7 +1365,9 @@ struct FmhaFwdKernel
                   const void* cu_seqlen_k_ptr       = nullptr,
                   const void* sink_ptr              = nullptr,
                   ck_tile::index_t num_head_q_total = 0,
-                  ck_tile::index_t head_start       = 0)
+                  ck_tile::index_t head_start       = 0,
+                  ck_tile::index_t num_batch        = 0,
+                  bool uniform_seqlens              = false)
     {
         Kargs kargs{{q_ptr,
                      k_ptr,
@@ -1430,8 +1403,7 @@ struct FmhaFwdKernel
                     {},               // placeholder for logits_soft_cap
                     {},               // placeholder for min_seqlen_q
                     {},               // placeholder for max_logits
-                    {},               // placeholder for split-kv
-                    {},               // placeholder for qr_tdm_pingpong's group hints
+                    {},               // placeholder for the group batch kargs
                     {},               // placeholder for the GDPA row norms
                     {},               // placeholder for the GDPA activation
                     {},               // placeholder for the GDPA Q encodings
@@ -1550,6 +1522,16 @@ struct FmhaFwdKernel
 
         kargs.cu_seqlen_q_ptr = reinterpret_cast<const int32_t*>(cu_seqlen_q_ptr);
         kargs.cu_seqlen_k_ptr = reinterpret_cast<const int32_t*>(cu_seqlen_k_ptr);
+        if constexpr(kTakesGroupBatchKargs)
+        {
+            kargs.num_batch       = num_batch;
+            kargs.uniform_seqlens = uniform_seqlens;
+        }
+        else
+        {
+            ignore = num_batch;
+            ignore = uniform_seqlens;
+        }
         return kargs;
     }
 
@@ -1615,7 +1597,9 @@ struct FmhaFwdKernel
               const void* cu_seqlen_k_ptr       = nullptr,
               const void* sink_ptr              = nullptr,
               ck_tile::index_t num_head_q_total = 0,
-              ck_tile::index_t head_start       = 0)
+              ck_tile::index_t head_start       = 0,
+              ck_tile::index_t num_batch        = 0,
+              bool uniform_seqlens              = false)
     {
         return MakeKargsImpl(
             q_ptr,
@@ -1677,7 +1661,9 @@ struct FmhaFwdKernel
             cu_seqlen_k_ptr,
             sink_ptr,
             num_head_q_total,
-            head_start);
+            head_start,
+            num_batch,
+            uniform_seqlens);
     }
 
     // std::variant<> can't take in a list initializer, overload for backward compatibility
@@ -1742,7 +1728,9 @@ struct FmhaFwdKernel
               const void* cu_seqlen_k_ptr       = nullptr,
               const void* sink_ptr              = nullptr,
               ck_tile::index_t num_head_q_total = 0,
-              ck_tile::index_t head_start       = 0)
+              ck_tile::index_t head_start       = 0,
+              ck_tile::index_t num_batch        = 0,
+              bool uniform_seqlens              = false)
     {
         return MakeKargsImpl(
             q_ptr,
@@ -1804,7 +1792,9 @@ struct FmhaFwdKernel
             cu_seqlen_k_ptr,
             sink_ptr,
             num_head_q_total,
-            head_start);
+            head_start,
+            num_batch,
+            uniform_seqlens);
     }
 
     // O as the 16-byte async O stores (global_store_async_from_lds_b128) address it: one tile
@@ -1858,9 +1848,10 @@ struct FmhaFwdKernel
         }
     }
 
-    // The randval output window of head i_nhead from query row i_m0 (kM0 x kN0, kVectorSize
-    // elements per store, padded as kPadQ/kPadK), or a null window without dropout.
-    template <index_t kVectorSize, bool kPadQ, bool kPadK>
+    // The randval output window of head i_nhead from query row i_m0 (kM0 x kN0, stores of
+    // Alignment elements, padded on the query rows / keys as PadQ / PadK), or a null window
+    // without dropout.
+    template <index_t Alignment, bool PadQ, bool PadK>
     CK_TILE_DEVICE static auto
     MakeRandValDramWindow([[maybe_unused]] const Kargs& kargs,
                           [[maybe_unused]] index_t i_nhead,
@@ -1880,10 +1871,10 @@ struct FmhaFwdKernel
                                     rand_val_ptr,
                                     make_tuple(kargs.seqlen_q, kargs.seqlen_k),
                                     make_tuple(kargs.stride_randval, 1),
-                                    number<kVectorSize>{},
+                                    number<Alignment>{},
                                     number<1>{}),
                                 lengths,
-                                sequence<kPadQ, kPadK>{});
+                                sequence<PadQ, PadK>{});
             return make_tile_window(randval_dram, lengths, {i_m0, 0});
         }
         else
@@ -1892,36 +1883,17 @@ struct FmhaFwdKernel
         }
     }
 
-    // GQA's query heads of a KV head in clusters along grid x (0: none)
-    static constexpr index_t kHeadCluster = detail::head_cluster_v<FmhaPipeline>;
-    // a cluster's workgroups share their K/V transfers: the same keys, so no split-KV
-    static_assert(!kSplitKV || kHeadCluster <= 1, "head clusters do not split the keys");
-
-    // Split-KV's split count (1 otherwise)
-    CK_TILE_DEVICE static index_t NumSplits([[maybe_unused]] const Kargs& kargs)
+    // What fmha_store_o_tile_async_from_lds requires of the O tensor: every tile column
+    // exists (hdim_v is the tile's kN1) and a tile's rows lie at non-negative 32-bit byte
+    // offsets from its first row.
+    CK_TILE_HOST static bool OTileFitsAsyncLdsStore(const Kargs& kargs)
     {
-        if constexpr(kSplitKV)
-            return kargs.num_splits;
-        else
-            return 1;
-    }
-
-    // qr_tdm_pingpong's dropout: its fp8 P takes the keep mask unscaled, the 1/(1 - p_drop)
-    // on O (kDropoutScaleOnO): scaled, the kept p could pass e4m3's largest value
-    static constexpr bool kDropoutScaleOnO =
-        kPipelineName == "qr_tdm_pingpong" && kHasDropout &&
-        std::is_same_v<typename FmhaPipeline::PDataType, fp8_t>;
-    CK_TILE_DEVICE static auto
-    MakePingPongDropout(const Kargs& kargs, index_t i_batch, index_t i_nhead)
-    {
-        if constexpr(kDropoutScaleOnO)
-        {
-            auto unscaled      = kargs;
-            unscaled.rp_undrop = 1.f;
-            return MakeBlockDropout(unscaled, i_batch, i_nhead);
-        }
-        else
-            return MakeBlockDropout(kargs, i_batch, i_nhead);
+        if(kargs.hdim_v != FmhaPipeline::kN1 || kargs.stride_o < 0)
+            return false;
+        const uint64_t tile_span_bytes =
+            (FmhaPipeline::kM0 - 1) * static_cast<uint64_t>(kargs.stride_o) * sizeof(ODataType) +
+            FmhaPipeline::kN1 * sizeof(ODataType);
+        return tile_span_bytes <= kAsyncOTileSpanLimitBytes;
     }
 
     // a (batch, head)'s query tiles of a broadcast Q block in clusters (grid y): no K padding
@@ -1956,7 +1928,7 @@ struct FmhaFwdKernel
             if(kargs.nhead_ratio_qk % kHeadCluster != 0 || kargs.hdim_v > FmhaPipeline::kN1)
                 return false;
         }
-        if constexpr(detail::is_persistent_v<FmhaPipeline> && kIsGroupMode)
+        if constexpr(kIsPersistent && kIsGroupMode)
         {
             // run_persistent_ takes a batch's query and key rows from seqstart_q / seqstart_k:
             // no logical (unpadded) lengths
@@ -1974,6 +1946,22 @@ struct FmhaFwdKernel
                     CK_TILE_ERROR("FMHA fwd persistent: no sink logit.");
                 return false;
             }
+            // an item's O leaves through fmha_store_o_tile_async_from_lds
+            if(!OTileFitsAsyncLdsStore(kargs))
+            {
+                if(ck_tile::EnvIsEnabled(CK_TILE_ENV(CK_TILE_LOGGING)))
+                    CK_TILE_ERROR("FMHA fwd persistent: O rows are not whole tiles of hdim_v "
+                                  "columns within 4 GiB.");
+                return false;
+            }
+            // its items are num_batch x num_head_q (MakeKargs' num_batch): without batches no
+            // workgroup would have an item to run
+            if(kargs.num_batch <= 0)
+            {
+                if(ck_tile::EnvIsEnabled(CK_TILE_ENV(CK_TILE_LOGGING)))
+                    CK_TILE_ERROR("FMHA fwd persistent: num_batch is not set.");
+                return false;
+            }
         }
         if constexpr(kPipelineName == "qr_tdm_sched")
         {
@@ -1989,13 +1977,24 @@ struct FmhaFwdKernel
             // qr_tdm_pingpong.
             if constexpr(kUseAsyncLdsOStore)
             {
-                if(!IsAsyncOStoreLayout(kargs))
+                if(!OTileFitsAsyncLdsStore(kargs))
                     return false;
+                if(reinterpret_cast<uintptr_t>(kargs.o_ptr) % kAsyncOStoreBytes != 0 ||
+                   kargs.stride_o % kAsyncOStoreVec != 0 ||
+                   kargs.nhead_stride_o % kAsyncOStoreVec != 0)
+                {
+                    return false;
+                }
+                if constexpr(!kIsGroupMode)
+                {
+                    if(kargs.batch_stride_o % kAsyncOStoreVec != 0)
+                        return false;
+                }
             }
         }
         if constexpr(detail::is_q_tile_loop_v<FmhaPipeline>)
         {
-            // the GDPA stream kernel's async O store (its codegen constraint repeats this)
+            // the GDPA rotating kernel's async O store (its codegen constraint repeats this)
             if(!IsAsyncOStoreLayout(kargs))
                 return false;
             // a head a team
@@ -2006,72 +2005,96 @@ struct FmhaFwdKernel
                 if(kargs.num_head_q < 1 ||
                    kargs.num_head_q > FmhaPipeline::kTeams * kHeadClusterMax)
                     return false;
-                // (a cluster's workgroups exchange their rows' sums through the scratch)
+                // (a cluster's workgroups exchange the rows' sums through the scratch)
                 if(kargs.num_head_q > FmhaPipeline::kTeams &&
                    (kargs.norm_scratch_ptr == nullptr ||
                     reinterpret_cast<uintptr_t>(kargs.norm_scratch_ptr) % alignof(float) != 0))
                     return false;
-                // (a team's head is the workgroup's team, not a grid index: the grid of
-                // padded key lengths, which takes the head from it, has no such kernel)
+            }
+        }
+        if constexpr(kHasGdpaKargs)
+        {
+            // (the run-time copy takes a batch's lengths from its seqstarts alone, and a
+            // team's head is the workgroup's team: no grid of padded key lengths)
+            if constexpr(kIsGroupMode)
+            {
+                if(kargs.seqlen_q_ptr != nullptr || kargs.seqlen_k_ptr != nullptr)
+                    return false;
+            }
+            // a run of batches: a kernel that takes runs, the call's batches, each one's keys,
+            // and neither a mask of pairs nor a context (the copy that takes runs has neither)
+            if(kargs.batch_run < 1)
+                return false;
+            if(kargs.batch_run > 1 &&
+               (!kBatchRuns || kargs.batches <= 0 || kargs.kv_batch_ptr == nullptr ||
+                kargs.attn_mask_ptr != nullptr || kargs.context_len_ptr != nullptr ||
+                kargs.context_len >= 0))
+                return false;
+            // the mask of pairs: records of 1 to 32767 key tiles, and in group mode each
+            // batch's first record
+            if(kargs.attn_mask_ptr != nullptr)
+            {
+                if(kargs.attn_mask_ktiles <= 0 || kargs.attn_mask_ktiles >= 32768)
+                    return false;
                 if constexpr(kIsGroupMode)
                 {
-                    if(kargs.seqlen_k_ptr != nullptr)
+                    if(kargs.attn_mask_seqstart_ptr == nullptr)
                         return false;
                 }
             }
         }
-
-        if constexpr(kPipelineName == "qr_tdm_pingpong")
+        if constexpr(kHasGdpaQEncodingKargs)
         {
-            const auto reject = [&](const char* reason) {
-                if(ck_tile::EnvIsEnabled(CK_TILE_ENV(CK_TILE_LOGGING)))
-                    CK_TILE_ERROR("FMHA fwd qr_tdm_pingpong: ", reason);
-                return false;
-            };
-            if constexpr(kSplitKV)
+            // the Q encoding tables: the first ones, each with its buckets
+            bool ended = false;
+            for(index_t t = 0; t < kGdpaQEncodings; ++t)
             {
-                if(kargs.num_splits < 1)
-                    return reject("split-KV needs at least one split.");
+                const bool given = kargs.q_encoding_ptr[t] != nullptr;
+                if(given && (ended || kargs.q_encoding_bucket_ptr[t] == nullptr))
+                    return false;
+                ended = ended || !given;
             }
-            if constexpr(kMergeNumHeadGroupsSeqLenQ)
+        }
+
+        [[maybe_unused]] const auto reject = [](const char* reason) {
+            if(ck_tile::EnvIsEnabled(CK_TILE_ENV(CK_TILE_LOGGING)))
+                CK_TILE_ERROR("FMHA fwd ", kPipelineName, ": ", reason);
+            return false;
+        };
+
+        if constexpr(kTakesMergedHeadRows && kMergeNumHeadGroupsSeqLenQ)
+        {
+            // Merged heads must form one row stride: a single query, or seqlen_q-row heads
+            // (the merged rows' MX scales are addressed by head).
+            const auto s  = kargs.seqlen_q;
+            bool foldable = s == 1 || (kargs.nhead_stride_q == s * kargs.stride_q &&
+                                       kargs.nhead_stride_o == s * kargs.stride_o);
+            if constexpr(kStoreLSE)
+                foldable = foldable && (s == 1 || kargs.nhead_stride_lse == s);
+            if(!foldable)
+                return reject("merged query heads need foldable Q/O/LSE strides.");
+            if(s * kargs.nhead_ratio_qk > FmhaPipeline::kM0)
+                return reject("merged query heads must fit one tile of query rows.");
+            if(kargs.cu_seqlen_q_ptr != nullptr || kargs.cu_seqlen_k_ptr != nullptr)
+                return reject("merged query heads do not support cu_seqlen_q/k_ptr.");
+            // its merged rows under a mask are the heads' single query, each taking that
+            // query's key range (any window; see the kernel's FmhaMask)
+            if constexpr(kHasMask)
             {
-                // Merged heads must form one row stride: a single query, or seqlen_q-row heads
-                // (the merged rows' MX scales are addressed by head).
-                const auto s  = kargs.seqlen_q;
-                bool foldable = s == 1 || (kargs.nhead_stride_q == s * kargs.stride_q &&
-                                           kargs.nhead_stride_o == s * kargs.stride_o);
-                if constexpr(kStoreLSE)
-                    foldable = foldable && (s == 1 || kargs.nhead_stride_lse == s);
-                if(!foldable)
-                    return reject("merged query heads need foldable Q/O/LSE strides.");
-                if(s * kargs.nhead_ratio_qk > FmhaPipeline::kM0)
-                    return reject("merged query heads must fit one tile of query rows.");
-                if(kargs.cu_seqlen_q_ptr != nullptr || kargs.cu_seqlen_k_ptr != nullptr)
-                    return reject("merged query heads do not support cu_seqlen_q/k_ptr.");
-                // its merged rows under a mask are the heads' single query, each taking that
-                // query's key range (any window; see the kernel's FmhaMask)
-                if constexpr(kHasMask)
-                {
-                    if(s != 1)
-                        return reject("merged query heads take a mask on a single query only.");
-                }
+                if(s != 1)
+                    return reject("merged query heads take a mask on a single query only.");
             }
-            // Group mode MX: each batch's V scale rows start at seqstart_v_scale_ptr[batch].
-            if constexpr(QScaleEnum == BlockAttentionQuantScaleEnum::MX && kIsGroupMode)
-            {
-                if(kargs.seqstart_v_scale_ptr == nullptr)
-                    return reject("group mode MX needs seqstart_v_scale_ptr.");
-            }
+        }
+        // Group mode MX: each batch's V scale rows start at seqstart_v_scale_ptr[batch].
+        if constexpr(kTakesQuantScaleArgs && QScaleEnum == BlockAttentionQuantScaleEnum::MX &&
+                     kIsGroupMode)
+        {
+            if(kargs.seqstart_v_scale_ptr == nullptr)
+                return reject("group mode MX needs seqstart_v_scale_ptr.");
         }
 
         if constexpr(kPipelineName == "qr_tdm_fp8_sched")
         {
-            const bool log    = ck_tile::EnvIsEnabled(CK_TILE_ENV(CK_TILE_LOGGING));
-            const auto reject = [&](const char* reason) {
-                if(log)
-                    CK_TILE_ERROR("FMHA fwd qr_tdm_fp8_sched: ", reason);
-                return false;
-            };
             // No head-dim padding: Q/K/V TDM tiles and WMMAs cover exactly the tile head dims.
             if(kargs.hdim_q != FmhaPipeline::kQKHeaddim || kargs.hdim_v != FmhaPipeline::kN1)
                 return reject("hdim_q and hdim_v must equal the tile head dims.");
@@ -2117,12 +2140,15 @@ struct FmhaFwdKernel
                         bits(kargs.batch_stride_q_descale) | bits(kargs.batch_stride_k_descale);
                 if(offsets % FmhaPipeline::kMxQkScaleAlign != 0)
                     return reject("MX Q/K descale pointers and strides must align to a scale row.");
-                if constexpr(kIsGroupMode)
-                {
-                    if(kargs.seqstart_v_scale_ptr == nullptr)
-                        return reject("group mode MX needs seqstart_v_scale_ptr.");
-                }
             }
+        }
+
+        if constexpr((kPipelineName == "qr_tdm" || kPipelineName == "qr_tdm_fp8_sched") &&
+                     QScaleEnum == BlockAttentionQuantScaleEnum::MX && kIsGroupMode)
+        {
+            // Both read seqstart_v_scale_ptr[i_batch] on the device in group mode.
+            if(kargs.seqstart_v_scale_ptr == nullptr)
+                return reject("group mode MX needs seqstart_v_scale_ptr.");
         }
 
         if constexpr(kStoreMaxLogits)
@@ -2150,9 +2176,8 @@ struct FmhaFwdKernel
                 }
             }
 
-            // (qr_tdm_pingpong takes each row's q block descale: any q block)
-            if(kPipelineName != "qr_tdm_pingpong" &&
-               kargs.block_scale_size_q % FmhaPipeline::kM0 != 0)
+            // (QuantScaleArgs carries each row's q block descale: any q block)
+            if(!kTakesQuantScaleArgs && kargs.block_scale_size_q % FmhaPipeline::kM0 != 0)
             {
                 if(log)
                     CK_TILE_ERROR("FMHA fwd BLOCKSCALE: block_scale_size_q (",
@@ -2199,7 +2224,7 @@ struct FmhaFwdKernel
     // the rows from i_m0 on of the (batch, head) whose O is at o_ptr; general: not the
     // default call's kernel; row_base: the
     // batch's first row as norm_scratch_ptr counts the rows; window_seqlen_q: the batch's
-    // queries, those past max_seqlen_q too (a mask from the bottom-right is aligned at the
+    // queries, the queries past max_seqlen_q too (a mask from the bottom-right is aligned at the
     // batch's last query, whether or not it is left out).
     CK_TILE_DEVICE static auto RowNormArgs([[maybe_unused]] const Kargs& kargs,
                                            [[maybe_unused]] index_t i_nhead,
@@ -2210,7 +2235,7 @@ struct FmhaFwdKernel
                                            [[maybe_unused]] bool general)
     {
         typename FmhaPipeline::NormArgs norm{};
-        // (the default call's kernel knows them: FmhaFwdKernel::IsDefaultCall)
+        // (known to the default call's kernel: FmhaFwdKernel::IsDefaultCall)
         if constexpr(kHasGdpaKargs)
         {
             if(general)
@@ -2241,7 +2266,7 @@ struct FmhaFwdKernel
             norm.layernorm_bias   = head(kargs.layernorm_bias_ptr, kargs.hdim_q);
             norm.rms_norm_eps     = kargs.rms_norm_eps;
             norm.layernorm_eps    = kargs.layernorm_eps;
-            // A row is num_head_q heads, kTeams of them a workgroup: this workgroup's
+            // A row is num_head_q heads, kTeams heads a workgroup: this workgroup's
             // (group's) heads, and whether this wave's team has one. (1 / heads is picked, not
             // divided: a scalar.)
             constexpr index_t kTeams = FmhaPipeline::kTeams;
@@ -2268,7 +2293,7 @@ struct FmhaFwdKernel
                 norm.inv_heads            = inverse(group_heads, kTeams);
                 norm.head_counts          = group * kTeams + get_warp_team_id() < kargs.num_head_q;
                 // More heads than the teams: the workgroups of a query tile's heads are a cluster
-                // (GridSize), and exchange their rows' sums through norm_scratch_ptr:
+                // (GridSize), and exchange the rows' sums through norm_scratch_ptr:
                 // kHeadClusterFloats floats a workgroup of a row.
                 norm.clustered = groups > 1;
                 if(norm.clustered)
@@ -2288,6 +2313,44 @@ struct FmhaFwdKernel
             norm.rows     = kargs.seqlen_q - i_m0;
         }
         return norm;
+    }
+    // GDPA's mask of pairs (FmhaFwdGdpaKargs::attn_mask_ptr) for the workgroup whose first row
+    // is i_m0 of batch i_batch's, a batch of batch_seqlen_q queries (the queries past max_seqlen_q
+    // too); general: not the default call's kernel, which has none (IsDefaultCall).
+    CK_TILE_DEVICE static auto PairMaskArgs([[maybe_unused]] const Kargs& kargs,
+                                            [[maybe_unused]] index_t i_batch,
+                                            [[maybe_unused]] index_t i_m0,
+                                            [[maybe_unused]] index_t batch_seqlen_q,
+                                            [[maybe_unused]] bool general)
+    {
+        typename FmhaPipeline::PairMask pairs{};
+        if constexpr(kHasGdpaKargs)
+        {
+            if(general && kargs.attn_mask_ptr != nullptr)
+            {
+                // (the record of the workgroup's first query tile)
+                constexpr index_t kM0     = FmhaPipeline::kM0;
+                const long_index_t record = 1 + kM0 * kargs.attn_mask_ktiles;
+                const long_index_t first =
+                    kargs.attn_mask_seqstart_ptr != nullptr
+                        ? static_cast<long_index_t>(kargs.attn_mask_seqstart_ptr[i_batch])
+                        : static_cast<long_index_t>(i_batch) * ((batch_seqlen_q + kM0 - 1) / kM0);
+                pairs.records = kargs.attn_mask_ptr + (first + i_m0 / kM0) * record;
+                pairs.ktiles  = kargs.attn_mask_ktiles;
+            }
+            if(general)
+            {
+                using PairMask        = typename FmhaPipeline::PairMask;
+                const int32_t context = kargs.context_len_ptr != nullptr
+                                            ? kargs.context_len_ptr[i_batch]
+                                            : kargs.context_len;
+                if(context >= 0)
+                    pairs.context = min(static_cast<uint32_t>(context), PairMask::kNoContext - 1) |
+                                    (kargs.context_causal ? PairMask::kContextCausal : 0u) |
+                                    (kargs.target_self ? PairMask::kTargetSelf : 0u);
+            }
+        }
+        return pairs;
     }
     // GDPA's Q encodings of head i_nhead (FmhaFwdGdpaQEncodingKargs), for the batch whose first
     // query row is q_row_base of Q's rows; general: not the default call's kernel, which has
@@ -2323,7 +2386,7 @@ struct FmhaFwdKernel
     }
     // A head a team (is_head_teams_v): the workgroups a query tile's nhead heads take, kTeams
     // heads each. More than one are launched as a cluster along grid x (the caller's part:
-    // make_kernel_in_clusters with HeadGroups workgroups a cluster), kHeadClusterMax at most.
+    // make_cluster_kernel with HeadGroups workgroups a cluster), kHeadClusterMax at most.
     static constexpr ck_tile::index_t kHeadClusterMax    = 16;
     static constexpr ck_tile::index_t kHeadClusterFloats = 3;
     CK_TILE_HOST_DEVICE static constexpr ck_tile::index_t HeadClusterSize(ck_tile::index_t nhead)
@@ -2350,40 +2413,31 @@ struct FmhaFwdKernel
         return num_cus;
     }
 
+    // A persistent pipeline's grid, the workgroups along x: the pipeline sizes it for the
+    // device's CUs (FmhaPipeline::PersistentGridSize) from the batches, the heads, the
+    // batches' average key count and the caller's uniform-length hint.
+    CK_TILE_HOST static auto PersistentGridSize(ck_tile::index_t batch_size_,
+                                                ck_tile::index_t nhead_,
+                                                ck_tile::index_t keys_per_batch_,
+                                                bool uniform_lengths_)
+    {
+        static_assert(kIsPersistent, "PersistentGridSize: a persistent pipeline's grid");
+        return dim3(FmhaPipeline::PersistentGridSize(
+            NumCus(), batch_size_, nhead_, keys_per_batch_, uniform_lengths_));
+    }
+
     CK_TILE_HOST static constexpr auto GridSize(ck_tile::index_t batch_size_,
                                                 ck_tile::index_t nhead_,
                                                 ck_tile::index_t seqlen_q_,
                                                 ck_tile::index_t hdim_v_,
-                                                bool has_padded_seqlen_k         = false,
-                                                ck_tile::index_t keys_per_batch_ = 0,
-                                                bool uniform_lengths_            = false)
+                                                bool has_padded_seqlen_k = false)
     {
         // (a head a team: a workgroup takes kTeams heads of a query tile group; more heads are
         // more workgroups along grid x, a cluster: HeadGroups)
         if constexpr(detail::is_head_teams_v<FmhaPipeline>)
             nhead_ = HeadClusterSize(nhead_);
-        if constexpr(detail::is_persistent_v<FmhaPipeline>)
-        {
-            // A workgroup a slot (kBlockPerCu a CU), the batches split evenly between them (see
-            // run_persistent_): a workgroup's start (its arguments, the batch starts, the first
-            // transfers) and end (its last O copy) are waits nothing covers, so the fewer the
-            // better. gfx1250 (256 CUs), 1152 batches x 2 heads x 128 queries, d64, as many keys
-            // a batch: one round against two 2 keys -11%, 53 -5%, 106 -2%, 193 -2%, 386 -1%.
-            // Jagged batches past 128 keys a batch (keys_per_batch_, the average) balance
-            // better over kRounds of them, which the dispatcher hands out as slots free up
-            // (lengths uniform in 1 .. 2x the average, three rounds against one: 193 keys -2%,
-            // 386 -6%, 772 -11%; up to 106 keys one round is 2..9% ahead); uniform_lengths_
-            // (the caller's hint) keeps one.
-            ignore = seqlen_q_;
-            ignore = hdim_v_;
-            ignore = has_padded_seqlen_k;
-            const ck_tile::index_t rounds =
-                keys_per_batch_ > 128 && !uniform_lengths_ ? FmhaPipeline::kRounds : 1;
-            const ck_tile::index_t slots = NumCus() * FmhaPipeline::kBlockPerCu * rounds;
-            // (a multiple of the heads: workgroups w and w + 1 take the same batches' heads)
-            return dim3(nhead_ * ck_tile::min(batch_size_, ck_tile::max(slots / nhead_, 1)));
-        }
-        else if constexpr(kQTileCluster > 0)
+        static_assert(!kIsPersistent, "a persistent pipeline's grid is PersistentGridSize");
+        if constexpr(kQTileCluster > 0)
         {
             // whole clusters of query tiles (the tiles past seqlen_q return)
             return dim3(nhead_,
@@ -2392,7 +2446,7 @@ struct FmhaFwdKernel
                         batch_size_);
         }
         // has_padded_seqlen_k is determined by checking (seqlen_k_ptr != nullptr)
-        else if(has_padded_seqlen_k)
+        if(has_padded_seqlen_k)
         {
             // TODO: this may need tuning
             return dim3(nhead_,
@@ -2410,21 +2464,13 @@ struct FmhaFwdKernel
         }
     }
 
-    // Uniform sequence lengths allow locality-oriented XCD partitioning. Causal
-    // tiles within one sequence still have different amounts of work. Group mode
-    // has per-batch lengths, so whole-batch XCD segments could leave the XCDs
-    // unbalanced; qr_tdm_pingpong takes the partitioning when the caller vouches for
-    // about equal lengths (uniform_seqlens). There the round-robin would spread
-    // the m-tiles of a (batch, head) over the XCDs, and each XCD's L2 would fetch
-    // their K/V again (gfx1250, 2 heads x 1152 batches of 128 queries over ~772
-    // keys, d64 on 64-row tiles: -19% with the partitioning). The caller decides,
-    // not the kernel: checking the lengths here (seqstart against the longest)
-    // cost every workgroup two scalar loads ahead of its tile index, +2% on such
-    // 15-60 us kernels.
+    // Uniform sequence lengths allow locality-oriented XCD partitioning. Causal tiles within one
+    // sequence still have different amounts of work. Group mode takes the partitioning on a
+    // kTakesGroupBatchKargs pipeline when the caller sets uniform_seqlens (see fmha_fwd_args).
     CK_TILE_DEVICE static bool HasUniformSequenceLengths([[maybe_unused]] const Kargs& kargs)
     {
         // (a broadcast Q block: every batch shares it)
-        if constexpr(kIsGroupMode && kHasPingPongGroupKargs)
+        if constexpr(kIsGroupMode && kTakesGroupBatchKargs)
             return kargs.broadcast_q ||
                    (kargs.uniform_seqlens && kargs.seqlen_q_ptr == nullptr &&
                     kargs.seqlen_k_ptr == nullptr && kargs.cu_seqlen_q_ptr == nullptr &&
@@ -2454,7 +2500,7 @@ struct FmhaFwdKernel
         }
 
         // Several query tiles per workgroup: the batches' first tile groups (full ones) go
-        // first, the short and empty last groups after them, so the grid ends on short
+        // first, the short and empty last groups after, so the grid ends on short
         // workgroups (dispatch order: head fastest, then batch, then tile group).
         if constexpr(detail::is_q_tile_loop_v<FmhaPipeline>)
         {
@@ -2466,7 +2512,7 @@ struct FmhaFwdKernel
                     blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z);
                 const index_t rest = linear_id / num_head;
                 // (a head a team: grid x is the workgroups of a query tile's heads, kTeams heads
-                // each, and a wave's head its team's of them; a team past the heads runs its
+                // each, and a wave's head its team's; a team past the heads runs its
                 // workgroup's first head again, and the norms leave it out: RowNormArgs)
                 const index_t i_nhead = [&]() -> index_t {
                     if constexpr(detail::is_head_teams_v<FmhaPipeline>)
@@ -2547,21 +2593,19 @@ struct FmhaFwdKernel
                                      (kargs.window_size_left < 0 ||
                                       kargs.mask_type != GenericAttentionMaskEnum::MASK_GENERIC);
 
-        if constexpr(kEnableHeadMajor && kHasMask && !kIsGroupMode && !kHasDropout &&
-                     detail::uses_global_causal_order_v<FmhaPipeline>)
+        // The pipeline's own order (kUsesLongestFirstCausalOrder), ahead of the shared mapping
+        // below.
+        if constexpr(detail::uses_longest_first_causal_order_v<FmhaPipeline> && kEnableHeadMajor &&
+                     kHasMask && !kIsGroupMode && !kHasDropout)
         {
 #if defined(__gfx1250__)
-            // qr_tdm_pingpong at 16 bits: qr_tdm_sched's XCD grouping (whole (batch, head)
-            // rows within an XCD, MapFmhaFwdXcdCausalWorkgroup) under its admission, at any
-            // head dim (gfx1250 bf16, 2048 rows, 256..512 (batch, head) rows, causal and
-            // window 1024: d64 -1..-9%, d128 -2..-17%, d192 -7..-19%; shorter rows and
-            // windows of 128 keys 0..-2%). FP8 (not MX) takes it from 4 Q tiles on (fp8bf16,
-            // causal and window 512: 512..2048 rows 0..-5%; 256 rows were 1..5% slower).
-            if constexpr(kPipelineName == "qr_tdm_pingpong" &&
-                         QScaleEnum != BlockAttentionQuantScaleEnum::MX)
+            // qr_tdm_sched's XCD grouping (whole (batch, head) rows within an XCD,
+            // MapFmhaFwdXcdCausalWorkgroup) under its admission, at any head dim, from the
+            // pipeline's kXcdCausalMinQTiles Q tiles on (0: never).
+            constexpr index_t kMinQTiles = FmhaPipeline::kXcdCausalMinQTiles;
+            if constexpr(kMinQTiles > 0)
             {
-                using XcdConfig              = FmhaFwdXcdCausalConfig;
-                constexpr index_t kMinQTiles = sizeof(QDataType) == 2 ? 2 : 4;
+                using XcdConfig = FmhaFwdXcdCausalConfig;
                 if(CK_TILE_XCD_REMAP_NUM_XCDS == XcdConfig::kCount && features.uniform_lengths &&
                    kargs.seqlen_q == kargs.seqlen_k && kargs.window_size_right == 0 &&
                    grid.num_v_tiles == 1 && kargs.nhead_ratio_qk == 1 &&
@@ -2574,44 +2618,20 @@ struct FmhaFwdKernel
                 }
             }
 #endif
-            // Square causal: visit the longest tiles across all batches and heads first.
-            if(features.is_bhsd && features.square_causal && grid.num_v_tiles == 1)
+            // The longest tiles of all batches and heads first, under any left window,
+            // generic masks too (a tile's keys grow with its rows up to the window).
+            if(features.is_bhsd && kargs.seqlen_q == kargs.seqlen_k &&
+               kargs.window_size_right == 0 && grid.num_v_tiles == 1)
             {
-                const index_t num_bh    = grid.num_heads * grid.num_batches;
-                const index_t linear_id = FmhaFwdLinearWorkgroupId(grid, block);
-                const index_t rank      = linear_id / num_bh;
-                const index_t bh        = linear_id - rank * num_bh;
-                const index_t i_batch   = bh / grid.num_heads;
-                // The divisions are lowered to VALU; keep the indices in SGPRs.
-                return ck_tile::make_tuple(amd_wave_read_first_lane(grid.num_qv_tiles - 1 - rank),
-                                           index_t{0},
-                                           amd_wave_read_first_lane(bh - i_batch * grid.num_heads),
-                                           amd_wave_read_first_lane(i_batch));
-            }
-            // qr_tdm_pingpong: the same order under any left window, generic masks too (a
-            // tile's keys grow with its rows up to the window).
-            if constexpr(kPipelineName == "qr_tdm_pingpong")
-            {
-                if(features.is_bhsd && kargs.seqlen_q == kargs.seqlen_k &&
-                   kargs.window_size_right == 0 && grid.num_v_tiles == 1)
-                {
-                    const index_t num_bh    = grid.num_heads * grid.num_batches;
-                    const index_t linear_id = FmhaFwdLinearWorkgroupId(grid, block);
-                    const index_t rank      = linear_id / num_bh;
-                    const index_t bh        = linear_id - rank * num_bh;
-                    const index_t i_batch   = bh / grid.num_heads;
-                    return ck_tile::make_tuple(
-                        amd_wave_read_first_lane(grid.num_qv_tiles - 1 - rank),
-                        index_t{0},
-                        amd_wave_read_first_lane(bh - i_batch * grid.num_heads),
-                        amd_wave_read_first_lane(i_batch));
-                }
+                const auto tile =
+                    FmhaFwdBroadcastTileIndex(MapFmhaFwdGlobalCausalWorkgroup(grid, block));
+                return ck_tile::make_tuple(tile.q_tile, tile.v_tile, tile.head, tile.batch);
             }
         }
-
-        // A cluster is kHeadCluster heads along grid x of one (batch, query tile). The global
-        // causal order above keeps the heads fastest, so its clusters are the heads of one KV
-        // head too; the other orders do not: the grid's own order (GridSize).
+        // A cluster is kHeadCluster heads along grid x of one (batch, query tile). The
+        // longest-first order above keeps the heads innermost, so its clusters are the
+        // heads of one KV head too; the other orders do not: the grid's own order
+        // (GridSize).
         if constexpr(kHeadCluster > 1)
         {
             const index_t i_y = amd_wave_read_first_lane(static_cast<index_t>(blockIdx.y));
@@ -2621,6 +2641,9 @@ struct FmhaFwdKernel
                                        amd_wave_read_first_lane(static_cast<index_t>(blockIdx.x)),
                                        has_padded_seqlen_k ? i_y : i_z);
         }
+
+        constexpr bool kEnableGlobalCausal = kHasMask && !kIsGroupMode && !kHasDropout &&
+                                             detail::uses_global_causal_order_v<FmhaPipeline>;
 
 #if defined(CK_TILE_FMHA_PAIRED_XCC_ORDER) && CK_TILE_FMHA_PAIRED_XCC_ORDER && defined(__gfx1250__)
         constexpr bool kEnablePaired = kHasMask && !kIsGroupMode && kIsTdmSchedD128 &&
@@ -2638,12 +2661,28 @@ struct FmhaFwdKernel
 #else
         constexpr bool kEnableXcdCausal = false;
 #endif
-        const auto tile = MapFmhaFwdWorkgroup<kHasMask,
-                                              kEnableHeadMajor,
-                                              kEnableBatchCausal,
-                                              kEnablePaired,
-                                              kEnableXcdCausal>(
-            features, grid, block, CK_TILE_XCD_REMAP_NUM_XCDS, kargs.nhead_ratio_qk);
+        index_t seqlen_k           = 0;
+        index_t kv_bytes_per_token = 0;
+        if constexpr(kEnableGlobalCausal && !kMergeNumHeadGroupsSeqLenQ)
+        {
+            seqlen_k           = kargs.seqlen_k;
+            kv_bytes_per_token = kargs.hdim_q * static_cast<index_t>(sizeof(KDataType)) +
+                                 kargs.hdim_v * static_cast<index_t>(sizeof(VDataType));
+        }
+        const auto tile =
+            MapFmhaFwdWorkgroup<kHasMask,
+                                kEnableHeadMajor,
+                                kEnableBatchCausal,
+                                kEnablePaired,
+                                kEnableXcdCausal,
+                                kEnableGlobalCausal,
+                                kMergeNumHeadGroupsSeqLenQ>(features,
+                                                            grid,
+                                                            block,
+                                                            CK_TILE_XCD_REMAP_NUM_XCDS,
+                                                            kargs.nhead_ratio_qk,
+                                                            seqlen_k,
+                                                            kv_bytes_per_token);
         return ck_tile::make_tuple(tile.q_tile, tile.v_tile, tile.head, tile.batch);
     }
 
@@ -2734,7 +2773,7 @@ struct FmhaFwdKernel
     }
     // GDPA with its arguments at run time (kHasGdpaKargs) is two kernels of one code:
     // this one, compiled for the default call alone (the tanh GELU, no mask, no scale past the
-    // activation, the batches' rows as they are, and with the fused norms a head a team of
+    // activation, the batches' rows unmapped, and with the fused norms a head a team of
     // one workgroup), and FmhaFwdRunTimeKernel for any other call, which reads its arguments
     // at run time. The caller launches the one a call is for (IsDefaultCall), so the default call
     // shares no register with the others.
@@ -2762,7 +2801,9 @@ struct FmhaFwdKernel
         if constexpr(kHasGdpaKargs)
             return kargs.head_activation_ptr == nullptr && kargs.kv_batch_ptr == nullptr &&
                    kargs.seqstart_o_ptr == nullptr && !kargs.seqstart_pairs && !kargs.broadcast_q &&
-                   DefaultHeads(kargs.num_head_q) && !HasQEncodings(kargs) &&
+                   kargs.attn_mask_ptr == nullptr && kargs.context_len_ptr == nullptr &&
+                   kargs.context_len < 0 && DefaultHeads(kargs.num_head_q) &&
+                   !HasQEncodings(kargs) &&
                    FmhaPipeline::DefaultCall(kargs.activation,
                                              kargs.out_scale,
                                              kargs.window_size_left,
@@ -2783,111 +2824,160 @@ struct FmhaFwdKernel
                 return false;
         }();
         // K and V without the near-cache allocation (see kKVCoherence): an item reads its K and
-        // V once, nothing reuses them (gfx1250, 99..386 keys a batch -3..6%)
+        // V once, nothing reuses the rows
 #if defined(__gfx125__)
         constexpr auto kPersistentKVCoherence = amd_buffer_coherence_enum::NT_HT;
 #else
         constexpr auto kPersistentKVCoherence = kKVCoherence;
 #endif
-        if constexpr(detail::is_persistent_v<FmhaPipeline>)
+        if constexpr(kIsPersistent)
         {
             static_assert(kIsGroupMode && kUsesTdmAffineDramPath &&
                               std::is_same_v<VLayout, ck_tile::tensor_layout::gemm::RowMajor>,
                           "the persistent pipeline: group mode, row-major V");
             alignas(256) __shared__ char smem[GetSmemSize()];
-            // Workgroup w takes head w % num_head of a run of consecutive batches, the
-            // w / num_head-th (GridSize: a workgroup a slot or kRounds, the runs equal). The
-            // workgroups of a run's heads start together and walk its batches in step, so the
-            // K and V rows they read (a key's heads side by side) come from HBM once, where a
-            // workgroup taking a batch's heads one after another read each row twice (d64, two
-            // heads: 25% longer trips at 930 keys). The hardware hands the workgroups out as
-            // others finish, which balances jagged batches.
+            // Workgroup w takes head w % num_head of a run of consecutive batches, the w /
+            // num_head-th (PersistentGridSize: a workgroup a slot or kRounds, the runs equal). The
+            // workgroups of a run's heads start together and walk its batches in step, so the K and
+            // V rows the workgroups read (a key's heads side by side) come from HBM once, where a
+            // workgroup taking a batch's heads one after another would read each row twice. The
+            // hardware hands the workgroups out as others finish, which balances jagged batches.
             const index_t num_head = kargs.num_head_q;
             const index_t num_runs = static_cast<index_t>(gridDim.x) / num_head;
             const index_t run      = static_cast<index_t>(blockIdx.x) / num_head;
             const index_t i_nhead  = static_cast<index_t>(blockIdx.x) - run * num_head;
-            // the batches split evenly over the runs, the first num_batch % num_runs of them
-            // one more (a rounded-up share a run left the last runs without batches: 1152
-            // batches over 512 runs, a quarter of the slots idle)
+            // the batches split evenly over the runs, the first num_batch % num_runs runs
+            // one more
             const index_t per_run   = kargs.num_batch / num_runs;
             const index_t more_runs = kargs.num_batch - per_run * num_runs;
             const index_t run_begin = run * per_run + min(run, more_runs);
             const index_t run_end   = run_begin + per_run + (run < more_runs ? 1 : 0);
-            // A part of the run, up to a wave's lanes less one of batches: lane l holds the
-            // query and key starts of batch part + l (and the last lane the end of the part's
-            // last batch), loaded at once. Loaded in the loop, past the items' stores, they would
-            // be vector loads (the compiler cannot tell the stores leave them alone), one a
+            // What an item's views take of the arguments, the workgroup's head folded into the
+            // pointers.
+            struct ItemArgs
+            {
+                const QDataType* q_ptr;
+                const KDataType* k_ptr;
+                const VDataType* v_ptr;
+                ODataType* o_ptr;
+                LSEDataType* lse_ptr;
+                index_t stride_q;
+                index_t stride_k;
+                index_t stride_v;
+                index_t stride_o;
+                index_t hdim_q;
+                index_t hdim_v;
+            };
+            const index_t i_nhead_k = i_nhead / kargs.nhead_ratio_qk;
+            const ItemArgs head_args{
+                reinterpret_cast<const QDataType*>(kargs.q_ptr) +
+                    static_cast<long_index_t>(i_nhead) * kargs.nhead_stride_q,
+                reinterpret_cast<const KDataType*>(kargs.k_ptr) +
+                    static_cast<long_index_t>(i_nhead_k) * kargs.nhead_stride_k,
+                reinterpret_cast<const VDataType*>(kargs.v_ptr) +
+                    static_cast<long_index_t>(i_nhead_k) * kargs.nhead_stride_v,
+                reinterpret_cast<ODataType*>(kargs.o_ptr) +
+                    static_cast<long_index_t>(i_nhead) * kargs.nhead_stride_o,
+                [&]() -> LSEDataType* {
+                    if constexpr(kStoreLSE)
+                        return reinterpret_cast<LSEDataType*>(kargs.lse_ptr) +
+                               static_cast<long_index_t>(i_nhead) * kargs.nhead_stride_lse;
+                    else
+                        return nullptr;
+                }(),
+                kargs.stride_q,
+                kargs.stride_k,
+                kargs.stride_v,
+                kargs.stride_o,
+                kargs.hdim_q,
+                kargs.hdim_v};
+            constexpr index_t kArgWords = sizeof(ItemArgs) / sizeof(uint32_t);
+            static_assert(kArgWords * sizeof(uint32_t) == sizeof(ItemArgs) && kArgWords % 2 == 0);
+            // A part of the run, up to kPart batches: lane l of lane_q / lane_k holds the query
+            // / key start of batch part + l (and lane num_local the end of the part's last
+            // batch), loaded at once. Loaded in the loop, past the items' stores, the lengths would
+            // be vector loads (the compiler cannot tell the stores leave the lengths alone), one a
             // transfer to wait for.
-            constexpr index_t kPart = get_warp_size() - 1;
-            const index_t lane      = static_cast<index_t>(get_lane_id());
-            index_t part            = run_begin;
+            // The lanes from kArgLane on hold ItemArgs, a dword a lane (the even dwords in
+            // lane_q, the odd ones in lane_k): the items' main loops leave too few SGPRs to
+            // hold the arguments.
+            constexpr index_t kArgLane = get_warp_size() - kArgWords / 2;
+            constexpr index_t kPart    = kArgLane - 1;
+            static_assert(kPart > 0);
+            const index_t lane = static_cast<index_t>(get_lane_id());
+            index_t part       = run_begin;
             index_t lane_q = 0, lane_k = 0;
-            // An item's views read the arguments again from the kernel's argument segment (its
-            // one argument), the pointer opaque to the compiler: kargs held in SGPRs across the
-            // items' main loops took 55 of them to spill there.
+            {
+                uint32_t words[kArgWords];
+                __builtin_memcpy(words, &head_args, sizeof(ItemArgs));
+                static_for<0, kArgWords / 2, 1>{}([&](auto i) {
+                    if(lane == kArgLane + i)
+                    {
+                        lane_q = static_cast<index_t>(words[2 * i]);
+                        lane_k = static_cast<index_t>(words[2 * i + 1]);
+                    }
+                });
+            }
             const auto item_views = [&](index_t j) {
-                using ConstantKargs = const __attribute__((address_space(4))) Kargs;
-                ConstantKargs* kp =
-                    __builtin_bit_cast(ConstantKargs*, __builtin_amdgcn_kernarg_segment_ptr());
-                asm volatile("" : "+s"(kp));
-                const Kargs ka = *kp;
-
-                const index_t q_start   = __builtin_amdgcn_readlane(lane_q, j);
-                const index_t k_start   = __builtin_amdgcn_readlane(lane_k, j);
-                const index_t seqlen_q  = __builtin_amdgcn_readlane(lane_q, j + 1) - q_start;
-                const index_t seqlen_k  = __builtin_amdgcn_readlane(lane_k, j + 1) - k_start;
-                const index_t i_nhead_k = i_nhead / ka.nhead_ratio_qk;
-                const QDataType* q_ptr  = reinterpret_cast<const QDataType*>(ka.q_ptr) +
-                                         static_cast<long_index_t>(i_nhead) * ka.nhead_stride_q +
-                                         static_cast<long_index_t>(q_start) * ka.stride_q;
-                const KDataType* k_ptr = reinterpret_cast<const KDataType*>(ka.k_ptr) +
-                                         static_cast<long_index_t>(i_nhead_k) * ka.nhead_stride_k +
-                                         static_cast<long_index_t>(k_start) * ka.stride_k;
-                const VDataType* v_ptr = reinterpret_cast<const VDataType*>(ka.v_ptr) +
-                                         static_cast<long_index_t>(i_nhead_k) * ka.nhead_stride_v +
-                                         static_cast<long_index_t>(k_start) * ka.stride_v;
-                ODataType* o_ptr = reinterpret_cast<ODataType*>(ka.o_ptr) +
-                                   static_cast<long_index_t>(i_nhead) * ka.nhead_stride_o +
-                                   static_cast<long_index_t>(q_start) * ka.stride_o;
+                ItemArgs ia;
+                {
+                    uint32_t words[kArgWords];
+                    static_for<0, kArgWords / 2, 1>{}([&](auto i) {
+                        words[2 * i] =
+                            static_cast<uint32_t>(__builtin_amdgcn_readlane(lane_q, kArgLane + i));
+                        words[2 * i + 1] =
+                            static_cast<uint32_t>(__builtin_amdgcn_readlane(lane_k, kArgLane + i));
+                    });
+                    __builtin_memcpy(&ia, words, sizeof(ItemArgs));
+                }
+                const index_t q_start  = __builtin_amdgcn_readlane(lane_q, j);
+                const index_t k_start  = __builtin_amdgcn_readlane(lane_k, j);
+                const index_t seqlen_q = __builtin_amdgcn_readlane(lane_q, j + 1) - q_start;
+                const index_t seqlen_k = __builtin_amdgcn_readlane(lane_k, j + 1) - k_start;
+                const QDataType* q_ptr =
+                    ia.q_ptr + static_cast<long_index_t>(q_start) * ia.stride_q;
+                const KDataType* k_ptr =
+                    ia.k_ptr + static_cast<long_index_t>(k_start) * ia.stride_k;
+                const VDataType* v_ptr =
+                    ia.v_ptr + static_cast<long_index_t>(k_start) * ia.stride_v;
+                ODataType* o_ptr = ia.o_ptr + static_cast<long_index_t>(q_start) * ia.stride_o;
 
                 const auto q_dram = make_naive_tensor_view<address_space_enum::global,
                                                            memory_operation_enum::set,
                                                            amd_buffer_coherence_enum::SYSTEM_NT1>(
                     q_ptr,
-                    make_tuple(seqlen_q, ka.hdim_q),
-                    make_tuple(ka.stride_q, 1),
+                    make_tuple(seqlen_q, ia.hdim_q),
+                    make_tuple(ia.stride_q, 1),
                     number<FmhaPipeline::kAlignmentQ>{},
                     number<1>{});
                 const auto k_dram = make_naive_tensor_view<address_space_enum::global,
                                                            memory_operation_enum::set,
                                                            kPersistentKVCoherence>(
                     k_ptr,
-                    make_tuple(seqlen_k, ka.hdim_q),
-                    make_tuple(ka.stride_k, 1),
+                    make_tuple(seqlen_k, ia.hdim_q),
+                    make_tuple(ia.stride_k, 1),
                     number<FmhaPipeline::kAlignmentK>{},
                     number<1>{});
                 const auto v_dram = make_naive_tensor_view<address_space_enum::global,
                                                            memory_operation_enum::set,
                                                            kPersistentKVCoherence>(
                     v_ptr,
-                    make_tuple(seqlen_k, ka.hdim_v),
-                    make_tuple(ka.stride_v, 1),
+                    make_tuple(seqlen_k, ia.hdim_v),
+                    make_tuple(ia.stride_v, 1),
                     number<FmhaPipeline::kAlignmentV>{},
                     number<1>{});
                 const auto o_dram = make_naive_tensor_view<address_space_enum::global>(
                     o_ptr,
-                    make_tuple(seqlen_q, ka.hdim_v),
-                    make_tuple(ka.stride_o, 1),
+                    make_tuple(seqlen_q, ia.hdim_v),
+                    make_tuple(ia.stride_o, 1),
                     number<FmhaPipeline::kAlignmentOacc>{},
                     number<1>{});
                 auto lse_window = [&]() {
                     constexpr auto lse_lengths = make_tuple(number<FmhaPipeline::kM0>{});
                     if constexpr(kStoreLSE)
                     {
-                        LSEDataType* lse_ptr =
-                            reinterpret_cast<LSEDataType*>(ka.lse_ptr) +
-                            static_cast<long_index_t>(i_nhead) * ka.nhead_stride_lse + q_start;
-                        const auto lse_dram = pad_tensor_view(
+                        LSEDataType* lse_ptr = ia.lse_ptr + q_start;
+                        const auto lse_dram  = pad_tensor_view(
                             make_naive_tensor_view<address_space_enum::global>(lse_ptr,
                                                                                make_tuple(seqlen_q),
                                                                                make_tuple(1),
@@ -2951,7 +3041,7 @@ struct FmhaFwdKernel
                              [[maybe_unused]] index_t run_last     = 0,
                              [[maybe_unused]] index_t* run_next    = nullptr) const
     {
-        if constexpr(detail::is_persistent_v<FmhaPipeline>)
+        if constexpr(kIsPersistent)
         {
             run_persistent_(kargs);
             return;
@@ -3373,61 +3463,10 @@ struct FmhaFwdKernel
                 }
             }();
 
-            auto dropout = [&, i_nhead_ = i_nhead, i_batch_ = i_batch]() {
-                if constexpr(kHasDropout)
-                {
-                    const auto num_head_q_total =
-                        (kargs.num_head_q_total > 0 ? kargs.num_head_q_total : kargs.num_head_q);
-                    const auto i_head_global = kargs.head_start + i_nhead_;
-                    return BlockDropout{i_batch_,
-                                        i_head_global,
-                                        num_head_q_total,
-                                        kargs.is_drop_seed_offset_from_host ? kargs.drop_seed.val
-                                                                            : *kargs.drop_seed.ptr,
-                                        kargs.is_drop_seed_offset_from_host
-                                            ? kargs.drop_offset.val
-                                            : *kargs.drop_offset.ptr,
-                                        kargs.rp_undrop,
-                                        kargs.p_undrop_in_uint8_t,
-                                        kargs.is_store_randval};
-                }
-                else
-                {
-                    return NullBlockDropout{};
-                };
-            }();
-
-            auto randval_dram_window = [&, i_nhead_ = i_nhead]() {
-                constexpr auto randval_dram_window_lengths =
-                    make_tuple(number<FmhaPipeline::kM0>{}, number<FmhaPipeline::kN0>{});
-                if constexpr(kHasDropout)
-                {
-                    RandValOutputDataType* rand_val_ptr =
-                        reinterpret_cast<RandValOutputDataType*>(kargs.rand_val_ptr) +
-                        static_cast<long_index_t>(i_nhead_) * kargs.nhead_stride_randval +
-                        batch_offset_randval;
-
-                    const auto randval_dram = [&]() {
-                        const auto randval_dram_naive =
-                            make_naive_tensor_view<address_space_enum::global>(
-                                rand_val_ptr,
-                                make_tuple(kargs.seqlen_q, kargs.seqlen_k),
-                                make_tuple(kargs.stride_randval, 1),
-                                number<FmhaPipeline::kAlignmentRandVal>{},
-                                number<1>{});
-
-                        return pad_tensor_view(randval_dram_naive,
-                                               randval_dram_window_lengths,
-                                               sequence<kPadSeqLenQ, kPadSeqLenK>{});
-                    }();
-
-                    return make_tile_window(randval_dram, randval_dram_window_lengths, {i_m0, 0});
-                }
-                else
-                {
-                    return make_null_tile_window(randval_dram_window_lengths);
-                }
-            }();
+            auto dropout = MakeBlockDropout(kargs, i_batch, i_nhead);
+            auto randval_dram_window =
+                MakeRandValDramWindow<FmhaPipeline::kAlignmentRandVal, kPadSeqLenQ, kPadSeqLenK>(
+                    kargs, i_nhead, batch_offset_randval, i_m0);
 
             FmhaMask mask = [&]() {
                 if constexpr(kHasMask)
@@ -3818,22 +3857,13 @@ struct FmhaFwdKernel
             constexpr bool kPrefillLdsPath = PrefillCase || kPipelineName == "qr_tdm_fp8_sched" ||
                                              kPipelineName == "qr_tdm_sched";
             // divide problem
-            const auto [i_tile_m, i_tile_n, i_nhead_split, i_batch_grid] = GetTileIndex(kargs);
+            const auto [i_tile_m, i_tile_n, i_nhead, i_batch_grid] = GetTileIndex(kargs);
             // (a run of batches: the grid's batch is the run)
-            const index_t i_batch = [&]() -> index_t {
-                if constexpr(kBatchRun)
-                    return run_batch;
-                else
-                    return i_batch_grid;
-            }();
+            const index_t i_batch = kBatchRun ? run_batch : i_batch_grid;
             // (the batch whose keys this one takes)
             [[maybe_unused]] index_t key_batch = i_batch;
-            // Split-KV: the head index runs nhead * num_splits, split fastest.
-            const index_t num_splits = NumSplits(kargs);
-            const index_t i_split    = kSplitKV ? i_nhead_split % num_splits : 0;
-            const index_t i_nhead    = kSplitKV ? i_nhead_split / num_splits : i_nhead_split;
-            const index_t i_m0       = i_tile_m * kGridM0;
-            const index_t i_n1       = i_tile_n * FmhaPipeline::kN1;
+            const index_t i_m0                 = i_tile_m * kGridM0;
+            const index_t i_n1                 = i_tile_n * FmhaPipeline::kN1;
 
             long_index_t batch_offset_q    = 0;
             long_index_t batch_offset_k    = 0; // unused for paged-kvcache
@@ -3845,9 +3875,9 @@ struct FmhaFwdKernel
             [[maybe_unused]] long_index_t row_base = 0;
             // (the batch's first row among Q's rows: the GDPA Q encodings' buckets)
             [[maybe_unused]] long_index_t q_row_base = 0;
-            // (the batch's queries before max_seqlen_q cuts them: GDPA's mask, RowNormArgs)
+            // (the batch's queries, uncut by max_seqlen_q: GDPA's mask, RowNormArgs)
             [[maybe_unused]] index_t window_seqlen_q = 0;
-            // (qr_tdm_pingpong's dropout)
+            // (the randval window of a kTakesQuantScaleArgs pipeline)
             [[maybe_unused]] long_index_t batch_offset_randval = 0;
             // index_t kv_l2p_offset =
             //     0; // logical-to-physical offset of seqlen_k coordinate. only used for
@@ -3881,10 +3911,10 @@ struct FmhaFwdKernel
                     key_start       = kargs.seqstart_k_ptr[k_batch * step];
                     mapped_seqlen_q = kargs.seqstart_q_ptr[q_batch * step + 1] - query_start;
                     mapped_seqlen_k = kargs.seqstart_k_ptr[k_batch * step + 1] - key_start;
-                    // A run of batches: the ones after this on the same keys join it, their
-                    // queries one batch's (rows a workgroup takes at once; none of them longer
-                    // than max_seqlen_q). Not with a mask (a batch's windows are its own), an
-                    // O placement, (start, end) pairs or a broadcast Q.
+                    // A run of batches: the batches after this one on the same keys join it,
+                    // the queries of the run one batch's (rows a workgroup takes at once; no
+                    // batch longer than max_seqlen_q). Not with a mask (a batch's windows are
+                    // its own), an O placement, (start, end) pairs or a broadcast Q.
                     [[maybe_unused]] bool merged = false;
                     if constexpr(kBatchRun)
                     {
@@ -3951,7 +3981,7 @@ struct FmhaFwdKernel
                 // LSE layout is [nhead, total_seqlen] following the physical layout for Q/O
                 batch_offset_lse = query_start;
                 batch_offset_o   = out_start * kargs.stride_o;
-                if constexpr(kHasDropout && kPipelineName == "qr_tdm_pingpong")
+                if constexpr(kHasDropout && kTakesQuantScaleArgs)
                     batch_offset_randval = query_start * kargs.stride_randval;
 
                 // get real # queries & # keys under group mode (a broadcast Q block keeps
@@ -4027,7 +4057,7 @@ struct FmhaFwdKernel
                     batch_offset_bias =
                         static_cast<long_index_t>(i_batch) * kargs.batch_stride_bias;
                 }
-                if constexpr(kHasDropout && kPipelineName == "qr_tdm_pingpong")
+                if constexpr(kHasDropout && kTakesQuantScaleArgs)
                     batch_offset_randval =
                         static_cast<long_index_t>(i_batch) * kargs.batch_stride_randval;
 
@@ -4077,16 +4107,9 @@ struct FmhaFwdKernel
                 (static_cast<long_index_t>(i_nhead_k) * kargs.nhead_stride_v + batch_offset_v) /
                     numeric_traits<VDataType>::PackedSize;
 
-            long_index_t split_offset_o   = 0;
-            long_index_t split_offset_lse = 0;
-            if constexpr(kSplitKV)
-            {
-                split_offset_o   = static_cast<long_index_t>(i_split) * kargs.split_stride_o;
-                split_offset_lse = static_cast<long_index_t>(i_split) * kargs.split_stride_lse;
-            }
             ODataType* o_ptr = reinterpret_cast<ODataType*>(kargs.o_ptr) +
                                static_cast<long_index_t>(i_nhead_q) * kargs.nhead_stride_o +
-                               batch_offset_o + split_offset_o;
+                               batch_offset_o;
 
             // Q/K/V DRAM and DRAM window
             const auto q_dram = [&] {
@@ -4396,142 +4419,127 @@ struct FmhaFwdKernel
                 }
             }();
 
-            const auto make_v_dram = [&](const VDataType* data, auto length) {
-                // column-major V, [hdim_v][seqlen_k]: qr_tdm_pingpong stages it as it is
-                if constexpr(kPipelineName == "qr_tdm_pingpong" &&
-                             std::is_same_v<VLayout, ck_tile::tensor_layout::gemm::ColumnMajor>)
+            const auto make_v_dram = [&](const VDataType* data, index_t length) {
+                const auto v_dram_naive = make_naive_tensor_view<address_space_enum::global,
+                                                                 memory_operation_enum::set,
+                                                                 kKVCoherence>(
+                    data, // will update this pointer if using paged-kvcache
+                    make_tuple(length, kargs.hdim_v),
+                    make_tuple(kargs.stride_v, 1),
+                    number<FmhaPipeline::kAlignmentV>{},
+                    number<1>{});
+
+                // TODO: Add kVHeadDim
+                constexpr index_t XorGroupSize =
+                    FmhaPipeline::Problem::BlockFmhaShape::Gemm1WarpTile::at(number<0>{});
+
+                const auto v_dram_pad = pad_tensor_view(
+                    v_dram_naive,
+                    make_tuple(number<FmhaPipeline::kK1>{}, number<FmhaPipeline::kN1>{}),
+                    sequence<kPadSeqLenK, false>{});
+
+                // TDM needs affine DRAM strides and the logical sequence bounds;
+                // software padding would make invalid V rows readable by DMA.
+                // LDS padding is configured separately by the pipeline policy.
+                if constexpr(kUsesTdmAffineDramPath)
                 {
-                    return make_naive_tensor_view<address_space_enum::global,
-                                                  memory_operation_enum::set,
-                                                  kKVCoherence>(data,
-                                                                make_tuple(kargs.hdim_v, length),
-                                                                make_tuple(kargs.stride_v, 1),
-                                                                number<FmhaPipeline::kAlignmentV>{},
-                                                                number<1>{});
+                    return v_dram_naive;
                 }
                 else
                 {
-                    const auto v_dram_naive = make_naive_tensor_view<address_space_enum::global,
-                                                                     memory_operation_enum::set,
-                                                                     kKVCoherence>(
-                        data, // will update this pointer if using paged-kvcache
-                        make_tuple(length, kargs.hdim_v),
-                        make_tuple(kargs.stride_v, 1),
-                        number<FmhaPipeline::kAlignmentV>{},
-                        number<1>{});
+#if CK_TILE_FMHA_HANDLE_XOR_LENGTH_FOLD
+                    constexpr index_t LDSLayerSize =
+                        256 * numeric_traits<VDataType>::PackedSize / sizeof(VDataType);
+                    constexpr index_t XorLengthFold = LDSLayerSize / (FmhaPipeline::kQKHeaddim);
 
-                    // TODO: Add kVHeadDim
-                    constexpr index_t XorGroupSize =
-                        FmhaPipeline::Problem::BlockFmhaShape::Gemm1WarpTile::at(number<0>{});
-
-                    const auto v_dram_pad = pad_tensor_view(
-                        v_dram_naive,
-                        make_tuple(number<FmhaPipeline::kK1>{}, number<FmhaPipeline::kN1>{}),
-                        sequence<kPadSeqLenK, false>{});
-
-                    // TDM needs affine DRAM strides and the logical sequence bounds;
-                    // software padding would make invalid V rows readable by DMA.
-                    // LDS padding is configured separately by the pipeline policy.
-                    if constexpr(kUsesTdmAffineDramPath)
+                    if constexpr(XorLengthFold > 1)
                     {
-                        return v_dram_naive;
+                        const auto v_dram_unmerged = transform_tensor_view(
+                            v_dram_pad,
+                            make_tuple(
+                                make_unmerge_transform(
+                                    make_tuple(length / XorLengthFold, XorLengthFold)),
+                                make_pass_through_transform(number<FmhaPipeline::kQKHeaddim>{})),
+                            make_tuple(sequence<0>{}, sequence<1>{}),
+                            make_tuple(sequence<0, 1>{}, sequence<2>{}));
+
+                        const auto v_dram_merged = transform_tensor_view(
+                            v_dram_unmerged,
+                            make_tuple(make_pass_through_transform(length / XorLengthFold),
+                                       make_merge_transform_v3_division_mod(make_tuple(
+                                           XorLengthFold, number<FmhaPipeline::kQKHeaddim>{}))),
+                            make_tuple(sequence<0>{}, sequence<1, 2>{}),
+                            make_tuple(sequence<0>{}, sequence<1>{}));
+
+                        const auto v_dram_unmerged_xor = transform_tensor_view(
+                            v_dram_merged,
+                            make_tuple(make_pass_through_transform(length / XorLengthFold),
+                                       make_unmerge_transform(
+                                           make_tuple(number<LDSLayerSize / XorGroupSize>{},
+                                                      number<XorGroupSize>{}))),
+                            make_tuple(sequence<0>{}, sequence<1>{}),
+                            make_tuple(sequence<0>{}, sequence<1, 2>{}));
+
+                        const auto v_dram_permuted = transform_tensor_view(
+                            v_dram_unmerged_xor,
+                            make_tuple(
+                                make_xor_transform(make_tuple(
+                                    length / XorLengthFold, number<LDSLayerSize / XorGroupSize>{})),
+                                make_pass_through_transform(number<XorGroupSize>{})),
+                            make_tuple(sequence<0, 1>{}, sequence<2>{}),
+                            make_tuple(sequence<0, 1>{}, sequence<2>{}));
+
+                        const auto v_dram_tmp = transform_tensor_view(
+                            v_dram_permuted,
+                            make_tuple(make_pass_through_transform(length / XorLengthFold),
+                                       make_unmerge_transform(make_tuple(
+                                           number<XorLengthFold>{},
+                                           number<FmhaPipeline::kQKHeaddim / XorGroupSize>{})),
+                                       make_pass_through_transform(number<XorGroupSize>{})),
+                            make_tuple(sequence<0>{}, sequence<1>{}, sequence<2>{}),
+                            make_tuple(sequence<0>{}, sequence<1, 2>{}, sequence<3>{}));
+
+                        return transform_tensor_view(
+                            v_dram_tmp,
+                            make_tuple(make_merge_transform_v3_division_mod(make_tuple(
+                                           length / XorLengthFold, number<XorLengthFold>{})),
+                                       make_merge_transform_v3_division_mod(make_tuple(
+                                           number<FmhaPipeline::kQKHeaddim / XorGroupSize>{},
+                                           number<XorGroupSize>{}))),
+                            make_tuple(sequence<0, 1>{}, sequence<2, 3>{}),
+                            make_tuple(sequence<0>{}, sequence<1>{}));
                     }
                     else
-                    {
-#if CK_TILE_FMHA_HANDLE_XOR_LENGTH_FOLD
-                        constexpr index_t LDSLayerSize =
-                            256 * numeric_traits<VDataType>::PackedSize / sizeof(VDataType);
-                        constexpr index_t XorLengthFold = LDSLayerSize / (FmhaPipeline::kQKHeaddim);
-
-                        if constexpr(XorLengthFold > 1)
-                        {
-                            const auto v_dram_unmerged = transform_tensor_view(
-                                v_dram_pad,
-                                make_tuple(make_unmerge_transform(
-                                               make_tuple(length / XorLengthFold, XorLengthFold)),
-                                           make_pass_through_transform(
-                                               number<FmhaPipeline::kQKHeaddim>{})),
-                                make_tuple(sequence<0>{}, sequence<1>{}),
-                                make_tuple(sequence<0, 1>{}, sequence<2>{}));
-
-                            const auto v_dram_merged = transform_tensor_view(
-                                v_dram_unmerged,
-                                make_tuple(make_pass_through_transform(length / XorLengthFold),
-                                           make_merge_transform_v3_division_mod(make_tuple(
-                                               XorLengthFold, number<FmhaPipeline::kQKHeaddim>{}))),
-                                make_tuple(sequence<0>{}, sequence<1, 2>{}),
-                                make_tuple(sequence<0>{}, sequence<1>{}));
-
-                            const auto v_dram_unmerged_xor = transform_tensor_view(
-                                v_dram_merged,
-                                make_tuple(make_pass_through_transform(length / XorLengthFold),
-                                           make_unmerge_transform(
-                                               make_tuple(number<LDSLayerSize / XorGroupSize>{},
-                                                          number<XorGroupSize>{}))),
-                                make_tuple(sequence<0>{}, sequence<1>{}),
-                                make_tuple(sequence<0>{}, sequence<1, 2>{}));
-
-                            const auto v_dram_permuted = transform_tensor_view(
-                                v_dram_unmerged_xor,
-                                make_tuple(make_xor_transform(
-                                               make_tuple(length / XorLengthFold,
-                                                          number<LDSLayerSize / XorGroupSize>{})),
-                                           make_pass_through_transform(number<XorGroupSize>{})),
-                                make_tuple(sequence<0, 1>{}, sequence<2>{}),
-                                make_tuple(sequence<0, 1>{}, sequence<2>{}));
-
-                            const auto v_dram_tmp = transform_tensor_view(
-                                v_dram_permuted,
-                                make_tuple(make_pass_through_transform(length / XorLengthFold),
-                                           make_unmerge_transform(make_tuple(
-                                               number<XorLengthFold>{},
-                                               number<FmhaPipeline::kQKHeaddim / XorGroupSize>{})),
-                                           make_pass_through_transform(number<XorGroupSize>{})),
-                                make_tuple(sequence<0>{}, sequence<1>{}, sequence<2>{}),
-                                make_tuple(sequence<0>{}, sequence<1, 2>{}, sequence<3>{}));
-
-                            return transform_tensor_view(
-                                v_dram_tmp,
-                                make_tuple(make_merge_transform_v3_division_mod(make_tuple(
-                                               length / XorLengthFold, number<XorLengthFold>{})),
-                                           make_merge_transform_v3_division_mod(make_tuple(
-                                               number<FmhaPipeline::kQKHeaddim / XorGroupSize>{},
-                                               number<XorGroupSize>{}))),
-                                make_tuple(sequence<0, 1>{}, sequence<2, 3>{}),
-                                make_tuple(sequence<0>{}, sequence<1>{}));
-                        }
-                        else
 #endif // CK_TILE_FMHA_HANDLE_XOR_LENGTH_FOLD
-                        {
-                            const auto v_dram_unmerged = transform_tensor_view(
-                                v_dram_pad,
-                                make_tuple(make_pass_through_transform(length),
-                                           make_unmerge_transform(make_tuple(
-                                               number<FmhaPipeline::kQKHeaddim / XorGroupSize>{},
-                                               number<XorGroupSize>{}))),
-                                make_tuple(sequence<0>{}, sequence<1>{}),
-                                make_tuple(sequence<0>{}, sequence<1, 2>{}));
+                    {
+                        const auto v_dram_unmerged = transform_tensor_view(
+                            v_dram_pad,
+                            make_tuple(make_pass_through_transform(length),
+                                       make_unmerge_transform(make_tuple(
+                                           number<FmhaPipeline::kQKHeaddim / XorGroupSize>{},
+                                           number<XorGroupSize>{}))),
+                            make_tuple(sequence<0>{}, sequence<1>{}),
+                            make_tuple(sequence<0>{}, sequence<1, 2>{}));
 
-                            const auto v_dram_permuted = transform_tensor_view(
-                                v_dram_unmerged,
-                                make_tuple(
-                                    make_xor_transform(make_tuple(
-                                        length, number<FmhaPipeline::kQKHeaddim / XorGroupSize>{})),
-                                    make_pass_through_transform(number<XorGroupSize>{})),
-                                make_tuple(sequence<0, 1>{}, sequence<2>{}),
-                                make_tuple(sequence<0, 1>{}, sequence<2>{}));
+                        const auto v_dram_permuted = transform_tensor_view(
+                            v_dram_unmerged,
+                            make_tuple(
+                                make_xor_transform(make_tuple(
+                                    length, number<FmhaPipeline::kQKHeaddim / XorGroupSize>{})),
+                                make_pass_through_transform(number<XorGroupSize>{})),
+                            make_tuple(sequence<0, 1>{}, sequence<2>{}),
+                            make_tuple(sequence<0, 1>{}, sequence<2>{}));
 
-                            return transform_tensor_view(
-                                v_dram_permuted,
-                                make_tuple(make_pass_through_transform(length),
-                                           make_merge_transform_v3_division_mod(make_tuple(
-                                               number<FmhaPipeline::kQKHeaddim / XorGroupSize>{},
-                                               number<XorGroupSize>{}))),
-                                make_tuple(sequence<0>{}, sequence<1, 2>{}),
-                                make_tuple(sequence<0>{}, sequence<1>{}));
-                        }
-                    } // end else (affine-TDM dispatch above returns v_dram_naive early)
-                }
+                        return transform_tensor_view(
+                            v_dram_permuted,
+                            make_tuple(make_pass_through_transform(length),
+                                       make_merge_transform_v3_division_mod(make_tuple(
+                                           number<FmhaPipeline::kQKHeaddim / XorGroupSize>{},
+                                           number<XorGroupSize>{}))),
+                            make_tuple(sequence<0>{}, sequence<1, 2>{}),
+                            make_tuple(sequence<0>{}, sequence<1>{}));
+                    }
+                } // end else (affine-TDM dispatch above returns v_dram_naive early)
             };
 
             const auto v_dram = [&]() {
@@ -4603,7 +4611,7 @@ struct FmhaFwdKernel
                     LSEDataType* lse_ptr =
                         reinterpret_cast<LSEDataType*>(kargs.lse_ptr) +
                         static_cast<long_index_t>(i_nhead_) * kargs.nhead_stride_lse +
-                        batch_offset_lse + split_offset_lse;
+                        batch_offset_lse;
 
                     const auto lse_dram = [&] {
                         const auto lse_dram_naive = [&] {
@@ -4645,11 +4653,11 @@ struct FmhaFwdKernel
             }();
 
             FmhaMask mask = [&]() {
-                // qr_tdm_pingpong's merged rows under a mask are the heads' single queries
-                // (seqlen_q 1): the mask has that one query row, which the pipeline applies to
-                // every merged row (any window). Unmasked, the mask spans the merged rows.
-                constexpr bool kRowsAreHeads =
-                    kMergeNumHeadGroupsSeqLenQ && kPipelineName == "qr_tdm_pingpong";
+                // A kTakesMergedHeadRows pipeline's merged rows under a mask are the heads'
+                // single queries (seqlen_q 1): the mask has that one query row, which the
+                // pipeline applies to every merged row (any window). Unmasked, the mask spans
+                // the merged rows.
+                constexpr bool kRowsAreHeads = kMergeNumHeadGroupsSeqLenQ && kTakesMergedHeadRows;
                 if constexpr(kHasMask)
                     return ck_tile::make_generic_attention_mask_from_lr_window<FmhaMask>(
                         kargs.window_size_left,
@@ -4704,14 +4712,11 @@ struct FmhaFwdKernel
             // MX descales: E8M0 per 32 elements, consumed as WMMA scale operands.
             constexpr bool kMxTdmSched = kPipelineName == "qr_tdm_fp8_sched" &&
                                          QScaleEnum == BlockAttentionQuantScaleEnum::MX;
+            constexpr bool kMxQScale = QScaleEnum == BlockAttentionQuantScaleEnum::MX;
             [[maybe_unused]] long_index_t descale_offset_q = 0;
             [[maybe_unused]] long_index_t descale_offset_k = 0;
             [[maybe_unused]] long_index_t descale_offset_v = 0;
-            // MX descales: qr_tdm_fp8_sched's and qr_tdm_pingpong's
-            constexpr bool kMxScales =
-                kMxTdmSched || (kPipelineName == "qr_tdm_pingpong" &&
-                                QScaleEnum == BlockAttentionQuantScaleEnum::MX);
-            if constexpr(kPerHeadQScale || kBlockQScale || kMxScales)
+            if constexpr(kPerHeadQScale || kBlockQScale || kMxQScale)
             {
                 descale_offset_q =
                     static_cast<long_index_t>(i_nhead_q) * kargs.nhead_stride_q_descale;
@@ -4728,7 +4733,7 @@ struct FmhaFwdKernel
                     descale_offset_v +=
                         static_cast<long_index_t>(i_batch) * kargs.batch_stride_v_descale;
                 }
-                else if constexpr(kMxScales)
+                else if constexpr(kMxQScale)
                 {
                     // Group MX: Q/K scale rows follow the physical token starts, V its own.
                     descale_offset_q += static_cast<long_index_t>(kargs.seqstart_q_ptr[i_batch]) *
@@ -4747,8 +4752,8 @@ struct FmhaFwdKernel
 
             static_assert(
                 kTakesTdmDescales || QScaleEnum == BlockAttentionQuantScaleEnum::NO_SCALE,
-                "only qr_tdm, qr_tdm_fp8_sched and qr_tdm_pingpong implement quantization "
-                "descales in this branch");
+                "only qr_tdm, qr_tdm_fp8_sched and the pipelines that take QuantScaleArgs "
+                "implement quantization descales in this branch");
 
             constexpr bool kFoldedQScale =
                 QScaleEnum == BlockAttentionQuantScaleEnum::PERTENSOR || kPerHeadQScale;
@@ -4762,25 +4767,23 @@ struct FmhaFwdKernel
             // Same scale_s the pipeline receives, so the sink recovers its logit in the same
             // units it was seeded in. Dividing by the folded scale_s the pipeline re-applies is
             // what makes the descales cancel.
-            // qr_tdm_pingpong's merged rows take their own q descales on the scores
-            // (BlockFmhaQuantScales), so scale_s then folds none
-            // (and every row its block's at block scales)
-            constexpr bool kMergedRowQScale =
-                kPipelineName == "qr_tdm_pingpong" &&
+            // QuantScaleArgs' merged rows take per-row q descales on the scores, so scale_s
+            // then folds none (and every row its block's at block scales)
+            constexpr bool kQScaleOnScores =
+                kTakesQuantScaleArgs &&
                 (kBlockQScale || (kMergeNumHeadGroupsSeqLenQ && kPerHeadQScale));
             const float scale_s = [&]() {
-                if constexpr(kMergedRowQScale && kPerHeadQScale)
+                if constexpr(kQScaleOnScores && kPerHeadQScale)
                     return kargs.scale_s *
                            reinterpret_cast<const float*>(kargs.k_descale_ptr)[descale_offset_k];
-                else if constexpr(kMergedRowQScale)
+                else if constexpr(kQScaleOnScores)
                     return kargs.scale_s;
                 else
                     return GetSoftmaxScale(kargs, descale_offset_q, descale_offset_k, i_m0);
             }();
             // Merged rows read their sinks per head in the pipeline; a finite value marks one.
-            // Split-KV: the sink logit joins the softmax of split 0 only.
             const float sink_value =
-                kargs.sink_ptr != nullptr && i_split == 0
+                kargs.sink_ptr != nullptr
                     ? (kMergeNumHeadGroupsSeqLenQ
                            ? 0.0f
                            : (*(static_cast<const float*>(kargs.sink_ptr) + i_nhead)) / scale_s)
@@ -4797,10 +4800,10 @@ struct FmhaFwdKernel
                                          i_batch_   = i_batch,
                                          i_nhead_   = i_nhead,
                                          i_nhead_k_ = i_nhead_k](auto&&... args) -> decltype(auto) {
-                if constexpr(kPipelineName == "qr_tdm_pingpong")
+                if constexpr(kTakesQuantScaleArgs)
                 {
                     // one entry at every width: the soft cap, dropout and the quantization
-                    // scales (BlockFmhaQuantScales::Args; q*k's per-tensor/per-head in scale_s)
+                    // scales (QuantScaleArgs; q*k's per-tensor/per-head in scale_s)
                     typename FmhaPipeline::QuantScaleArgs quant;
                     quant.rows_per_head = kargs.seqlen_q;
                     quant.rows          = num_rows_q;
@@ -4810,12 +4813,10 @@ struct FmhaFwdKernel
                             quant.sink = static_cast<const float*>(kargs.sink_ptr) + i_nhead_q;
                     }
                     quant.o = v_descale;
-                    if constexpr(kDropoutScaleOnO)
-                        quant.o *= kargs.rp_undrop;
-                    if constexpr(kMergedRowQScale || kMxScales)
+                    if constexpr(kQScaleOnScores || kMxQScale)
                     {
                         quant.q = static_cast<const char*>(kargs.q_descale_ptr) +
-                                  descale_offset_q * (kMxScales ? 1 : sizeof(float));
+                                  descale_offset_q * (kMxQScale ? 1 : sizeof(float));
                         if constexpr(kMergeNumHeadGroupsSeqLenQ)
                             quant.q_head_stride = kargs.nhead_stride_q_descale;
                         // block q descales per block_scale_size_q queries, a merged row's
@@ -4825,9 +4826,9 @@ struct FmhaFwdKernel
                         else
                             quant.q_block = kargs.seqlen_q;
                     }
-                    if constexpr(kBlockQScale || kMxScales)
+                    if constexpr(kBlockQScale || kMxQScale)
                     {
-                        constexpr index_t kBytes = kMxScales ? 1 : sizeof(float);
+                        constexpr index_t kBytes = kMxQScale ? 1 : sizeof(float);
                         quant.k                  = static_cast<const char*>(kargs.k_descale_ptr) +
                                   descale_offset_k * kBytes;
                         quant.v = static_cast<const char*>(kargs.v_descale_ptr) +
@@ -4836,7 +4837,7 @@ struct FmhaFwdKernel
                         if constexpr(kBlockQScale)
                             quant.kv_block = kargs.block_scale_size_kv;
                     }
-                    if constexpr(kMxScales)
+                    if constexpr(kMxQScale)
                     {
                         quant.stride_q = kargs.stride_q_descale;
                         quant.stride_k = kargs.stride_k_descale;
@@ -4860,10 +4861,8 @@ struct FmhaFwdKernel
                                           soft_cap_rcp,
                                           MakeRandValDramWindow<1, true, true>(
                                               kargs, i_nhead_, batch_offset_randval, i_m0),
-                                          MakePingPongDropout(kargs, i_batch_, i_nhead_),
-                                          quant,
-                                          num_splits,
-                                          i_split);
+                                          MakeBlockDropout(kargs, i_batch_, i_nhead_),
+                                          quant);
                 }
                 else if constexpr(kMergeNumHeadGroupsSeqLenQ)
                 {
@@ -4948,6 +4947,21 @@ struct FmhaFwdKernel
                 else if constexpr(kTakesTdmDescales && kFoldedQScale)
                     return FmhaPipeline{}(
                         static_cast<decltype(args)&&>(args)..., nullptr, nullptr, 1, v_descale);
+                else if constexpr(kPipelineName == "qr_tdm" && kMxQScale)
+                {
+                    typename FmhaPipeline::MxDescale mx;
+                    mx.q = reinterpret_cast<const e8m0_t*>(kargs.q_descale_ptr) + descale_offset_q;
+                    mx.k = reinterpret_cast<const e8m0_t*>(kargs.k_descale_ptr) + descale_offset_k;
+                    mx.v = reinterpret_cast<const e8m0_t*>(kargs.v_descale_ptr) + descale_offset_v;
+                    mx.stride_q  = kargs.stride_q_descale;
+                    mx.stride_k  = kargs.stride_k_descale;
+                    mx.stride_v  = kargs.stride_v_descale;
+                    mx.qk_scales = integer_divide_ceil(kargs.hdim_q, FmhaPipeline::kMxGranularity);
+                    mx.q_rows    = kargs.seqlen_q;
+                    mx.v_rows    = kargs.hdim_v;
+                    return FmhaPipeline{}(
+                        static_cast<decltype(args)&&>(args)..., nullptr, nullptr, 1, 1.0f, mx);
+                }
                 else if constexpr(kPipelineName == "qr_tdm" && (kHasLogitsSoftCap || kHasDropout))
                 {
                     auto transform = [&](auto x) {
@@ -5024,6 +5038,39 @@ struct FmhaFwdKernel
                     return FmhaPipeline{}(static_cast<decltype(args)&&>(args)...);
             };
 
+            // Oacc DRAM and Oacc DRAM window
+            auto make_o_dram_window = [&] {
+                const auto o_dram_naive = make_naive_tensor_view<address_space_enum::global>(
+                    o_ptr,
+                    make_tuple(kargs.seqlen_q, kargs.hdim_v),
+                    make_tuple(kargs.stride_o, 1),
+                    number<FmhaPipeline::kAlignmentOacc>{},
+                    number<1>{});
+                const auto o_dram = pad_tensor_view(
+                    o_dram_naive,
+                    make_tuple(number<FmhaPipeline::kM0>{}, number<FmhaPipeline::kN1>{}),
+                    sequence<kPadSeqLenQ, kPadHeadDimV>{});
+                return make_tile_window(
+                    o_dram,
+                    make_tuple(number<FmhaPipeline::kM0>{}, number<FmhaPipeline::kN1>{}),
+                    {i_m0, i_n1});
+            };
+
+            // fp8 qr_tdm stages O in its LDS arena, free once the pipeline returns, and writes
+            // it out with one TDM store per wave.
+            constexpr bool kTdmOStore = detail::uses_qr_tdm_lds_arena_v<FmhaPipeline> &&
+                                        detail::uses_tdm_o_store_v<FmhaPipeline>;
+            static_assert(
+                !kTdmOStore ||
+                    tdm_store_2d_smem_bytes<ODataType, FmhaPipeline::kM0, FmhaPipeline::kN1>() <=
+                        GetSmemSize(),
+                "the padded O tile must fit the pipeline's LDS arena");
+            auto store_o_through_arena = [&](const auto& o_acc, void* smem_arena) {
+                auto o_dram_window = make_o_dram_window();
+                tdm_store_2d<ODataType, kBlockSize, FmhaPipeline::kM0, FmhaPipeline::kN1>(
+                    o_dram_window, o_acc, smem_arena);
+            };
+
             // Declared here so the epilogue can reuse the pipeline's LDS. The
             // non-arena prefill pipelines and the fixed segmented arena declare
             // their own arrays.
@@ -5043,8 +5090,8 @@ struct FmhaFwdKernel
                 const index_t num_q_tiles = ck_tile::min(
                     FmhaPipeline::kQTilesPerBlock,
                     ck_tile::integer_divide_ceil(kargs.seqlen_q - i_m0, FmhaPipeline::kM0));
-                // A run of batches: the keys stay staged from a batch to the next one on
-                // them (keys that fit the LDS whole: a longer batch restages as it goes).
+                // A run of batches: the keys stay staged from a batch to the next one on the
+                // same keys (keys that fit the LDS whole: a longer batch restages as it goes).
                 [[maybe_unused]] bool keys_staged = false;
                 [[maybe_unused]] bool later_batch = false;
                 if constexpr(kBatchRun)
@@ -5096,6 +5143,11 @@ struct FmhaFwdKernel
                                       ? q_row_base
                                       : static_cast<long_index_t>(i_batch) * kargs.seqlen_q,
                                   !kDefaultCall),
+                    PairMaskArgs(kargs,
+                                 i_batch,
+                                 i_m0,
+                                 kIsGroupMode ? window_seqlen_q : kargs.seqlen_q,
+                                 !kDefaultCall && !kBatchRun),
                     bool_constant<kBatchRun>{},
                     keys_staged,
                     later_batch);
@@ -5185,7 +5237,11 @@ struct FmhaFwdKernel
                 }
             }();
 
-            if constexpr(detail::stores_output_via_tdm_v<FmhaPipeline>)
+            if constexpr(kTdmOStore)
+            {
+                store_o_through_arena(o_acc_tile, smem_ptr);
+            }
+            else if constexpr(detail::stores_output_via_tdm_v<FmhaPipeline>)
             {
                 // o_ptr already holds the group's physical query start; rows stop at seqlen_q.
                 alignas(16) __shared__ char smem_o[FmhaPipeline::kOLdsBytes];
@@ -5199,14 +5255,17 @@ struct FmhaFwdKernel
             }
             else
             {
-                auto store_output = [&](auto alignment) {
+                // checked: the store's bounds follow the instance's padding; unchecked, the
+                // tile lies whole within the O tensor.
+                auto store_output = [&](auto alignment, auto checked) {
                     // Oacc DRAM and Oacc DRAM window
                     auto o_dram = [&] {
                         const auto o_dram_naive = [&] {
                             {
-                                // qr_tdm_pingpong's merged query heads: their rows
-                                constexpr bool kMergedRows = kMergeNumHeadGroupsSeqLenQ &&
-                                                             kPipelineName == "qr_tdm_pingpong";
+                                // merged query heads of a kTakesMergedHeadRows pipeline:
+                                // the merged rows
+                                constexpr bool kMergedRows =
+                                    kMergeNumHeadGroupsSeqLenQ && kTakesMergedHeadRows;
                                 return make_naive_tensor_view<address_space_enum::global>(
                                     o_ptr,
                                     make_tuple(kMergedRows ? num_rows_q : kargs.seqlen_q,
@@ -5217,10 +5276,13 @@ struct FmhaFwdKernel
                             }
                         }();
 
-                        return pad_tensor_view(
-                            o_dram_naive,
-                            make_tuple(number<FmhaPipeline::kM0>{}, number<FmhaPipeline::kN1>{}),
-                            sequence<kPadSeqLenQ, kPadHeadDimV>{});
+                        if constexpr(decltype(checked)::value)
+                            return pad_tensor_view(o_dram_naive,
+                                                   make_tuple(number<FmhaPipeline::kM0>{},
+                                                              number<FmhaPipeline::kN1>{}),
+                                                   sequence<kPadSeqLenQ, kPadHeadDimV>{});
+                        else
+                            return o_dram_naive;
                     }();
 
                     auto o_dram_window = make_tile_window(
@@ -5233,7 +5295,7 @@ struct FmhaFwdKernel
                     // clamping/skipping. Mirror epilogue changes here.
                     if constexpr(kUseAsyncLdsOStore && PrefillCase)
                     {
-                        fmha_tdm_sched_store_o_tile_async_from_lds<FmhaPipeline, kAsyncOStoreBytes>(
+                        fmha_tdm_sched_store_o_tile_async_from_lds<FmhaPipeline>(
                             o_lds_staging,
                             o_ptr + static_cast<long_index_t>(i_m0) * kargs.stride_o + i_n1,
                             kargs.stride_o,
@@ -5254,33 +5316,17 @@ struct FmhaFwdKernel
                         EpiloguePipeline{}(o_dram_window, o_acc_tile, nullptr);
                     }
                 };
-                // qr_tdm_pingpong's sequence-padded instances: a query tile whole within its
-                // sequence stores O unchecked, as the unpadded instances do (only a
-                // sequence's last tile can be partial; the checks of every access cost
-                // gfx1250 bf16 d128 group mode 3..6%).
-                if constexpr(kPipelineName == "qr_tdm_pingpong" && kPadSeqLenQ && !kPadHeadDimV &&
-                             !(kUseAsyncLdsOStore && PrefillCase))
+                // Sequence-padded instances of a kStoresWholeOTilesUnchecked pipeline: a
+                // query tile whole within its sequence stores O unchecked, as the unpadded
+                // instances do (only a sequence's last tile can be partial).
+                if constexpr(detail::stores_whole_o_tiles_unchecked_v<FmhaPipeline> &&
+                             kPadSeqLenQ && !kPadHeadDimV)
                 {
                     if(i_m0 + FmhaPipeline::kM0 <= num_rows_q)
-                    {
-                        auto o_dram_window = make_tile_window(
-                            make_naive_tensor_view<address_space_enum::global>(
-                                o_ptr,
-                                make_tuple(num_rows_q, kargs.hdim_v),
-                                make_tuple(row_stride_o, 1),
-                                number<FmhaPipeline::kAlignmentOacc>{},
-                                number<1>{}),
-                            make_tuple(number<FmhaPipeline::kM0>{}, number<FmhaPipeline::kN1>{}),
-                            {i_m0, i_n1});
-                        if constexpr(!detail::epilogue_uses_smem_v<EpiloguePipeline>)
-                            EpiloguePipeline{}(o_dram_window, o_acc_tile, nullptr);
-                        else if constexpr(kPipelineDeclaresLds)
-                            EpiloguePipeline{}(o_dram_window, o_acc_tile, nullptr, nullptr);
-                        else
-                            EpiloguePipeline{}(o_dram_window, o_acc_tile, nullptr, smem_ptr);
-                    }
+                        store_output(number<FmhaPipeline::kAlignmentOacc>{},
+                                     bool_constant<false>{});
                     else
-                        store_output(number<FmhaPipeline::kAlignmentOacc>{});
+                        store_output(number<FmhaPipeline::kAlignmentOacc>{}, bool_constant<true>{});
                 }
                 else if constexpr(kPipelineName == "qr_tdm" && kPadHeadDimV)
                 {
@@ -5296,12 +5342,12 @@ struct FmhaFwdKernel
                                  !kHasLogitsSoftCap)
                         aligned = amd_wave_read_first_lane(aligned);
                     if(aligned)
-                        store_output(number<alignment>{});
+                        store_output(number<alignment>{}, bool_constant<true>{});
                     else
-                        store_output(number<1>{});
+                        store_output(number<1>{}, bool_constant<true>{});
                 }
                 else
-                    store_output(number<FmhaPipeline::kAlignmentOacc>{});
+                    store_output(number<FmhaPipeline::kAlignmentOacc>{}, bool_constant<true>{});
             }
         }
     }
@@ -5324,7 +5370,7 @@ struct FmhaFwdRunTimeKernel : FmhaFwdKernel<FmhaPipeline_, EpiloguePipeline_>
 // FmhaFwdRunTimeKernel for a call whose batches share keys (kv_batch_ptr), K and V resident
 // (FmhaFwdKernel::kBatchRuns): a workgroup takes a run of kargs.batch_run consecutive batches
 // (the grid's batch is the run). GDPA's query rows do not depend on one another, so batches in a
-// row on the same keys are one batch of their queries: the workgroup takes each such stretch of
+// row on the same keys are one batch of queries: the workgroup takes each such stretch of
 // its run at once (run_ finds its end), the keys staged once and its teams the stretch's query
 // tiles. A copy of its own, so that the calls without the map keep FmhaFwdRunTimeKernel as it
 // is.

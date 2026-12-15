@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <thread>
 #include <vector>
 
@@ -110,7 +111,7 @@ void reference_gdpa_rms_norm(float* o,
 }
 
 // O = (act(scale * Q K^T) * out_scale) V per batch and head, on the host, in fp32, a query
-// taking the keys of its window (gdpa_fwd_args' mask): P rounded to the input
+// taking the keys of its window that `kept` keeps (gdpa_fwd_args' masks): P rounded to the input
 // type before P V, as the kernels round it. Q [rows_q, nhead_q, hdim_q], K [rows_k, nhead_k,
 // hdim_q], V [rows_k, nhead_k, hdim_v] and O [rows_q, nhead_q, hdim_v] are row-major, batch b's
 // rows [seqstart_q[b], seqstart_q[b + 1]) of Q and O and [seqstart_k[b], seqstart_k[b + 1]) of
@@ -128,12 +129,13 @@ void reference_gdpa(const DataType* q,
                     int hdim_q,
                     int hdim_v,
                     float scale,
-                    int32_t activation                           = 3,
-                    const std::vector<int32_t>& head_activations = {},
-                    float out_scale                              = 1.f,
-                    int window_left                              = -1,
-                    int window_right                             = -1,
-                    bool window_bottom_right                     = false)
+                    int32_t activation                             = 3,
+                    const std::vector<int32_t>& head_activations   = {},
+                    float out_scale                                = 1.f,
+                    int window_left                                = -1,
+                    int window_right                               = -1,
+                    bool window_bottom_right                       = false,
+                    const std::function<bool(int, int, int)>& kept = {})
 {
     const int batch = static_cast<int>(seqstart_q.size()) - 1;
     const int ratio = nhead_q / nhead_k;
@@ -168,6 +170,9 @@ void reference_gdpa(const DataType* q,
                 const int off = j - (i + (window_bottom_right ? sk - sq : 0));
                 if((window_left >= 0 && off < -window_left) ||
                    (window_right >= 0 && off > window_right))
+                    continue;
+                // (... or a pair the caller's mask leaves out: kept(batch, query, key))
+                if(kept && !kept(b, i, j))
                     continue;
                 float s = 0.f;
                 for(int d = 0; d < hdim_q; ++d)

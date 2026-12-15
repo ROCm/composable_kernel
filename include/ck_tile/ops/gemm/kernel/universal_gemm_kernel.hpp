@@ -770,6 +770,22 @@ struct UniversalGemmKernel
         }
     }
 
+    // The same opt-in for the B base pointers along N: the B descriptors then span at most one N
+    // tile. E keeps all of N, so only B is checked against the offsetted extent.
+    CK_TILE_HOST_DEVICE static constexpr bool IsLargeTensorNOffsettingSupported() { return false; }
+
+    CK_TILE_HOST_DEVICE static index_t ClampNToOffsettedTile(index_t N, index_t i_n)
+    {
+        if constexpr(SelfType::IsLargeTensorNOffsettingSupported())
+        {
+            return std::min(N - i_n, TilePartitioner::NPerBlock);
+        }
+        else
+        {
+            return N;
+        }
+    }
+
     // Pad/guard sequence for a 2D block tile. The leading (strided) dimension carries the
     // 64-bit global-path OOB guard (that path has no hardware bounds check); the contiguous
     // dimension carries its tile pad, plus the guard when it is the contraction (K) dimension
@@ -807,10 +823,12 @@ struct UniversalGemmKernel
                 return false;
             }
         }
-        // A tensor whose single-dimension byte extent reaches the 2GB buffer-addressing limit
-        // overflows the 32-bit offset arithmetic. Only the 64-bit global load/store path can
-        // address it, so without that path the argument must be rejected rather than silently
-        // producing wrong results.
+        // A tensor view whose extent reaches 2^31 elements or 2^31 bytes overflows the 32-bit
+        // offset arithmetic: tensor_view offsets count logical elements in index_t and divide by
+        // PackedSize only afterwards, and buffer addressing counts bytes, so a packed type such
+        // as pk_fp4 wraps at half the byte limit. Only the 64-bit global load/store path can
+        // address such a view, so without that path the argument must be rejected rather than
+        // silently producing wrong results.
         //
         // This precedes the skipCheckValidLaunchParams short-circuit below. That opt-out exists
         // for pipelines that bound-clip on real descriptor extents (TDM), so the divisibility
@@ -831,13 +849,16 @@ struct UniversalGemmKernel
                     std::is_same_v<tensor_layout::gemm::RowMajor, remove_cvref_t<decltype(layout)>>
                         ? static_cast<size_t>(rows)
                         : static_cast<size_t>(cols);
-                return n * static_cast<size_t>(stride) * sizeof(data_type) / PackedSize >=
-                       SizeLimit;
+                const size_t elems = n * static_cast<size_t>(stride);
+                const size_t bytes = elems * sizeof(data_type) / PackedSize;
+                return std::max(elems, bytes) >= SizeLimit;
             };
 
             // A and E are addressed through descriptors a derived kernel may restrict to a
-            // single M tile; D is not, so it is checked against the full kargs.M below.
+            // single M tile, and B through ones it may restrict to a single N tile; D is not, so
+            // it is checked against the full kargs.M and kargs.N below.
             const index_t m_extent = SelfType::ClampMToOffsettedTile(kargs.M, 0);
+            const index_t n_extent = SelfType::ClampNToOffsettedTile(kargs.N, 0);
 
             const bool any_large_tensor = [&]() {
                 bool r = false;
@@ -852,7 +873,7 @@ struct UniversalGemmKernel
                     using BiLayout   = remove_cvref_t<std::tuple_element_t<i.value, BsLayout>>;
                     using BiDataType = remove_cvref_t<std::tuple_element_t<i.value, BsDataType>>;
                     r                = r || is_large_tensor(
-                                 BiLayout{}, kargs.K, kargs.N, kargs.stride_Bs[i], BiDataType{});
+                                 BiLayout{}, kargs.K, n_extent, kargs.stride_Bs[i], BiDataType{});
                 });
                 static_for<0, NumDTensor, 1>{}([&](auto i) {
                     using DiLayout   = remove_cvref_t<std::tuple_element_t<i.value, DsLayout>>;

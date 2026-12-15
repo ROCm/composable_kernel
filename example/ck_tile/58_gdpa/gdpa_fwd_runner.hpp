@@ -50,9 +50,52 @@ struct gdpa_fwd_problem
     int q_encodings = 0;
     // Batches on shared keys (gdpa_fwd_args::kv_batch_ptr, group mode): n > 0, every n
     // batches in a row take one batch of keys; n < 0, batch b takes key batch b modulo the
-    // key batches (ceil(batch / |n|) of them), so no two in a row share; 0: a batch its own.
+    // key batches (ceil(batch / |n|) key batches), so no two in a row share; 0: a batch its own.
     int kv_share = 0;
+    // A bit mask of (query, key) pairs (gdpa_fwd_args::attn_mask_ptr), below 0: none. Density
+    // is the share of pairs kept: "random" every pair on its own; "block" a run of that share
+    // of a query tile's key tiles, kept whole (the others are skipped); "holes" each key tile
+    // of a query tile whole or not at all. attn_mask_loose: the records name every key tile
+    // (nothing skipped, every pair tested).
+    float attn_mask_density     = -1.f;
+    std::string attn_mask_shape = "random";
+    bool attn_mask_loose        = false;
+    // the context / target mask (mask.context) given as the bit mask of its pairs instead
+    bool context_as_bits = false;
 };
+
+// (the context / target mask: whether query i keeps key j, the first c positions the context)
+inline bool gdpa_fwd_context_kept(const mask_info& mask, int c, int i, int j)
+{
+    if(j < c)
+        return i >= c || !mask.context_causal || j <= i;
+    return mask.target_self && i >= c && j == i;
+}
+
+// (the runner's bit mask: whether batch b's query i keeps its key j of sk)
+inline bool
+gdpa_fwd_attn_mask_kept(const gdpa_fwd_problem& p, uint32_t seed, int b, int i, int j, int sk)
+{
+    const auto hash = [&](uint32_t x, uint32_t y, uint32_t z) {
+        uint32_t h = seed * 2654435761u + x * 2246822519u;
+        h          = (h ^ (h >> 15)) * 2246822519u + y * 3266489917u;
+        h          = (h ^ (h >> 13)) * 3266489917u + z * 668265263u;
+        h          = (h ^ (h >> 16)) * 2246822519u;
+        return (h ^ (h >> 13)) >> 8; // 24 bits
+    };
+    const uint32_t bar = static_cast<uint32_t>(p.attn_mask_density * 16777216.f);
+    const int tile = i / gdpa_fwd_attn_mask_tile_rows, t = j / gdpa_fwd_attn_mask_tile_keys;
+    if(p.attn_mask_shape == "block")
+    {
+        const int nk  = (sk + gdpa_fwd_attn_mask_tile_keys - 1) / gdpa_fwd_attn_mask_tile_keys;
+        const int len = static_cast<int>(p.attn_mask_density * nk + 0.5f);
+        const int at  = static_cast<int>(hash(b, tile, 7) % static_cast<uint32_t>(nk - len + 1));
+        return t >= at && t < at + len;
+    }
+    if(p.attn_mask_shape == "holes")
+        return hash(b, tile, 1000 + t) < bar;
+    return hash(b, i, j) < bar;
+}
 
 struct gdpa_fwd_run_config
 {
@@ -133,7 +176,10 @@ gdpa_fwd_result run_gdpa_fwd(const gdpa_fwd_problem& p, const gdpa_fwd_run_confi
     if(p.batch <= 0 || p.nhead_q <= 0 || nhead_k <= 0 || p.nhead_q % nhead_k != 0 || !seqlens_q ||
        !seqlens_k || p.hdim <= 0 || gdpa_fwd_activation_id(p.activation) < 0 ||
        (!p.head_activations.empty() && static_cast<int>(p.head_activations.size()) != p.nhead_q) ||
-       p.q_encodings < 0 || p.q_encodings > gdpa_fwd_args::kQEncodings)
+       p.q_encodings < 0 || p.q_encodings > gdpa_fwd_args::kQEncodings ||
+       p.attn_mask_density > 1.f ||
+       (p.attn_mask_shape != "random" && p.attn_mask_shape != "block" &&
+        p.attn_mask_shape != "holes"))
     {
         std::cerr << "invalid arguments" << std::endl;
         return gdpa_fwd_result::invalid_args;
@@ -299,6 +345,64 @@ gdpa_fwd_result run_gdpa_fwd(const gdpa_fwd_problem& p, const gdpa_fwd_run_confi
         args.q_encoding_stride[t]       = enc_heads_of(t) * d;
         args.q_encoding_nhead_stride[t] = enc_heads_of(t) > 1 ? d : 0;
     }
+    // The context / target mask: a context length a batch in group mode (the batches' a
+    // little apart), one for all in batch mode
+    std::vector<int32_t> context_lens;
+    if(p.mask.context >= 0)
+        for(int b = 0; b < p.batch; ++b)
+            context_lens.push_back(
+                group ? std::max<int32_t>(0, static_cast<int32_t>(p.mask.context) - 5 * (b % 3))
+                      : static_cast<int32_t>(p.mask.context));
+    const auto context_kept = [&](int b, int i, int j) {
+        return context_lens.empty() || gdpa_fwd_context_kept(p.mask, context_lens[b], i, j);
+    };
+    ck_tile::DeviceMem context_buf(std::max<size_t>(context_lens.size(), 1) * sizeof(int32_t));
+    if(!context_lens.empty() && !p.context_as_bits)
+    {
+        context_buf.ToDevice(context_lens.data());
+        if(group)
+            args.context_len_ptr = static_cast<const int32_t*>(context_buf.GetDeviceBuffer());
+        else
+            args.context_len = p.mask.context;
+        args.context_causal = p.mask.context_causal;
+        args.target_self    = p.mask.target_self;
+    }
+    // The bit mask: its records, and each batch's first one
+    const bool attn_mask =
+        p.attn_mask_density >= 0.f || (p.context_as_bits && !context_lens.empty());
+    // (a batch's keys: its key batch's)
+    std::vector<int> batch_keys(seqlens_q->size());
+    for(size_t b = 0; b < batch_keys.size(); ++b)
+        batch_keys[b] = (*seqlens_k)[kv_batch[b]];
+    const auto attn_kept = [&](int b, int i, int j) {
+        return (p.attn_mask_density < 0.f ||
+                gdpa_fwd_attn_mask_kept(p, c.seed + 5, b, i, j, batch_keys[b])) &&
+               (!p.context_as_bits || context_kept(b, i, j));
+    };
+    // (the reference: the pairs both masks keep)
+    const auto pair_kept = [&](int b, int i, int j) {
+        return (p.attn_mask_density < 0.f ||
+                gdpa_fwd_attn_mask_kept(p, c.seed + 5, b, i, j, batch_keys[b])) &&
+               context_kept(b, i, j);
+    };
+    gdpa_fwd_attn_mask attn;
+    if(attn_mask)
+        attn = gdpa_fwd_attn_mask_pack(*seqlens_q, batch_keys, attn_kept, !p.attn_mask_loose);
+    ck_tile::DeviceMem attn_words_buf(std::max<size_t>(attn.words.size(), 1) * sizeof(uint32_t));
+    ck_tile::DeviceMem attn_seqstart_buf(std::max<size_t>(attn.seqstart.size(), 1) *
+                                         sizeof(int32_t));
+    if(attn_mask)
+    {
+        attn_words_buf.ToDevice(attn.words.data());
+        attn_seqstart_buf.ToDevice(attn.seqstart.data());
+        args.attn_mask_ktiles = attn.ktiles;
+        args.attn_mask_ptr    = static_cast<const uint32_t*>(attn_words_buf.GetDeviceBuffer());
+        // (batch mode takes the batches' records one after another without it: every other
+        // run gives it anyway)
+        if(group || (c.seed & 1) != 0)
+            args.attn_mask_seqstart_ptr =
+                static_cast<const int32_t*>(attn_seqstart_buf.GetDeviceBuffer());
+    }
     std::string kname;
     args.selected_kernel_name = &kname;
 
@@ -308,7 +412,13 @@ gdpa_fwd_result run_gdpa_fwd(const gdpa_fwd_problem& p, const gdpa_fwd_run_confi
               << ", scale_s:" << p.scale << ", mask:" << p.mask << ", act:" << p.activation
               << ", prenorm:" << p.prenorm << ", norm_weights:" << p.norm_weights
               << ", prenorm_residual:" << p.prenorm_residual << ", q_enc:" << p.q_encodings
-              << ", kv_share:" << p.kv_share << std::flush;
+              << ", kv_share:" << p.kv_share;
+    if(p.attn_mask_density >= 0.f)
+        std::cout << ", attn_mask:" << p.attn_mask_density << "," << p.attn_mask_shape
+                  << (p.attn_mask_loose ? ",loose" : "");
+    if(p.context_as_bits)
+        std::cout << ", context_bits:1";
+    std::cout << std::flush;
 
     // one untimed run for the check (it prints the instance's name at log level 1), then the
     // timed ones
@@ -405,7 +515,10 @@ gdpa_fwd_result run_gdpa_fwd(const gdpa_fwd_problem& p, const gdpa_fwd_run_confi
                             p.out_scale,
                             p.mask.type != mask_enum::no_mask ? p.mask.left : -1,
                             p.mask.type != mask_enum::no_mask ? p.mask.right : -1,
-                            p.mask.type == mask_enum::mask_bottom_right);
+                            p.mask.type == mask_enum::mask_bottom_right,
+                            attn_mask || !context_lens.empty()
+                                ? std::function<bool(int, int, int)>(pair_kept)
+                                : std::function<bool(int, int, int)>{});
     if(p.prenorm)
         ck_tile::reference_gdpa_rms_norm(ref.data(),
                                          p.prenorm ? q.data() : nullptr,

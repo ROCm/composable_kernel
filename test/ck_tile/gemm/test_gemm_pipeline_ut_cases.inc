@@ -246,9 +246,9 @@ TYPED_TEST(TEST_SUITE_NAME, LargeTensorArgumentRejected)
         using BDataType = typename TestFixture::BDataType;
         using CDataType = typename TestFixture::CDataType;
 
-        // The guard compares n * stride * sizeof(T) / PackedSize against 2^31. Keep
-        // sizeof and PackedSize separate: for a packed type (pk_int4_t, pk_fp4_t)
-        // sizeof(T) / PackedSize integer-divides to zero.
+        // The guard compares max(elements, bytes) = n * stride * max(sizeof(T), PackedSize) /
+        // PackedSize against 2^31. Keep sizeof and PackedSize separate: for a packed type
+        // (pk_int4_t, pk_fp4_t) sizeof(T) / PackedSize integer-divides to zero.
         constexpr size_t kSizeLimit = size_t{1} << 31;
 
         constexpr size_t a_bytes = sizeof(ADataType);
@@ -275,33 +275,36 @@ TYPED_TEST(TEST_SUITE_NAME, LargeTensorArgumentRejected)
         const size_t b_n = row_major(typename TestFixture::BLayout{}) ? size_t(K) : size_t(N);
         const size_t c_n = row_major(typename TestFixture::CLayout{}) ? size_t(M) : size_t(N);
 
-        // Stride that makes the guard's byte extent land on `bytes`:
-        //   bytes = n * stride * elem_bytes / packed  =>  stride = bytes * packed / (n *
-        //   elem_bytes)
-        const auto stride_at = [](size_t bytes, size_t n, size_t elem_bytes, size_t packed) {
-            return static_cast<ck_tile::index_t>(bytes * packed / (n * elem_bytes));
+        // Stride that makes the guard's extent land on `size`:
+        //   size = n * stride * max(elem_bytes, packed) / packed
+        //   =>  stride = size * packed / (n * max(elem_bytes, packed))
+        const auto stride_at = [](size_t size, size_t n, size_t elem_bytes, size_t packed) {
+            return static_cast<ck_tile::index_t>(size * packed /
+                                                 (n * std::max(elem_bytes, packed)));
         };
 
         constexpr size_t kUnderLimit = kSizeLimit - kSizeLimit / 4;
 
-        // Just under 2GB: must be accepted.
+        // Just under 2^31 elements and bytes: must be accepted.
         const ck_tile::index_t sa_ok = stride_at(kUnderLimit, a_n, a_bytes, a_pack);
         const ck_tile::index_t sb_ok = stride_at(kUnderLimit, b_n, b_bytes, b_pack);
         const ck_tile::index_t sc_ok = stride_at(kUnderLimit, c_n, c_bytes, c_pack);
 
         EXPECT_TRUE(TestFixture::IsArgSupported(M, N, K, sa_ok, sb_ok, sc_ok))
-            << "sub-2GB extents must be accepted; a later assertion is meaningless otherwise";
+            << "extents under 2^31 elements and bytes must be accepted; a later assertion is "
+               "meaningless otherwise";
 
-        // At or above 2GB in exactly one operand at a time: each must be rejected on its own.
+        // At or above the limit in exactly one operand at a time: each must be rejected on its
+        // own.
         EXPECT_FALSE(TestFixture::IsArgSupported(
             M, N, K, stride_at(kSizeLimit, a_n, a_bytes, a_pack) + 1, sb_ok, sc_ok))
-            << "A with a >=2GB byte extent must be rejected without the LargeTensors trait";
+            << "A of >= 2^31 elements or bytes must be rejected without the LargeTensors trait";
         EXPECT_FALSE(TestFixture::IsArgSupported(
             M, N, K, sa_ok, stride_at(kSizeLimit, b_n, b_bytes, b_pack) + 1, sc_ok))
-            << "B with a >=2GB byte extent must be rejected without the LargeTensors trait";
+            << "B of >= 2^31 elements or bytes must be rejected without the LargeTensors trait";
         EXPECT_FALSE(TestFixture::IsArgSupported(
             M, N, K, sa_ok, sb_ok, stride_at(kSizeLimit, c_n, c_bytes, c_pack) + 1))
-            << "C with a >=2GB byte extent must be rejected without the LargeTensors trait";
+            << "C of >= 2^31 elements or bytes must be rejected without the LargeTensors trait";
     }
 }
 

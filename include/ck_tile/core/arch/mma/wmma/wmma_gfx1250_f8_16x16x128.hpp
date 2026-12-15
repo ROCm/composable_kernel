@@ -9,6 +9,7 @@
 #include "ck_tile/core/config.hpp"
 #include "ck_tile/core/numeric/float8.hpp"
 #include "ck_tile/core/numeric/vector_type.hpp"
+#include "ck_tile/core/utility/bit_cast.hpp"
 #include "ck_tile/core/utility/ignore.hpp"
 
 namespace ck_tile::core::arch::mma {
@@ -25,10 +26,14 @@ namespace ck_tile::core::arch::mma {
 // The f16-accumulator forms have no F8F6F4 equivalent: they accumulate in f32 and round once.
 // gfx1250 and gfx1251 keep the native instructions.
 
-template <typename AType, typename BType, bool ReuseA = false, bool ReuseB = false>
-CK_TILE_DEVICE fp32x8_t wmma_f32_16x16x128_f8(const int32x16_t& a,
-                                              const int32x16_t& b,
-                                              const fp32x8_t& c)
+template <typename AType,
+          typename BType,
+          bool ReuseA = false,
+          bool ReuseB = false,
+          typename AVec,
+          typename BVec,
+          typename CVec>
+CK_TILE_DEVICE fp32x8_t wmma_f32_16x16x128_f8(const AVec& a, const BVec& b, const CVec& c)
 {
     static_assert((std::is_same_v<AType, fp8_t> || std::is_same_v<AType, bf8_t>) &&
                       (std::is_same_v<BType, fp8_t> || std::is_same_v<BType, bf8_t>),
@@ -36,11 +41,11 @@ CK_TILE_DEVICE fp32x8_t wmma_f32_16x16x128_f8(const int32x16_t& a,
 #if defined(__gfx1250_strict__)
     constexpr int32_t scale_one = 0x7F7F7F7F; // E8M0 1.0 in every byte
     return __builtin_amdgcn_wmma_scale_f32_16x16x128_f8f6f4(PackedDataTypeToFlag_v<AType>,
-                                                            a,
+                                                            bit_cast<int32x16_t>(a),
                                                             PackedDataTypeToFlag_v<BType>,
-                                                            b,
+                                                            bit_cast<int32x16_t>(b),
                                                             0, // C_mod
-                                                            c,
+                                                            bit_cast<fp32x8_t>(c),
                                                             0, // matrix_a_scale (byte select)
                                                             0, // matrix_a_scale_fmt: E8M0
                                                             scale_one,
@@ -51,42 +56,88 @@ CK_TILE_DEVICE fp32x8_t wmma_f32_16x16x128_f8(const int32x16_t& a,
                                                             ReuseB);
 #elif defined(__gfx125__)
     if constexpr(std::is_same_v<AType, fp8_t> && std::is_same_v<BType, fp8_t>)
-        return __builtin_amdgcn_wmma_f32_16x16x128_fp8_fp8(a, b, 0, c, ReuseA, ReuseB);
+        return __builtin_amdgcn_wmma_f32_16x16x128_fp8_fp8(bit_cast<int32x16_t>(a),
+                                                           bit_cast<int32x16_t>(b),
+                                                           0,
+                                                           bit_cast<fp32x8_t>(c),
+                                                           ReuseA,
+                                                           ReuseB);
     else if constexpr(std::is_same_v<AType, fp8_t> && std::is_same_v<BType, bf8_t>)
-        return __builtin_amdgcn_wmma_f32_16x16x128_fp8_bf8(a, b, 0, c, ReuseA, ReuseB);
+        return __builtin_amdgcn_wmma_f32_16x16x128_fp8_bf8(bit_cast<int32x16_t>(a),
+                                                           bit_cast<int32x16_t>(b),
+                                                           0,
+                                                           bit_cast<fp32x8_t>(c),
+                                                           ReuseA,
+                                                           ReuseB);
     else if constexpr(std::is_same_v<AType, bf8_t> && std::is_same_v<BType, fp8_t>)
-        return __builtin_amdgcn_wmma_f32_16x16x128_bf8_fp8(a, b, 0, c, ReuseA, ReuseB);
+        return __builtin_amdgcn_wmma_f32_16x16x128_bf8_fp8(bit_cast<int32x16_t>(a),
+                                                           bit_cast<int32x16_t>(b),
+                                                           0,
+                                                           bit_cast<fp32x8_t>(c),
+                                                           ReuseA,
+                                                           ReuseB);
     else
-        return __builtin_amdgcn_wmma_f32_16x16x128_bf8_bf8(a, b, 0, c, ReuseA, ReuseB);
+        return __builtin_amdgcn_wmma_f32_16x16x128_bf8_bf8(bit_cast<int32x16_t>(a),
+                                                           bit_cast<int32x16_t>(b),
+                                                           0,
+                                                           bit_cast<fp32x8_t>(c),
+                                                           ReuseA,
+                                                           ReuseB);
 #else
     ignore(a, b);
-    return c;
+    return bit_cast<fp32x8_t>(c);
 #endif
 }
 
-template <typename AType, typename BType, bool ReuseA = false, bool ReuseB = false>
-CK_TILE_DEVICE fp16x8_t wmma_f16_16x16x128_f8(const int32x16_t& a,
-                                              const int32x16_t& b,
-                                              const fp16x8_t& c)
+template <typename AType,
+          typename BType,
+          bool ReuseA = false,
+          bool ReuseB = false,
+          typename AVec,
+          typename BVec,
+          typename CVec>
+CK_TILE_DEVICE fp16x8_t wmma_f16_16x16x128_f8(const AVec& a, const BVec& b, const CVec& c)
 {
     static_assert((std::is_same_v<AType, fp8_t> || std::is_same_v<AType, bf8_t>) &&
                       (std::is_same_v<BType, fp8_t> || std::is_same_v<BType, bf8_t>),
                   "A and B must be fp8_t or bf8_t");
 #if defined(__gfx1250_strict__)
     return __builtin_convertvector(
-        wmma_f32_16x16x128_f8<AType, BType>(a, b, __builtin_convertvector(c, fp32x8_t)), fp16x8_t);
+        wmma_f32_16x16x128_f8<AType, BType>(
+            a, b, __builtin_convertvector(bit_cast<fp16x8_t>(c), fp32x8_t)),
+        fp16x8_t);
 #elif defined(__gfx125__)
     if constexpr(std::is_same_v<AType, fp8_t> && std::is_same_v<BType, fp8_t>)
-        return __builtin_amdgcn_wmma_f16_16x16x128_fp8_fp8(a, b, 0, c, ReuseA, ReuseB);
+        return __builtin_amdgcn_wmma_f16_16x16x128_fp8_fp8(bit_cast<int32x16_t>(a),
+                                                           bit_cast<int32x16_t>(b),
+                                                           0,
+                                                           bit_cast<fp16x8_t>(c),
+                                                           ReuseA,
+                                                           ReuseB);
     else if constexpr(std::is_same_v<AType, fp8_t> && std::is_same_v<BType, bf8_t>)
-        return __builtin_amdgcn_wmma_f16_16x16x128_fp8_bf8(a, b, 0, c, ReuseA, ReuseB);
+        return __builtin_amdgcn_wmma_f16_16x16x128_fp8_bf8(bit_cast<int32x16_t>(a),
+                                                           bit_cast<int32x16_t>(b),
+                                                           0,
+                                                           bit_cast<fp16x8_t>(c),
+                                                           ReuseA,
+                                                           ReuseB);
     else if constexpr(std::is_same_v<AType, bf8_t> && std::is_same_v<BType, fp8_t>)
-        return __builtin_amdgcn_wmma_f16_16x16x128_bf8_fp8(a, b, 0, c, ReuseA, ReuseB);
+        return __builtin_amdgcn_wmma_f16_16x16x128_bf8_fp8(bit_cast<int32x16_t>(a),
+                                                           bit_cast<int32x16_t>(b),
+                                                           0,
+                                                           bit_cast<fp16x8_t>(c),
+                                                           ReuseA,
+                                                           ReuseB);
     else
-        return __builtin_amdgcn_wmma_f16_16x16x128_bf8_bf8(a, b, 0, c, ReuseA, ReuseB);
+        return __builtin_amdgcn_wmma_f16_16x16x128_bf8_bf8(bit_cast<int32x16_t>(a),
+                                                           bit_cast<int32x16_t>(b),
+                                                           0,
+                                                           bit_cast<fp16x8_t>(c),
+                                                           ReuseA,
+                                                           ReuseB);
 #else
     ignore(a, b);
-    return c;
+    return bit_cast<fp16x8_t>(c);
 #endif
 }
 

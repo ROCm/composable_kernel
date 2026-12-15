@@ -60,7 +60,7 @@ set_source_files_properties(${GDPA_FWD_GEN_BLOBS} PROPERTIES LANGUAGE HIP)
 ck_tile_gdpa_fwd_apply_source_compile_options(${GDPA_FWD_GEN_BLOBS})
 set_property(TARGET ${GDPA_FWD_INSTANCES} PROPERTY HIP_ARCHITECTURES ${INST_TARGETS})
 
-# The same flags the FMHA forward instances take (GDPA shares their kernel):
+# The same flags the FMHA forward instances take (GDPA shares the FMHA forward kernel):
 # - the generated sources specialize declared templates;
 # - the pipelines compare floats against sentinels (also for includers of the headers);
 # - the fast exp2 variant and flushed denormals (GDPA's activation ignores exp2; the variant is

@@ -377,4 +377,170 @@ TEST(FmhaFwdWorkgroupMapping, PairedOptInKeepsItsOwnFallbackWithXcdCausalEnabled
     }
 }
 
+TEST(FmhaFwdWorkgroupMapping, GlobalCausalCoordinatesOrder)
+{
+    // Direct oracle for MapFmhaFwdGlobalCausalWorkgroup: rank 0 visits the longest Q tile
+    // (q = 2) across all (batch, head) streams before moving to q = 1 and q = 0.
+    const FmhaFwdWorkgroupGrid grid{2, 3, 2, 1, false};
+    const std::array<std::array<index_t, 4>, 12> expected{{{2, 0, 0, 0},
+                                                           {2, 0, 1, 0},
+                                                           {2, 0, 0, 1},
+                                                           {2, 0, 1, 1},
+                                                           {1, 0, 0, 0},
+                                                           {1, 0, 1, 0},
+                                                           {1, 0, 0, 1},
+                                                           {1, 0, 1, 1},
+                                                           {0, 0, 0, 0},
+                                                           {0, 0, 1, 0},
+                                                           {0, 0, 0, 1},
+                                                           {0, 0, 1, 1}}};
+    for(index_t l = 0; l < 12; ++l)
+    {
+        const auto out = MapFmhaFwdGlobalCausalWorkgroup(grid, PhysicalBlock(l, grid));
+        EXPECT_EQ(out.q_tile, expected[l][0]);
+        EXPECT_EQ(out.v_tile, expected[l][1]);
+        EXPECT_EQ(out.head, expected[l][2]);
+        EXPECT_EQ(out.batch, expected[l][3]);
+    }
+}
+
+TEST(FmhaFwdWorkgroupMapping, GlobalCausalThresholdVarlenAndFallbacks)
+{
+    static_assert(FmhaFwdGlobalCausalConfig::kMaxBh == 512);
+    static_assert(FmhaFwdGlobalCausalConfig::kMaxQTiles == 2);
+    static_assert(FmhaFwdGlobalCausalConfig::kMaxKvBytes == uint64_t{256} * 1024 * 1024);
+
+    auto check_global = [](const FmhaFwdWorkgroupFeatures& features,
+                           const FmhaFwdWorkgroupGrid& grid,
+                           index_t xcds,
+                           index_t ratio,
+                           index_t seqlen_k,
+                           index_t kv_bytes_per_token,
+                           bool expect_global) {
+        const index_t num_bh = grid.num_heads * grid.num_batches;
+        const index_t total  = num_bh * grid.num_qv_tiles;
+        bool any_diff        = false;
+        for(index_t l = 0; l < total; ++l)
+        {
+            const auto block = PhysicalBlock(l, grid);
+            const auto out   = MapFmhaFwdWorkgroup<true, true, false, false, false, true, false>(
+                features, grid, block, xcds, ratio, seqlen_k, kv_bytes_per_token);
+            const auto global_expected = MapFmhaFwdGlobalCausalWorkgroup(grid, block);
+            const auto fallback =
+                MapFmhaFwdWorkgroup<true, true, false>(features, grid, block, xcds, ratio);
+            if(global_expected.q_tile != fallback.q_tile || global_expected.head != fallback.head ||
+               global_expected.batch != fallback.batch)
+                any_diff = true;
+            const auto expected = expect_global ? global_expected : fallback;
+            ASSERT_EQ(out.q_tile, expected.q_tile);
+            ASSERT_EQ(out.v_tile, expected.v_tile);
+            ASSERT_EQ(out.head, expected.head);
+            ASSERT_EQ(out.batch, expected.batch);
+        }
+        EXPECT_TRUE(any_diff);
+    };
+
+    const auto uniform = XcdCausalFeatures();
+    // Exact BH (512 vs 513), Q-tile (2 vs 3), and 256 MiB K+V byte boundaries with 8 XCDs.
+    // D128 FP8 (kv_bytes_per_token = 256):
+    check_global(uniform, {1, 17, 512, 1, false}, 8, 1, 2176, 256, true);  // BH=512 (272 MiB)
+    check_global(uniform, {2, 17, 256, 1, false}, 8, 1, 2176, 256, true);  // BH=512 (272 MiB)
+    check_global(uniform, {1, 17, 513, 1, false}, 8, 1, 2176, 256, false); // BH=513 (272.5 MiB)
+    check_global(uniform, {1, 2, 4097, 1, false}, 8, 1, 256, 256, true);   // nQ=2 (256.1 MiB)
+    check_global(uniform, {2, 4, 1024, 1, false}, 8, 1, 512, 256, true);   // exact 256 MiB
+    check_global(uniform, {1, 4, 2049, 1, false}, 8, 1, 512, 256, false);  // 256 MiB + 128 KiB
+    check_global(uniform, {2, 5, 1024, 1, false}, 8, 1, 513, 256, false);  // 256.5 MiB (+1 tok)
+    check_global(uniform, {2, 5, 896, 1, false}, 8, 1, 532, 256, true);    // 232.8 MiB
+    check_global(uniform, {2, 5, 1280, 1, false}, 8, 1, 532, 256, false);  // LBSS D128 332.5 MiB
+    check_global(uniform, {16, 16, 64, 1, false}, 8, 1, 2048, 256, false); // MHA D128 512 MiB
+
+    // Scaling across other head dimensions (D64, D192/V128, D256 FP8) and GQA head sharing:
+    check_global(uniform, {2, 5, 1280, 1, false}, 8, 1, 532, 128, true);    // D64 532: 166.2 MiB
+    check_global(uniform, {2, 5, 2048, 1, false}, 8, 1, 532, 128, false);   // D64 532: 266.0 MiB
+    check_global(uniform, {2, 4, 896, 1, false}, 8, 1, 512, 320, false);    // D192/V128: 280 MiB
+    check_global(uniform, {2, 4, 512, 1, false}, 8, 1, 512, 512, true);     // D256: exact 256 MiB
+    check_global(uniform, {2, 4, 640, 1, false}, 8, 1, 512, 512, false);    // D256: 320 MiB
+    check_global(uniform, {16, 16, 64, 1, false}, 8, 8, 2048, 256, true);   // GQA 8x: 64 MiB
+    check_global(uniform, {16, 16, 256, 1, false}, 8, 8, 2048, 256, true);  // GQA 8x: 256 MiB
+    check_global(uniform, {16, 16, 257, 1, false}, 8, 8, 2048, 256, false); // GQA 8x: 257 MiB
+
+    // When Path::BhsdXcd is unavailable (varlen or num_xcds == 0), stay on GlobalCausal
+    // instead of falling into unremapped Path::HeadMajor.
+    auto varlen            = uniform;
+    varlen.uniform_lengths = false;
+    check_global(varlen, {2, 5, 1280, 1, false}, 8, 1, 532, 256, true);
+    check_global(uniform, {2, 5, 1280, 1, false}, 0, 1, 532, 256, true);
+
+    // Non-square, non-BHSD, and multi-V-tile grids retain their existing fallbacks.
+    for(int variant = 0; variant < 3; ++variant)
+    {
+        auto f = uniform;
+        FmhaFwdWorkgroupGrid g{2, 4, 4, 1, false};
+        if(variant == 0)
+            f.is_bhsd = false;
+        if(variant == 1)
+            f.square_causal = false;
+        if(variant == 2)
+            g = {2, 6, 4, 2, false};
+        for(index_t l = 0; l < g.num_heads * g.num_qv_tiles * g.num_batches; ++l)
+        {
+            const auto block = PhysicalBlock(l, g);
+            const auto out   = MapFmhaFwdWorkgroup<true, true, false, false, false, true, false>(
+                f, g, block, 8, 1, 512, 256);
+            const auto fallback = MapFmhaFwdWorkgroup<true, true, false>(f, g, block, 8, 1);
+            EXPECT_EQ(out.q_tile, fallback.q_tile);
+            EXPECT_EQ(out.v_tile, fallback.v_tile);
+            EXPECT_EQ(out.head, fallback.head);
+            EXPECT_EQ(out.batch, fallback.batch);
+        }
+    }
+
+    // Bijection coverage across threshold-crossing grids.
+    for(index_t batches : {256, 1280})
+        for(index_t qtiles : {2, 5})
+            for(index_t xcds : {0, 8})
+                CheckCoverage({2, qtiles, batches, 1, false}, [=](auto grid, auto block) {
+                    return MapFmhaFwdWorkgroup<true, true, false, false, false, true, false>(
+                        uniform, grid, block, xcds, 1, qtiles * 128, 256);
+                });
+}
+
+TEST(FmhaFwdWorkgroupMapping, GlobalCausalAssumeSingleQTileBypassesThresholds)
+{
+    const auto uniform = XcdCausalFeatures();
+    // Grid above every GlobalCausal threshold (BH=2049 > 512, nQ=4 > 2, KV > 256 MiB):
+    // AssumeSingleQTile = false falls through to BhsdXcd, while AssumeSingleQTile = true
+    // (used by kMergeNumHeadGroupsSeqLenQ / packgqa decode to avoid extra prologue SGPR
+    // pressure) short-circuits at compile time and stays on GlobalCausal.
+    const FmhaFwdWorkgroupGrid grid{1, 4, 2049, 1, false};
+    const index_t num_bh = grid.num_heads * grid.num_batches;
+    const index_t total  = num_bh * grid.num_qv_tiles;
+    bool any_diff        = false;
+    for(index_t l = 0; l < total; ++l)
+    {
+        const auto block    = PhysicalBlock(l, grid);
+        const auto single_q = MapFmhaFwdWorkgroup<true, true, false, false, false, true, true>(
+            uniform, grid, block, 8, 1, 512, 256);
+        const auto runtime_gated =
+            MapFmhaFwdWorkgroup<true, true, false, false, false, true, false>(
+                uniform, grid, block, 8, 1, 512, 256);
+        const auto global_expected = MapFmhaFwdGlobalCausalWorkgroup(grid, block);
+        const auto bhsd_expected =
+            MapFmhaFwdWorkgroup<true, true, false>(uniform, grid, block, 8, 1);
+        if(global_expected.q_tile != bhsd_expected.q_tile ||
+           global_expected.head != bhsd_expected.head ||
+           global_expected.batch != bhsd_expected.batch)
+            any_diff = true;
+        ASSERT_EQ(single_q.q_tile, global_expected.q_tile);
+        ASSERT_EQ(single_q.v_tile, global_expected.v_tile);
+        ASSERT_EQ(single_q.head, global_expected.head);
+        ASSERT_EQ(single_q.batch, global_expected.batch);
+        ASSERT_EQ(runtime_gated.q_tile, bhsd_expected.q_tile);
+        ASSERT_EQ(runtime_gated.v_tile, bhsd_expected.v_tile);
+        ASSERT_EQ(runtime_gated.head, bhsd_expected.head);
+        ASSERT_EQ(runtime_gated.batch, bhsd_expected.batch);
+    }
+    EXPECT_TRUE(any_diff);
+}
+
 } // namespace

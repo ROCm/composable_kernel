@@ -7,7 +7,8 @@
 MX-GEMM dispatcher utilities (TileEngine -> Dispatcher bridge).
 
 Three-layer Python bridge for the dispatcher's microscaling-GEMM path
-(fp4/fp8 A.B with per-32-K e8m0 block scales, gfx950 and gfx1250):
+(fp4/fp8 A.B with per-32-K e8m0 block scales, gfx950 and gfx1250; fp6 on the
+gfx1250 TDM pipelines comp_tdm, comp_tdm_v2 and comp_tdm_scheduled):
 
   MxGemmKernelConfig       -- describes one kernel; .name is byte-exact with the
                               codegen KERNEL_NAME (obtained by shelling the codegen
@@ -24,7 +25,19 @@ Data types (verified against ck_tile headers / example/ck_tile/42_mx_gemm):
   fp8 : ck_tile::fp8_t  == float8_e4m3_t (OCP e4m3, bias 7, on gfx950/gfx1250)
   fp4 : ck_tile::pk_fp4_t == pk_float4_e2m1_t (two e2m1 values packed per byte;
         low nibble = even-K element, high nibble = odd-K element)
-  C   : ck_tile::fp16_t
+  fp6 : ck_tile::pk_fp6x16_t (sixteen e2m3 values in 12 bytes; value k of a row at
+        bits 6k..6k+5 of its bytes, least significant first); K a multiple of 16
+  K   : a whole number of A and B storage elements (k_multiple: any K for fp8, even for
+        fp4, a multiple of 16 for fp6), the last e8m0 scale covering the K % 32 values
+        left. TDM V1/V2 run every such K; comp_tdm_scheduled the K its shape traits allow
+        (fp6 a multiple of 16, fp4/fp8 a multiple of 32 and at least the tile K, with the
+        instance's K tail); the other pipelines K a multiple of the tile K (and of 128 on
+        gfx1250). A kernel that does not run a K returns unsupported (rc -2).
+        MxGemmProblem.run_k pads K with zero A and B values (storage_k, or the
+        library's run_k: the smallest K the kernel runs); C stays the K product.
+  C   : ck_tile::fp16_t by default; c_datatype bf16 (ck_tile::bf16_t) or fp8 (OCP e4m3,
+        saturating at 448) for the pipelines that write them (every C type for
+        comp_tdm_scheduled, bf16 from fp6 for TDM V1/V2)
   scale: ck_tile::e8m0_t (biased exponent, byte e decodes to 2^(e-127); 127 == 1.0)
 """
 
@@ -41,6 +54,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -120,9 +134,69 @@ def _get_arch() -> str:
 
 # MX GEMM scales every 32 K-elements with one e8m0 byte.
 SCALE_BLOCK = 32
+# K values in an fp6 pack (12 bytes): fp6 K is a multiple of this.
+FP6_PACK_K = 16
+# K values in an A/B storage element: one fp8 byte, two fp4 values a byte, an fp6 pack.
+_K_PER_STORAGE_ELEMENT = {"fp8": 1, "fp4": 2, "fp6": FP6_PACK_K}
+
+
+def k_multiple(dtype: str) -> int:
+    """The multiple K must be for an A/B type: whole storage elements (1 for fp8, 2 for fp4,
+    16 for fp6). Which of those K a kernel runs, the kernel decides (rc -2 when it does not)."""
+    return _K_PER_STORAGE_ELEMENT[dtype]
+
+
+def storage_k(K: int, dtype: str) -> int:
+    """K rounded up to whole A/B storage elements: the K a problem of the type is padded to."""
+    m = k_multiple(dtype)
+    return -(-K // m) * m
+
+
+# Bits of one A/B value: value k of a packed row sits at bits k * bits .. (k + 1) * bits - 1 of
+# the row's bytes, least significant first.
+_BITS_PER_VALUE = {"fp8": 8, "fp4": 4, "fp6": 6}
+
+
+def pad_rows_k(rows: np.ndarray, dtype: str, from_k: int, to_k: int) -> np.ndarray:
+    """Packed A or B rows of from_k values each, extended with zero values to to_k values (both a
+    whole number of storage elements, as storage_k gives)."""
+    extra = (to_k - from_k) * _BITS_PER_VALUE[dtype] // 8
+    return np.pad(rows, ((0, 0), (0, extra))) if extra else rows
+
+
+def pad_scales_k(scales: np.ndarray, from_k: int, to_k: int) -> np.ndarray:
+    """E8M0 scale rows for from_k values, extended to ceil(to_k / 32) columns with 1.0 (127): the
+    scales of zero values, which only need to be finite."""
+    extra = -(-to_k // SCALE_BLOCK) - -(-from_k // SCALE_BLOCK)
+    return (
+        np.pad(scales, ((0, 0), (0, extra)), constant_values=E8M0_ONE)
+        if extra
+        else scales
+    )
+
+
+def zero_past_k(rows: np.ndarray, dtype: str, K: int) -> np.ndarray:
+    """Packed A or B rows ([rows, bytes] uint8) with every value at k >= K set to code 0 (+0 in
+    E4M3, E2M1 and E2M3), in place: the zero padding of a K padded for a kernel. Returns rows."""
+    byte, bit = divmod(_BITS_PER_VALUE[dtype] * K, 8)
+    if byte < rows.shape[1]:
+        if bit:
+            rows[:, byte] &= (1 << bit) - 1
+            byte += 1
+        rows[:, byte:] = 0
+    return rows
+
 
 # e8m0 byte for scale == 1.0 (2^(127-127)).
 E8M0_ONE = 127
+
+#: The C types (MxGemmKernelConfig.c_datatype; fp16 is the default).
+C_DTYPES = ("fp16", "bf16", "fp8")
+#: The numpy buffer the kernel writes C into: bf16 and fp8 as their raw bits.
+_C_BUFFER_DTYPES = {"fp16": np.float16, "bf16": np.uint16, "fp8": np.uint8}
+#: --verify's default tolerance (max|out - ref| / max|ref|) for a C type whose rounding step
+#: exceeds the sweep's default: one e4m3 step at the largest magnitude for fp8.
+C_DTYPE_VERIFY_TOL = {"fp8": 0.125}
 
 # =============================================================================
 # fp4 (e2m1) exact value grid, byte codes match pk_fp4 e2m1_to_fp32_table.
@@ -166,6 +240,27 @@ _FP4_VALUE_TO_CODE = {
     -3.0: 13,
     -4.0: 14,
     -6.0: 15,
+}
+
+# =============================================================================
+# fp6 (e2m3) values by 6-bit code (pk_fp6x16_t::fp6_e2m3_to_float): bit 5 the sign,
+# bits 4-3 the exponent (bias 1), bits 2-0 the mantissa; exponent 0 is m / 8.
+# =============================================================================
+_FP6_E2M3_VALUES = np.array(
+    [
+        (-1.0 if code & 0x20 else 1.0)
+        * (
+            ((code & 0x7) / 8.0)
+            if not (code >> 3) & 0x3
+            else (1.0 + (code & 0x7) / 8.0) * 2.0 ** (((code >> 3) & 0x3) - 1)
+        )
+        for code in range(64)
+    ],
+    dtype=np.float32,
+)
+# value -> 6-bit code (skip -0.0, code 32; +0.0 code 0 covers zero).
+_FP6_VALUE_TO_CODE = {
+    float(v): code for code, v in enumerate(_FP6_E2M3_VALUES) if code != 0x20
 }
 
 # =============================================================================
@@ -274,7 +369,8 @@ def float_to_e8m0(scale) -> np.ndarray:
 
 @dataclass
 class MxGemmKernelConfig:
-    datatype: str = "fp8"  # fp8 | fp4
+    datatype: str = "fp8"  # fp8 | fp4 | fp6 (fp6: the gfx1250 TDM pipelines)
+    c_datatype: Optional[str] = None  # None (fp16) | fp16 | bf16 | fp8
     layout: str = "rcr"  # a/b/c ; only rcr supported by mx_gemm
     gpu_target: Optional[str] = None
     pipeline: Optional[str] = None
@@ -321,6 +417,7 @@ class MxGemmKernelConfig:
             }
         return {
             **tuning,
+            **({"c_datatype": self.c_datatype} if self.c_datatype else {}),
             "datatype": self.datatype,
             "layout": self.layout,
             "gpu_target": arch,
@@ -420,6 +517,8 @@ class MxGemmKernelConfig:
         parts.append(f"{self.warp_m}x{self.warp_n}x{self.warp_k}")
         parts.append(f"{self.warp_tile_m}x{self.warp_tile_n}x{self.warp_tile_k}")
         name = "_".join(parts)
+        if self.c_datatype and self.c_datatype != "fp16":
+            name += f"_c{self.c_datatype}"
         try:
             extension = mx_pipeline_extension(pipeline)
         except Exception:  # noqa: BLE001  (the codegen, which loads the extensions, is absent)
@@ -438,7 +537,7 @@ class MxGemmKernelConfig:
                     self.tuning,
                     self.datatype,
                     self.datatype,
-                    "fp16",
+                    self.c_datatype or "fp16",
                 )
             except Exception:  # noqa: BLE001
                 pass
@@ -488,16 +587,41 @@ class MxGemmProblem:
     K: int
     k_batch: int = 1
 
+    # The multiple the K the kernel runs must be: whole scale groups by default, which every
+    # pipeline runs at whole tiles; k_multiple(dtype) for any K the A/B type stores (TDM V1/V2 K
+    # tails, fp6).
+    k_multiple: int = SCALE_BLOCK
+    # The K the kernel runs (None: K). A larger one pads K with zero A and B values, which leaves
+    # C the M x N x K product: storage_k for a K the type cannot store, a library's run_k for a K
+    # the kernel does not run.
+    run_k: Optional[int] = None
+
     def __post_init__(self):
-        if self.K % SCALE_BLOCK != 0:
-            raise ValueError(f"MX GEMM requires K % {SCALE_BLOCK} == 0, got K={self.K}")
+        if self.run_k is None:
+            self.run_k = self.K
+        if self.K <= 0 or self.run_k < self.K:
+            raise ValueError(
+                f"MX GEMM requires 0 < K <= run_k, got K={self.K}, run_k={self.run_k}"
+            )
+        if self.run_k % self.k_multiple != 0:
+            k = "K" if self.run_k == self.K else "run_k"
+            raise ValueError(
+                f"MX GEMM requires {k} % {self.k_multiple} == 0, got {k}={self.run_k}"
+            )
 
     @property
     def scale_k(self) -> int:
-        return self.K // SCALE_BLOCK
+        """E8M0 scales per row of the M x N x K product: ceil(K / 32)."""
+        return -(-self.K // SCALE_BLOCK)
+
+    @property
+    def run_scale_k(self) -> int:
+        """E8M0 scales per row the kernel reads: ceil(run_k / 32)."""
+        return -(-self.run_k // SCALE_BLOCK)
 
     @property
     def flops(self) -> int:
+        """The M x N x K product's: padding K adds no flops a caller asked for."""
         return 2 * self.M * self.N * self.K
 
 
@@ -541,6 +665,11 @@ class MxGemmDispatcherLib:
         if hasattr(lib, "dispatcher_get_kernel_count"):
             lib.dispatcher_get_kernel_count.restype = ctypes.c_int
         lib.dispatcher_cleanup.restype = None
+        # Libraries built before dispatcher_mx_run_k lack it (run_k then raises).
+        run_k = getattr(lib, "dispatcher_mx_run_k", None)
+        if run_k is not None:
+            run_k.restype = ctypes.c_int
+            run_k.argtypes = [ctypes.c_int] * 3
         lib.dispatcher_run_mx_gemm.restype = ctypes.c_int
         lib.dispatcher_run_mx_gemm.argtypes = [
             ctypes.c_void_p,  # A
@@ -558,6 +687,16 @@ class MxGemmDispatcherLib:
     def kernel_name(self) -> str:
         raw = self._lib.dispatcher_get_kernel_name()
         return raw.decode() if raw else ""
+
+    def run_k(self, M: int, N: int, K: int) -> int:
+        """The smallest K' >= K the kernel runs for an M x N x K' problem (dispatcher_mx_run_k),
+        or -2 if padding K cannot make it run the problem."""
+        run_k = getattr(self._lib, "dispatcher_mx_run_k", None)
+        if run_k is None:
+            raise RuntimeError(
+                f"{self.so_path.name} has no dispatcher_mx_run_k: rebuild the library"
+            )
+        return int(run_k(int(M), int(N), int(K)))
 
     def kernel_count(self) -> int:
         if hasattr(self._lib, "dispatcher_get_kernel_count"):
@@ -588,6 +727,24 @@ class MxGemmDispatcherLib:
             )
         sa = np.ascontiguousarray(scale_a, dtype=np.uint8)
         sb = np.ascontiguousarray(scale_b, dtype=np.uint8)
+        # The library reads every buffer at prob.run_k: [M or N, run_k values] packed A and B (when
+        # the type is known), [M or N, ceil(run_k / 32)] scales, and writes an [M, N] C of its own
+        # C type (the bytes it copies, whatever C's numpy dtype).
+        c_type = library_c_dtype(self.kernel_name())
+        c_bytes = np.dtype(_C_BUFFER_DTYPES[c_type]).itemsize
+        want = {
+            "scale_a": (sa.nbytes, prob.M * prob.run_scale_k),
+            "scale_b": (sb.nbytes, prob.N * prob.run_scale_k),
+            "C": (C.nbytes, prob.M * prob.N * c_bytes),
+        }
+        if self._dtype in _BITS_PER_VALUE:
+            row = prob.run_k * _BITS_PER_VALUE[self._dtype] // 8
+            want.update(A=(A.nbytes, prob.M * row), B=(B.nbytes, prob.N * row))
+        short = [f"{k} {got} < {need}" for k, (got, need) in want.items() if got < need]
+        if short:
+            raise ValueError(
+                f"buffers too small for K={prob.run_k}: {', '.join(short)}"
+            )
         tms = ctypes.c_float(0.0)
         rc = self._lib.dispatcher_run_mx_gemm(
             A.ctypes.data_as(ctypes.c_void_p),
@@ -597,7 +754,7 @@ class MxGemmDispatcherLib:
             sb.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
             int(prob.M),
             int(prob.N),
-            int(prob.K),
+            int(prob.run_k),
             int(prob.k_batch),
             ctypes.byref(tms),
         )
@@ -717,6 +874,31 @@ def quantize_fp4_packed(vals: np.ndarray) -> np.ndarray:
     return ((hi << 4) | (lo & 0x0F)).astype(np.uint8)
 
 
+def quantize_fp6_packed(vals: np.ndarray) -> np.ndarray:
+    """[M,K] grid floats -> packed pk_fp6x16_t bytes [M,3K//4].
+
+    Value k of a row sits at bits 6k..6k+5 of the row's bytes, least significant first,
+    so every 4 values fill 3 bytes and every 16 values one 12-byte pk_fp6x16_t.
+    """
+    M, K = vals.shape
+    assert K % FP6_PACK_K == 0, "fp6 packs 16 K elements in 12 bytes"
+    codes = _map_grid_to_bytes(vals, _FP6_VALUE_TO_CODE, "fp6 e2m3")
+    c = codes.reshape(M, K // 4, 4).astype(np.uint32)
+    word = c[..., 0] | (c[..., 1] << 6) | (c[..., 2] << 12) | (c[..., 3] << 18)
+    out = np.stack([word & 0xFF, (word >> 8) & 0xFF, (word >> 16) & 0xFF], axis=-1)
+    return out.astype(np.uint8).reshape(M, 3 * K // 4)
+
+
+def dequantize_fp6_packed(packed: np.ndarray, K: int) -> np.ndarray:
+    """Packed pk_fp6x16_t bytes [M,3K//4] -> [M,K] float values."""
+    p = np.asarray(packed, dtype=np.uint8)
+    M = p.shape[0]
+    b = p.reshape(M, K // 4, 3).astype(np.uint32)
+    word = b[..., 0] | (b[..., 1] << 8) | (b[..., 2] << 16)
+    codes = np.stack([(word >> (6 * j)) & 0x3F for j in range(4)], axis=-1)
+    return _FP6_E2M3_VALUES[codes.reshape(M, K)]
+
+
 def dequantize_fp4_packed(packed: np.ndarray, K: int) -> np.ndarray:
     """Packed pk_fp4 bytes [M,K//2] -> [M,K] float grid values."""
     p = np.asarray(packed, dtype=np.uint8)
@@ -734,28 +916,103 @@ def dequantize_fp4_packed(packed: np.ndarray, K: int) -> np.ndarray:
 # =============================================================================
 
 
-def mx_gemm_reference(A_deq, B_deq, scale_a_byte, scale_b_byte, prob: MxGemmProblem):
+def round_to_bf16(x) -> np.ndarray:
+    """float32 values rounded to bf16 (to nearest, ties to even), as float32."""
+    u = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32).astype(np.uint64)
+    u = ((u + 0x7FFF + ((u >> 16) & 1)) >> 16) << 16
+    return u.astype(np.uint32).view(np.float32)
+
+
+def bf16_bits_to_float(bits) -> np.ndarray:
+    """Raw bf16 bits (uint16) -> float32 values, preserving shape."""
+    b = np.ascontiguousarray(bits, dtype=np.uint16).astype(np.uint32)
+    return (b << 16).view(np.float32)
+
+
+def round_to_fp8_e4m3(x) -> np.ndarray:
+    """float32 values rounded to OCP e4m3 (to nearest, ties to even, saturating at 448), as
+    float32: a step of 2^(e - 3) in the binade of 2^e, 2^-9 below 2^-6."""
+    x = np.asarray(x, dtype=np.float32)
+    a = np.minimum(np.abs(x), np.float32(448.0))
+    e = np.floor(np.log2(np.maximum(a, np.float32(2.0**-6))))
+    step = np.exp2(e - 3).astype(np.float32)
+    q = np.minimum(np.round(a / step) * step, np.float32(448.0))
+    return np.copysign(q, x).astype(np.float32)
+
+
+def decode_fp8_e4m3(bytes_arr) -> np.ndarray:
+    """Raw OCP e4m3 bytes (uint8) -> float32 values, every code (0x7F and 0xFF are NaN)."""
+    b = np.asarray(bytes_arr, dtype=np.uint8).astype(np.int32)
+    exp = (b >> 3) & 0xF
+    man = (b & 0x7).astype(np.float32)
+    mag = np.where(
+        exp == 0, man / 8.0 * 2.0**-6, (1.0 + man / 8.0) * np.exp2(exp - 7.0)
+    )
+    mag = np.where((exp == 15) & (man == 7), np.nan, mag)
+    return np.where(b >> 7, -mag, mag).astype(np.float32)
+
+
+def round_to_c(C, c_dtype: Optional[str] = "fp16") -> np.ndarray:
+    """float32 C rounded as the kernel stores it: float16 for fp16 (or None, the default C),
+    else float32 values on the C type's grid."""
+    c_dtype = c_dtype or "fp16"
+    if c_dtype == "fp16":
+        return np.asarray(C, dtype=np.float32).astype(np.float16)
+    if c_dtype == "bf16":
+        return round_to_bf16(C)
+    if c_dtype == "fp8":
+        return round_to_fp8_e4m3(C)
+    raise ValueError(f"c_dtype must be one of {C_DTYPES}, got {c_dtype!r}")
+
+
+def decode_c(buffer, c_dtype: Optional[str] = "fp16") -> np.ndarray:
+    """The kernel's C buffer as values: the float16 buffer itself for fp16 (or None), else
+    float32."""
+    c_dtype = c_dtype or "fp16"
+    if c_dtype == "fp16":
+        return buffer
+    if c_dtype == "bf16":
+        return bf16_bits_to_float(buffer)
+    if c_dtype == "fp8":
+        return decode_fp8_e4m3(buffer)
+    raise ValueError(f"c_dtype must be one of {C_DTYPES}, got {c_dtype!r}")
+
+
+def mx_gemm_reference(
+    A_deq,
+    B_deq,
+    scale_a_byte,
+    scale_b_byte,
+    prob: MxGemmProblem,
+    c_dtype: Optional[str] = "fp16",
+):
     """C[m,n] = sum_kb sa[m,kb]*sb[n,kb] * sum_{j in block} A[m,kb*32+j]*B[kb*32+j,n].
 
     A_deq: [M,K] dequantized floats (logical, unscaled A values).
     B_deq: [K,N] dequantized floats (logical, unscaled B values).
-    scale_a_byte: e8m0 bytes [M, K/32] ; scale_b_byte: e8m0 bytes [N, K/32].
-    Accumulated in fp32, returned as fp16 (kernel output dtype).
+    scale_a_byte: e8m0 bytes [M, ceil(K/32)] ; scale_b_byte: e8m0 bytes [N, ceil(K/32)];
+    a last, partial group's scale covers the K % 32 values left. Columns past ceil(K/32) (the
+    scales of a padded K, prob.run_scale_k) are ignored.
+    Accumulated in fp32, rounded to the C type (round_to_c: fp16 as float16).
     """
     M, N, K = prob.M, prob.N, prob.K
     nkb = prob.scale_k
     A = np.asarray(A_deq, dtype=np.float32).reshape(M, K)
     B = np.asarray(B_deq, dtype=np.float32).reshape(K, N)
-    sa = e8m0_to_float(scale_a_byte).reshape(M, nkb)  # [M, K/32]
-    sb = e8m0_to_float(scale_b_byte).reshape(N, nkb)  # [N, K/32]
+    sa = e8m0_to_float(
+        np.asarray(scale_a_byte).reshape(M, -1)[:, :nkb]
+    )  # [M, ceil(K/32)]
+    sb = e8m0_to_float(
+        np.asarray(scale_b_byte).reshape(N, -1)[:, :nkb]
+    )  # [N, ceil(K/32)]
 
     # Scale A per (m, K-block) and B per (n, K-block). Expand block scales to K.
-    sa_k = np.repeat(sa, SCALE_BLOCK, axis=1)  # [M, K]
-    sb_k = np.repeat(sb, SCALE_BLOCK, axis=1)  # [N, K]
+    sa_k = np.repeat(sa, SCALE_BLOCK, axis=1)[:, :K]  # [M, K]
+    sb_k = np.repeat(sb, SCALE_BLOCK, axis=1)[:, :K]  # [N, K]
     A_scaled = A * sa_k  # [M, K]
     B_scaled = (B.T * sb_k).T  # [K, N]
     C = A_scaled.astype(np.float32) @ B_scaled.astype(np.float32)  # [M, N]
-    return C.astype(np.float16)
+    return round_to_c(C, c_dtype)
 
 
 # =============================================================================
@@ -763,62 +1020,99 @@ def mx_gemm_reference(A_deq, B_deq, scale_a_byte, scale_b_byte, prob: MxGemmProb
 # =============================================================================
 
 
+def library_c_dtype(kernel_name: str) -> str:
+    """The C type of a kernel from its name's _c<type> token (the codegen's non-default C
+    suffix), else fp16."""
+    match = re.search(r"_c(bf16|fp8)(?=_|$)", kernel_name)
+    return match.group(1) if match else "fp16"
+
+
 class GpuMxGemmRunner:
-    def __init__(self, so_path: Path, dtype: str = "fp8", arch: Optional[str] = None):
+    def __init__(
+        self,
+        so_path: Path,
+        dtype: str = "fp8",
+        arch: Optional[str] = None,
+        c_dtype: Optional[str] = None,
+    ):
         # The fp8 numpy reference (quantize_fp8/dequantize_fp8) emits OCP e4m3
         # bytes; that only matches the device when the lib was compiled with
         # CK_TILE_USE_OCP_FP8 == 1 (the gfx950 default). Guard loudly so an
         # FNUZ arch can't silently diverge from the reference.
         arch = arch or _get_arch()
-        if dtype == "fp8":
+        self._lib = MxGemmDispatcherLib(so_path, dtype=dtype, arch=arch)
+        # The C type the library was built with: its kernel name's _c<type> token (none for
+        # fp16). A c_dtype given must match it: the library writes M * N elements of its type.
+        built = library_c_dtype(self._lib.kernel_name())
+        if c_dtype is not None and c_dtype != built:
+            raise ValueError(
+                f"c_dtype {c_dtype!r} does not match the library's C type {built!r}"
+            )
+        if dtype == "fp8" or built == "fp8":
             assert_fp8_ocp_supported(arch)
-        self._lib = MxGemmDispatcherLib(so_path)
         self.dtype = dtype
         self.arch = arch
+        self.c_dtype = built
 
     @property
     def kernel_name(self) -> str:
         return self._lib.kernel_name()
 
+    def run_k(self, M: int, N: int, K: int) -> int:
+        """The smallest K' >= K the kernel runs for an M x N x K' problem, or -2 (run_k of the
+        library)."""
+        return self._lib.run_k(M, N, K)
+
     def make_inputs(self, prob: MxGemmProblem, scale: float = 1.0, seed: int = 0):
         """Generate grid-exact A/B and e8m0 scales.
 
-        Returns (A_deq[M,K], B_deq[K,N], A_bytes, B_bytes, sa_bytes[M,K/32],
-        sb_bytes[N,K/32]). A_bytes/B_bytes are the raw device buffers.
+        Returns (A_deq[M,K], B_deq[K,N], A_bytes, B_bytes, sa_bytes[M,ceil(run_k/32)],
+        sb_bytes[N,ceil(run_k/32)]). A_bytes/B_bytes are the raw device buffers, rows of
+        prob.run_k values with zeros past K.
         scale is a single power-of-two applied uniformly (1.0 == e8m0 byte 127).
         """
         M, N, K = prob.M, prob.N, prob.K
         rng = np.random.default_rng(seed)
-        # Draw from a small grid that is exact in both fp8 e4m3 and fp4 e2m1.
+        # Draw from a small grid that is exact in fp8 e4m3, fp6 e2m3 and fp4 e2m1.
         grid = np.array(
             [-2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0], dtype=np.float32
         )
         A_deq = rng.choice(grid, size=(M, K)).astype(np.float32)
         B_deq = rng.choice(grid, size=(K, N)).astype(np.float32)
+        pad = ((0, 0), (0, prob.run_k - K))
+        A_run = np.pad(A_deq, pad) if prob.run_k > K else A_deq  # [M, run_k]
+        # B stored col-major (rcr) => [N, run_k] row-major values.
+        B_run = np.pad(B_deq.T, pad) if prob.run_k > K else B_deq.T
 
         if self.dtype == "fp8":
-            A_bytes = quantize_fp8(A_deq)  # [M,K] uint8
-            # B stored col-major (rcr) => [N,K] row-major bytes.
-            B_bytes = quantize_fp8(B_deq.T)  # [N,K] uint8
+            A_bytes = quantize_fp8(A_run)  # [M,run_k] uint8
+            B_bytes = quantize_fp8(B_run)  # [N,run_k] uint8
         elif self.dtype == "fp4":
-            A_bytes = quantize_fp4_packed(A_deq)  # [M,K//2] uint8
-            B_bytes = quantize_fp4_packed(B_deq.T)  # [N,K//2] uint8
+            A_bytes = quantize_fp4_packed(A_run)  # [M,run_k//2] uint8
+            B_bytes = quantize_fp4_packed(B_run)  # [N,run_k//2] uint8
+        elif self.dtype == "fp6":
+            A_bytes = quantize_fp6_packed(A_run)  # [M,3run_k//4] uint8
+            B_bytes = quantize_fp6_packed(B_run)  # [N,3run_k//4] uint8
         else:
             raise ValueError(f"unsupported dtype {self.dtype}")
 
         sbyte = int(float_to_e8m0(np.float32(scale)))
-        sa_bytes = np.full((M, prob.scale_k), sbyte, dtype=np.uint8)
-        sb_bytes = np.full((N, prob.scale_k), sbyte, dtype=np.uint8)
+        sa_bytes = np.full((M, prob.run_scale_k), sbyte, dtype=np.uint8)
+        sb_bytes = np.full((N, prob.run_scale_k), sbyte, dtype=np.uint8)
         return A_deq, B_deq, A_bytes, B_bytes, sa_bytes, sb_bytes
 
     def run(self, prob: MxGemmProblem, A_bytes, B_bytes, sa_bytes, sb_bytes):
-        C = np.zeros((prob.M, prob.N), dtype=np.float16)
+        """C as values: float16 for an fp16 C, else float32 (decode_c)."""
+        C = np.zeros((prob.M, prob.N), dtype=_C_BUFFER_DTYPES[self.c_dtype])
         t = self._lib.run(A_bytes, B_bytes, C, sa_bytes, sb_bytes, prob)
-        return MxGemmResult(C=C, time_ms=t, kernel_name=self.kernel_name)
+        return MxGemmResult(
+            C=decode_c(C, self.c_dtype), time_ms=t, kernel_name=self.kernel_name
+        )
 
-    @staticmethod
-    def reference(A_deq, B_deq, sa_bytes, sb_bytes, prob: MxGemmProblem):
-        return mx_gemm_reference(A_deq, B_deq, sa_bytes, sb_bytes, prob)
+    def reference(self, A_deq, B_deq, sa_bytes, sb_bytes, prob: MxGemmProblem):
+        return mx_gemm_reference(
+            A_deq, B_deq, sa_bytes, sb_bytes, prob, c_dtype=self.c_dtype
+        )
 
 
 # =============================================================================
@@ -1022,12 +1316,14 @@ def expand_mx_sweep(
     layout: str = "rcr",
     max_instances: Optional[int] = None,
     seed: Optional[int] = None,
+    c_datatype: Optional[str] = None,
 ) -> List[MxGemmKernelConfig]:
     """TE JSON sweep config -> [MxGemmKernelConfig].
 
     Enumerates with the Old-TE MxGemmKernelBuilder (the validated and sampled
     list its CMake --list_kernels step builds), so a bridge sweep runs exactly
     the kernels of an Old-TE build of the same JSON, dtype and max_instances.
+    c_datatype (None: fp16) drops the kernels whose pipeline does not write it.
     """
     config_path = Path(config_path)
     if not config_path.is_file():
@@ -1044,6 +1340,7 @@ def expand_mx_sweep(
             config_json=str(config_path),
             max_instances=max_instances,
             seed=seed,
+            c_datatype=c_datatype,
         )
         kernels = builder._get_sampled_kernel_list()
     k_block_per_cu = int(builder.config.get("k_block_per_cu", 1))
@@ -1055,6 +1352,7 @@ def expand_mx_sweep(
         )
         cfg = MxGemmKernelConfig(
             datatype=dtype,
+            c_datatype=c_datatype,
             layout=layout,
             gpu_target=arch,
             pipeline=pipeline,

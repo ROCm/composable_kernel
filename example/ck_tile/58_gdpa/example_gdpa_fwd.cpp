@@ -40,7 +40,10 @@ int main(int argc, char* argv[])
                 "'xt:window_size', xformer style masking from top-left, window_size negative is "
                 "causal, positive is swa\n"
                 "'xb:window_size', xformer style masking from bottom-r, window_size negative is "
-                "causal, positive is swa")
+                "causal, positive is swa\n"
+                "'c:len[,causal][,self]', the context / target mask: the first len positions of "
+                "a batch are its context, which every query takes (a context query with causal "
+                "up to its own key); a target query takes its own key too with self")
         .insert("prenorm",
                 "0",
                 "1: the pre-norm block in the kernel, O = RMSNorm(GDPA(LN(Q), K, V) + LN(Q)), "
@@ -56,6 +59,16 @@ int main(int argc, char* argv[])
                 "0",
                 "group mode, batches on shared keys: n > 0, every n batches in a row take one "
                 "batch of keys; n < 0, batch b takes key batch b modulo ceil(b / |n|)")
+        .insert("attn_mask",
+                "",
+                "a bit mask of (query, key) pairs: '<density>[,random|block|holes][,loose]'.\n"
+                "density: the share of pairs kept. random: every pair on its own; block: a run "
+                "of a query tile's key tiles kept whole; holes: each key tile of a query tile "
+                "whole or not at all.\n"
+                "loose: the mask names every key tile (nothing skipped, every pair tested)")
+        .insert("context_bits",
+                "0",
+                "1: the context / target mask (-mask=c:...) given as the bit mask of its pairs")
         .insert("prec", "bf16", "data type: fp16/bf16")
         .insert("init", "nf", "init method. uf: uniform floats, ui: uniform integers, nf: normal")
         .insert("seed", "11939", "random seed of the inputs")
@@ -94,6 +107,29 @@ int main(int argc, char* argv[])
     problem.norm_eps         = arg_parser.get_float("norm_eps");
     problem.q_encodings      = arg_parser.get_int("q_enc");
     problem.kv_share         = arg_parser.get_int("kv_share");
+    problem.context_as_bits  = arg_parser.get_bool("context_bits");
+    {
+        // "<density>[,<shape>][,loose]"
+        std::string spec = arg_parser.get_str("attn_mask");
+        if(!spec.empty())
+        {
+            const auto take = [&]() {
+                const auto comma       = spec.find(',');
+                const std::string head = spec.substr(0, comma);
+                spec = comma == std::string::npos ? std::string{} : spec.substr(comma + 1);
+                return head;
+            };
+            problem.attn_mask_density = std::stof(take());
+            while(!spec.empty())
+            {
+                const std::string word = take();
+                if(word == "loose")
+                    problem.attn_mask_loose = true;
+                else
+                    problem.attn_mask_shape = word;
+            }
+        }
+    }
 
     gdpa_fwd_run_config config;
     config.verify      = arg_parser.get_int("v");

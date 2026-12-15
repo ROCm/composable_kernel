@@ -145,6 +145,36 @@ struct GridwiseGemm_xdl_cshuffle_base
     using ThisThreadBlock               = ThisThreadBlock<BlockSize>;
     static constexpr index_t NumDTensor = DsDataType::Size();
 
+    // TDM pads LDS at a power-of-two byte interval, and in the transposed
+    // layout that interval is built from the LDS row size. A TDM-loaded
+    // transposed tile therefore uses a power-of-two row size, which can
+    // exceed MPerBlock / NPerBlock. So the extra columns are written to
+    // LDS but never read.
+    static constexpr index_t MLdsRowSize =
+        UseTdmA ? math::next_power_of_two<MPerBlock>() : MPerBlock;
+    static constexpr index_t NLdsRowSize =
+        UseTdmB ? math::next_power_of_two<NPerBlock>() : NPerBlock;
+
+    // Exposes the first Length columns of a (K, LdsLength) LDS descriptor.
+    // The element space still covers the LdsLength columns the TDM box writes.
+    template <index_t Length, index_t LdsLength, typename Desc>
+    __host__ __device__ static constexpr auto FixLdsRowSize(const Desc& desc)
+    {
+        if constexpr(LdsLength == Length)
+        {
+            return desc;
+        }
+        else
+        {
+            return transform_tensor_descriptor(
+                desc,
+                make_tuple(make_pass_through_transform(desc.GetLength(I0)),
+                           make_slice_transform(Number<LdsLength>{}, I0, Number<Length>{})),
+                make_tuple(Sequence<0>{}, Sequence<1>{}),
+                make_tuple(Sequence<0>{}, Sequence<1>{}));
+        }
+    }
+
     static constexpr index_t APackedSize = []() {
         if constexpr(IsMxGemm)
         {
@@ -176,6 +206,7 @@ struct GridwiseGemm_xdl_cshuffle_base
             return packed_size_v<BDataType>;
         }
     }();
+
     template <typename DeviceArch>
     __device__ __host__ static constexpr auto
     GetABlockDescriptor_AK0PerBlock_MPerBlock_AK1(DeviceArch)
@@ -391,12 +422,13 @@ struct GridwiseGemm_xdl_cshuffle_base
             {
                 constexpr auto PaddingSize = MPerXdl;
                 constexpr index_t NumKPerLdsBlock =
-                    get_n_lds_banks(gfx125_t{}) * 4 / (MPerBlock * sizeof(ADataType));
+                    get_n_lds_banks(gfx125_t{}) * 4 / (MLdsRowSize * sizeof(ADataType));
                 if constexpr(NumKPerLdsBlock <= 1)
                 {
-                    constexpr auto base_desc = make_naive_tensor_descriptor(
-                        make_tuple(Number<KPerBlock>{}, Number<MPerBlock>{}),
-                        make_tuple(Number<MPerBlock + PaddingSize>{}, I1));
+                    constexpr auto base_desc =
+                        FixLdsRowSize<MPerBlock, MLdsRowSize>(make_naive_tensor_descriptor(
+                            make_tuple(Number<KPerBlock>{}, Number<MLdsRowSize>{}),
+                            make_tuple(Number<MLdsRowSize + PaddingSize>{}, I1)));
 
                     return transform_tensor_descriptor(
                         base_desc,
@@ -410,19 +442,20 @@ struct GridwiseGemm_xdl_cshuffle_base
                     constexpr auto base_desc = make_naive_tensor_descriptor(
                         make_tuple(Number<KPerBlock / NumKPerLdsBlock>{},
                                    Number<NumKPerLdsBlock>{},
-                                   Number<MPerBlock>{}),
-                        make_tuple(Number<(MPerBlock * NumKPerLdsBlock) + PaddingSize>{},
-                                   Number<MPerBlock>{},
+                                   Number<MLdsRowSize>{}),
+                        make_tuple(Number<(MLdsRowSize * NumKPerLdsBlock) + PaddingSize>{},
+                                   Number<MLdsRowSize>{},
                                    I1));
 
-                    constexpr auto base_desc_k_m = transform_tensor_descriptor(
-                        base_desc,
-                        make_tuple(
-                            make_merge_transform_v3_division_mod(make_tuple(
-                                Number<KPerBlock / NumKPerLdsBlock>{}, Number<NumKPerLdsBlock>{})),
-                            make_pass_through_transform(Number<MPerBlock>{})),
-                        make_tuple(Sequence<0, 1>{}, Sequence<2>{}),
-                        make_tuple(Sequence<0>{}, Sequence<1>{}));
+                    constexpr auto base_desc_k_m =
+                        FixLdsRowSize<MPerBlock, MLdsRowSize>(transform_tensor_descriptor(
+                            base_desc,
+                            make_tuple(make_merge_transform_v3_division_mod(
+                                           make_tuple(Number<KPerBlock / NumKPerLdsBlock>{},
+                                                      Number<NumKPerLdsBlock>{})),
+                                       make_pass_through_transform(Number<MLdsRowSize>{})),
+                            make_tuple(Sequence<0, 1>{}, Sequence<2>{}),
+                            make_tuple(Sequence<0>{}, Sequence<1>{})));
 
                     return transform_tensor_descriptor(
                         base_desc_k_m,
@@ -820,12 +853,13 @@ struct GridwiseGemm_xdl_cshuffle_base
             {
                 constexpr auto PaddingSize = NPerXdl;
                 constexpr index_t NumKPerLdsBlock =
-                    get_n_lds_banks(gfx125_t{}) * 4 / (NPerBlock * sizeof(BDataType));
+                    get_n_lds_banks(gfx125_t{}) * 4 / (NLdsRowSize * sizeof(BDataType));
                 if constexpr(NumKPerLdsBlock <= 1)
                 {
-                    constexpr auto base_desc = make_naive_tensor_descriptor(
-                        make_tuple(Number<KPerBlock>{}, Number<NPerBlock>{}),
-                        make_tuple(Number<NPerBlock + PaddingSize>{}, I1));
+                    constexpr auto base_desc =
+                        FixLdsRowSize<NPerBlock, NLdsRowSize>(make_naive_tensor_descriptor(
+                            make_tuple(Number<KPerBlock>{}, Number<NLdsRowSize>{}),
+                            make_tuple(Number<NLdsRowSize + PaddingSize>{}, I1)));
 
                     return transform_tensor_descriptor(
                         base_desc,
@@ -839,19 +873,20 @@ struct GridwiseGemm_xdl_cshuffle_base
                     constexpr auto base_desc = make_naive_tensor_descriptor(
                         make_tuple(Number<KPerBlock / NumKPerLdsBlock>{},
                                    Number<NumKPerLdsBlock>{},
-                                   Number<NPerBlock>{}),
-                        make_tuple(Number<(NPerBlock * NumKPerLdsBlock) + PaddingSize>{},
-                                   Number<NPerBlock>{},
+                                   Number<NLdsRowSize>{}),
+                        make_tuple(Number<(NLdsRowSize * NumKPerLdsBlock) + PaddingSize>{},
+                                   Number<NLdsRowSize>{},
                                    I1));
 
-                    constexpr auto base_desc_k_n = transform_tensor_descriptor(
-                        base_desc,
-                        make_tuple(
-                            make_merge_transform_v3_division_mod(make_tuple(
-                                Number<KPerBlock / NumKPerLdsBlock>{}, Number<NumKPerLdsBlock>{})),
-                            make_pass_through_transform(Number<NPerBlock>{})),
-                        make_tuple(Sequence<0, 1>{}, Sequence<2>{}),
-                        make_tuple(Sequence<0>{}, Sequence<1>{}));
+                    constexpr auto base_desc_k_n =
+                        FixLdsRowSize<NPerBlock, NLdsRowSize>(transform_tensor_descriptor(
+                            base_desc,
+                            make_tuple(make_merge_transform_v3_division_mod(
+                                           make_tuple(Number<KPerBlock / NumKPerLdsBlock>{},
+                                                      Number<NumKPerLdsBlock>{})),
+                                       make_pass_through_transform(Number<NLdsRowSize>{})),
+                            make_tuple(Sequence<0, 1>{}, Sequence<2>{}),
+                            make_tuple(Sequence<0>{}, Sequence<1>{})));
 
                     return transform_tensor_descriptor(
                         base_desc_k_n,

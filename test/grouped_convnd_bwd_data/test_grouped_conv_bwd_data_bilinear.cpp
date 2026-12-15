@@ -290,6 +290,13 @@ class TestGroupedConvndBwdData : public ::testing::Test
                     continue;
                 }
 
+                // Poison E before every instance (0xFF bytes are NaN for fp32/fp16/bf16): an
+                // instance that leaves pixels unwritten without zeroing them must fail
+                // verification.
+                ck::hip_check_error(
+                    hipMemset(in_device_buf.GetDeviceBuffer(),
+                              0xFF,
+                              sizeof(InDataType) * in_device.mDesc.GetElementSpaceSize()));
                 float avg_time = invoker_ptr->Run(argument_ptr.get(), StreamConfig{nullptr, false});
                 in_device_buf.FromDevice(in_device.mData.data());
 
@@ -370,6 +377,12 @@ TYPED_TEST(TestGroupedConvndBwdData3d, Test3D)
         {3, 1, 1, 1, 1, {3, 3, 3}, {32, 32, 32}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}});
     this->conv_params.push_back(
         {3, 1, 1, 4, 4, {3, 3, 3}, {14, 28, 28}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}});
+    // Stride > 1 without gaps (stride <= filter, every pixel is reached): every pixel must be
+    // written by the epilogue, with no zero-out beforehand.
+    this->conv_params.push_back(
+        {3, 1, 2, 16, 16, {3, 3, 3}, {8, 8, 8}, {2, 2, 2}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}});
+    this->conv_params.push_back(
+        {3, 1, 2, 16, 16, {3, 3, 3}, {6, 8, 8}, {1, 2, 2}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}});
     this->Run();
 }
 

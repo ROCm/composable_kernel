@@ -57,8 +57,7 @@ const std::vector<M64Case> kCases = {
      0},
     // window_generic is the mask type that selects the GenericMask (mg) kernels. It aligns the
     // window to the bottom right, the same as the top left here because Q and K lengths match.
-    // The window is wider than the 256 keys qr_tdm_pingpong keeps from qr_tdm_sched
-    // (GFX125_QR_TDM_PINGPONG_LOCAL_WINDOW in the codegen).
+    // (a window wide enough for the dispatch to give it to qr_tdm_sched)
     {"D128Window", 128, 4, 2, {1000, 777}, {1000, 777}, mask_enum::window_generic, 300, 7},
 };
 

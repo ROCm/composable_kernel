@@ -56,6 +56,7 @@
 #include "ck_tile/core/arch/mma/wmma/wmma.hpp"
 #include "ck_tile/core/arch/mma/wmma/wmma_gfx11.hpp"
 #include "ck_tile/core/arch/mma/wmma/wmma_gfx12.hpp"
+#include "ck_tile/core/arch/mma/wmma/wmma_gfx1250_f8_16x16x128.hpp"
 #include "ck_tile/core/arch/mma/wmma/wmma_selector.hpp"
 #include "ck_tile/core/arch/mma/wmma/wmma_traits.hpp"
 #include "ck_tile/core/arch/mma/wmma/wmma_transforms.hpp"

@@ -5,13 +5,9 @@
 // Shared by the comp_tdm_scheduled GPU tests: instance aliases, the sparse check inputs, a
 // device run and the bitwise check against reference_mx_gemm_tdm_scheduled.
 
-#include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <random>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -75,7 +71,7 @@ struct WithTailNum<ck_tile::MxGemmKernel<Partitioner, P, Epilogue>, T>
 };
 
 /// Calls f(WithTailNum<Kernel, T>{}) with T the TailNum of K: the pipeline's TailHandler picks
-/// TailNumber::One or Two from the loop's tile count on the host.
+/// TailNumber::One or Two (Three with 3 LDS buffers) from the loop's tile count on the host.
 template <typename Kernel, typename F>
 auto for_tail_num(index_t K, F&& f)
 {
@@ -103,117 +99,67 @@ template <typename A,
 using Kernel =
     KernelOf<Pipeline<A, B, O, TileM, TileN, TileK, WarpM, WarpN, AtomM, Tuning, Traits>>;
 
-/// A tuning: the cluster (CX N tiles by CY M tiles), then the policy's knobs with its defaults:
-/// GL2 prefetch distance, PrefetchLdsRead, SplitBLdsRead, InterleaveLdsRegions.
-template <index_t CX,
-          index_t CY,
-          index_t Gl2      = 4,
-          bool LdsPrefetch = true,
-          bool SplitB      = true,
-          bool Interleave  = true>
+/// A tuning: the cluster (CX N tiles by CY M tiles) and the policy, by default read-ahead with B
+/// read in two halves and GL2 prefetch distance 4 (the policy's own defaults).
+template <index_t CX, index_t CY, class TuningPolicy = ck_tile::MxTdmScheduledSplitBReadPolicy<>>
 struct Tu
 {
     using Cluster = ck_tile::sequence<CY, CX, 1>;
-    using Policy =
-        ck_tile::MxGemmPipelineAgBgCrCompTDMScheduledPolicy<Gl2, LdsPrefetch, SplitB, Interleave>;
+    using Policy  = TuningPolicy;
 };
+
+// The policies by how a K step reads A and B from LDS, each with its knobs in order.
+/// Read-ahead with B read in two halves: GL2 prefetch distance, InterleaveLdsRegions, LdsBuffers.
+template <index_t Gl2 = 4, bool Interleave = true, index_t LdsBuffers = 2>
+using SplitB = ck_tile::MxTdmScheduledSplitBReadPolicy<Gl2, Interleave, LdsBuffers>;
+
+/// Read-ahead with B read whole: GL2 prefetch distance, InterleaveLdsRegions, LdsBuffers,
+/// GroupLdsReads.
+template <index_t Gl2 = 4, bool Interleave = true, index_t LdsBuffers = 2, bool GroupReads = false>
+using ReadAhead = ck_tile::MxTdmScheduledReadAheadPolicy<Gl2, Interleave, LdsBuffers, GroupReads>;
+
+/// Direct reads: GL2 prefetch distance, InterleaveLdsRegions, LdsBuffers, RegisterScales.
+template <index_t Gl2         = 4,
+          bool Interleave     = true,
+          index_t LdsBuffers  = 2,
+          bool RegisterScales = false>
+using DirectReads =
+    ck_tile::MxTdmScheduledDirectReadsPolicy<Gl2, Interleave, LdsBuffers, RegisterScales>;
 
 template <bool EdgeM, bool EdgeN, index_t TailSteps>
 using Shape = ck_tile::MxTdmScheduledGemmTraits<EdgeM, EdgeN, false, false, false, TailSteps>;
 
-/// The sparse check: A and B nonzero only in a few 128-K steps
-/// (the first and last, both sides of the first and last tile boundaries, then random ones up to
-/// 12), FP4 all 16 codes with E8M0 2^-2..2^1, 8-bit +-(1 + m / 2^bits) * 2^e, e in {-1, 0}, with
-/// E8M0 2^-1..2^0. An alpha of 2^-6 is folded into the scales, 2^-3 on each operand
-/// (kSparseScaleShift), which keeps E in FP8 range. Every FP32 partial sum is exact, so E is
-/// checked bit for bit at any K, and at any scale shift that keeps the sums finite and normal.
-struct Inputs
-{
-    std::vector<uint8_t> a;       // M rows of row_bytes<A>(K)
-    std::vector<uint8_t> b;       // N rows
-    std::vector<uint8_t> a_scale; // K-major
-    std::vector<uint8_t> b_scale; // K-major
-};
+/// FP6 on the small tuning's tile, bf16 out: 64x128x512, 2x2 waves, the 16x16 atom.
+template <typename Tuning, typename Traits>
+using Fp6Small = Kernel<ck_tile::pk_fp6x16_t,
+                        ck_tile::pk_fp6x16_t,
+                        ck_tile::bf16_t,
+                        64,
+                        128,
+                        512,
+                        2,
+                        2,
+                        16,
+                        Tuning,
+                        Traits>;
 
-/// The E8M0 exponent offset of each operand's scales in the sparse check: alpha 2^-6.
-inline constexpr int kSparseScaleShift = -3;
+/// FP6 on the MAB tuning's tile, bf16 out: 256x16x512, 4x1 waves, the 16x16 atom.
+template <typename Tuning, typename Traits>
+using Fp6Mab = Kernel<ck_tile::pk_fp6x16_t,
+                      ck_tile::pk_fp6x16_t,
+                      ck_tile::bf16_t,
+                      256,
+                      16,
+                      512,
+                      4,
+                      1,
+                      16,
+                      Tuning,
+                      Traits>;
 
-inline std::vector<long_index_t> sparse_steps(long_index_t K, index_t tile_k, std::mt19937& rng)
-{
-    const long_index_t steps     = (K + 127) / 128;
-    const long_index_t per_tile  = tile_k / 128;
-    const long_index_t last_tile = (steps - 1) / per_tile * per_tile;
-    std::set<long_index_t> chosen;
-    for(long_index_t s :
-        {long_index_t{0}, steps - 1, per_tile - 1, per_tile, last_tile - 1, last_tile})
-        if(s >= 0 && s < steps)
-            chosen.insert(s);
-    std::vector<long_index_t> rest;
-    for(long_index_t s = 0; s < steps; ++s)
-        if(!chosen.count(s))
-            rest.push_back(s);
-    std::shuffle(rest.begin(), rest.end(), rng);
-    for(std::size_t i = 0; chosen.size() < 12 && i < rest.size(); ++i)
-        chosen.insert(rest[i]);
-    return {chosen.begin(), chosen.end()};
-}
-
-template <typename T>
-uint8_t sparse_code(std::mt19937& rng)
-{
-    if constexpr(std::is_same_v<T, ck_tile::pk_fp4_t>)
-        return static_cast<uint8_t>(rng() % 16);
-    const int bits     = std::is_same_v<T, ck_tile::fp8_t> ? 3 : 2;
-    const int bias     = std::is_same_v<T, ck_tile::fp8_t> ? 7 : 15;
-    const int mantissa = static_cast<int>(rng() % (1u << bits));
-    const int exponent = bias - static_cast<int>(rng() % 2); // 2^0 or 2^-1
-    const int sign     = static_cast<int>(rng() % 2);
-    return static_cast<uint8_t>((sign << 7) | (exponent << bits) | mantissa);
-}
-
-/// The sparse inputs of A and B types A and B (pk_fp4_t, fp8_t or bf8_t).
-template <typename A, typename B>
-Inputs make_inputs(index_t M,
-                   index_t N,
-                   long_index_t K,
-                   index_t tile_k,
-                   int scale_shift = kSparseScaleShift,
-                   uint32_t seed   = 0x5BA6)
-{
-    std::mt19937 rng(seed);
-    const auto steps = sparse_steps(K, tile_k, rng);
-    Inputs in;
-    auto operand = [&](auto type, index_t rows) {
-        using T                      = decltype(type);
-        const long_index_t row_bytes = sched::row_bytes<T>(K);
-        std::vector<uint8_t> data(static_cast<std::size_t>(rows) * row_bytes, 0);
-        for(index_t r = 0; r < rows; ++r)
-            for(long_index_t s : steps)
-                for(long_index_t k = s * 128; k < std::min(K, (s + 1) * 128); ++k)
-                {
-                    const uint8_t code = sparse_code<T>(rng);
-                    uint8_t* row       = data.data() + r * row_bytes;
-                    if constexpr(std::is_same_v<T, ck_tile::pk_fp4_t>)
-                        row[k / 2] |= static_cast<uint8_t>(k % 2 ? code << 4 : code);
-                    else
-                        row[k] = code;
-                }
-        return data;
-    };
-    in.a                      = operand(A{}, M);
-    in.b                      = operand(B{}, N);
-    const long_index_t groups = (K + 31) / 32;
-    const bool fp4            = std::is_same_v<A, ck_tile::pk_fp4_t>;
-    auto scales               = [&](index_t rows) {
-        std::vector<uint8_t> natural(static_cast<std::size_t>(rows) * groups);
-        for(auto& x : natural)
-            x = static_cast<uint8_t>(scale_shift + (fp4 ? 125 + rng() % 4 : 126 + rng() % 2));
-        return ck_tile::mx_scale_to_kmajor(natural.data(), rows, K, groups);
-    };
-    in.a_scale = scales(M);
-    in.b_scale = scales(N);
-    return in;
-}
+/// The sparse check inputs (mx_tdm_scheduled::make_sparse_inputs) and the offset of their scales.
+using Inputs = sched::HostInputs;
+using sched::kSparseScaleShift;
 
 /// The packed kernel arguments of a comp_tdm_scheduled run (k_batch 1, strides K for A and B, N for
 /// E).
@@ -236,7 +182,7 @@ template <typename Kernel>
 Inputs make_kernel_inputs(index_t M, index_t N, long_index_t K, int scale_shift = kSparseScaleShift)
 {
     using Pipeline = typename Kernel::GemmPipeline;
-    return make_inputs<typename Pipeline::ADataType, typename Pipeline::BDataType>(
+    return sched::make_sparse_inputs<typename Pipeline::ADataType, typename Pipeline::BDataType>(
         M, N, K, Pipeline::kTileK, scale_shift);
 }
 

@@ -35,7 +35,8 @@ from codegen.ops.fmha_fwd import (
 
 
 FMHA_FWD_PAGEDKV_PIPELINE_MAP = {
-    "qr_pagedkv": "ck_tile::BlockFmhaFwdPagedKVPipelineQRKSVS"
+    "qr_pagedkv": "ck_tile::BlockFmhaFwdPagedKVPipelineQRKSVS",
+    "qr_pagedkv_tdm_sched": "ck_tile::BlockFmhaPipelineQRKSVSTdmSched",
 }
 
 FMHA_FWD_KERNEL_BODY = """
@@ -90,7 +91,7 @@ using fmha_pipeline_problem_{F_idx} = ck_tile::BlockFmhaFwdPagedKVPipelineProble
     fmha_trait_{F_idx}>;
 
 using fmha_pipeline_{F_idx} = {F_pipeline}<
-    fmha_pipeline_problem_{F_idx}>;
+    fmha_pipeline_problem_{F_idx}{F_pipeline_extra_args}>;
 
 using fmha_epilogue_{F_idx} =
     ck_tile::Default2DEpilogue<ck_tile::Default2DEpilogueProblem<typename FmhaFwdTypeConfig<{F_dtype}>::OaccDataType,
@@ -107,7 +108,7 @@ template<>
 float fmha_fwd_pagedkv_<trait_{F_idx}, {F_arch.tag}>(const ck_tile::stream_config& s, fmha_fwd_pagedkv_args a)
 {{
     using k_ = fmha_kernel_{F_idx};
-    if(s.log_level_ > 0)
+{F_occupancy_contract}    if(s.log_level_ > 0)
         std::cout << ", " << k_::GetName() << std::flush;
     auto [kargs, grids] = fmha_fwd_pagedkv_create_kargs_and_grids<k_>(a);
     const dim3 blocks                      = k_::BlockSize();
@@ -131,7 +132,7 @@ float fmha_fwd_pagedkv(fmha_fwd_pagedkv_traits& t, fmha_fwd_pagedkv_args& a, con
 """
 
 FMHA_FWD_API_INNER_DISPATCH = """{F_if}((t.is_group_mode == {F_mode}) && (t.is_v_rowmajor == {F_vlayout}) && (t.has_logits_soft_cap == {F_logits}) && ({F_mask_check}) && (t.bias_type == {F_bias_check}) && (t.has_lse == {F_lse})  && (t.use_pagedkv == {F_pagedkv}) && (t.do_fp8_static_quant == {F_squant}) && (t.skip_min_seqlen_q == {F_skip}) && (t.has_sink == {F_sink}) &&
-        ({F_scheck}) && ({F_skcheck}) && ({F_dcheck}) && ({F_dvcheck})) {{
+        ({F_scheck}) && ({F_skcheck}) && ({F_dcheck}) && ({F_dvcheck}){F_tdm_sched_gate}) {{
     using trait_ = fmha_fwd_pagedkv_traits_<{F_hdim}, {F_dtype}, {F_mode}, {F_bm0}, {F_bn0}, {F_bk0}, {F_bn1}, {F_bk1}, {F_bk0max}, {F_vlayout}, {F_pipeline_enum}, {F_logits}, {F_mask}, {F_bias}, {F_lse}, {F_pagedkv}, {F_squant}, {F_spad}, {F_skpad}, {F_dpad}, {F_dvpad}, {F_skip},{F_sink}, {F_occupancy}>;
     return fmha_fwd_pagedkv_<trait_, {F_arch.tag}>(s, a);
 }}
@@ -186,7 +187,7 @@ class FmhaFwdApiTrait:
                 return "true"  # always support
             else:
                 return "true"
-        elif self.pipeline_tag in ["qr_pagedkv", "qs"]:
+        elif self.pipeline_tag in ["qr_pagedkv", "qr_pagedkv_tdm_sched", "qs"]:
             if self.spad == "t":
                 return f"true /*a.seqlen_q % {self.bm0} != 0*/"  # TODO: order of get_pipelines() matters! (ugly)
             else:
@@ -203,7 +204,7 @@ class FmhaFwdApiTrait:
                 return f"a.seqlen_k == 0 || a.seqlen_k % {self.bn0} != 0"
             else:
                 return f"a.seqlen_k != 0 && a.seqlen_k % {self.bn0} == 0"
-        elif self.pipeline_tag in ["qr_pagedkv", "qs"]:
+        elif self.pipeline_tag in ["qr_pagedkv", "qr_pagedkv_tdm_sched", "qs"]:
             if self.skpad == "t":
                 return f"true /*a.seqlen_k_ptr != nullptr || a.seqlen_k % {self.bn0} != 0*/"  # TODO: order of get_pipelines() matters! (ugly)
             else:
@@ -219,7 +220,7 @@ class FmhaFwdApiTrait:
                 return f"a.hdim_q % {vec} == 0"
             else:
                 assert False
-        elif self.pipeline_tag in ["qr_pagedkv", "qs"]:
+        elif self.pipeline_tag in ["qr_pagedkv", "qr_pagedkv_tdm_sched", "qs"]:
             bk0submax = K0_MAX_SUBMAX_MAP[self.bk0max]
             if self.dpad == "t":
                 return f"true /*a.hdim_q % {bk0submax} != 0*/"  # TODO: order of get_pipelines() matters! (ugly)
@@ -236,7 +237,7 @@ class FmhaFwdApiTrait:
                 return f"a.hdim_v % {vec} == 0"
             else:
                 assert False
-        elif self.pipeline_tag in ["qr_pagedkv", "qs"]:
+        elif self.pipeline_tag in ["qr_pagedkv", "qr_pagedkv_tdm_sched", "qs"]:
             bk0submax = K0_MAX_SUBMAX_MAP[self.bk0max]
             if self.dvpad == "t":
                 return f"true /*a.hdim_v % {bk0submax} != 0*/"  # TODO: order of get_pipelines() matters! (ugly)
@@ -244,6 +245,21 @@ class FmhaFwdApiTrait:
                 return f"a.hdim_v % {bk0submax} == 0"
         else:
             assert False
+
+    @property
+    def tdm_sched_gate(self) -> str:
+        # Runtime check so dispatch falls back to the next (non-tdm_sched)
+        # matching trait when the page layout does not suit qr_pagedkv_tdm_sched;
+        # see fmha_fwd_pagedkv_tdm_sched_applicable in fmha_fwd.hpp.
+        if self.pipeline_tag == "qr_pagedkv_tdm_sched":
+            # is_gappy only has a meaning in group mode.
+            is_gappy = "a.is_gappy" if self.mode == "group" else "false"
+            # qr_pagedkv_tdm_sched has no sink support: a sink logit goes to qr_pagedkv.
+            return (
+                " && a.sink_ptr == nullptr"
+                f" && fmha_fwd_pagedkv_tdm_sched_applicable(a.page_block_size, {is_gappy}, {self.bn0})"
+            )
+        return ""
 
 
 @dataclass
@@ -380,6 +396,7 @@ class FmhaFwdApiPool:
                             F_skcheck=trait.skcheck,
                             F_dcheck=trait.dcheck,
                             F_dvcheck=trait.dvcheck,
+                            F_tdm_sched_gate=trait.tdm_sched_gate,
                             F_spad=BOOL_MAP[trait.spad],
                             F_skpad=BOOL_MAP[trait.skpad],
                             F_dpad=BOOL_MAP[trait.dpad],
@@ -499,6 +516,20 @@ class FmhaFwdKernel:
             F_mask=get_mask_map(self.mask_impl)[self.F_pipeline.F_mask],
             F_mode=MODE_MAP[self.F_mode],
             F_pipeline=FMHA_FWD_PAGEDKV_PIPELINE_MAP[self.F_pipeline.tag],
+            # qr_pagedkv_tdm_sched is built without sink support; the API checks sink_ptr.
+            F_pipeline_extra_args=(
+                f", ck_tile::FmhaTdmSchedPolicyFor<fmha_pipeline_problem_{self.F_idx}>, false"
+                if self.F_pipeline.tag == "qr_pagedkv_tdm_sched"
+                else ""
+            ),
+            # The tile's occupancy must be the one the scheduled policy is tuned for.
+            F_occupancy_contract=(
+                f"    static_assert(fmha_pipeline_problem_{self.F_idx}::kBlockPerCu == k_::kBlockPerCu,\n"
+                f'                  "{self.F_pipeline.tag} codegen occupancy must match '
+                'policy tuning");\n'
+                if self.F_pipeline.tag == "qr_pagedkv_tdm_sched"
+                else ""
+            ),
         )
 
     @property
@@ -578,6 +609,11 @@ class KernelComponentFactoryBase:
             assert False
         return pipelines
 
+    @staticmethod
+    def get_pipeline_tile(pipeline, hdim, tile) -> Optional[FmhaFwdTileSize]:
+        """Tile to instantiate `pipeline` with, or None to skip it."""
+        return tile
+
 
 class KernelComponentFactoryGfx9(KernelComponentFactoryBase):
     arch = ArchTrait("gfx9")
@@ -653,6 +689,35 @@ class KernelComponentFactoryGfx117(KernelComponentFactoryGfx12):
 class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
     arch = ArchTrait("gfx125")
 
+    # Geometries qr_pagedkv_tdm_sched is instantiated for, keyed by (hdim, hdim_v).
+    # Field order: bm0, bn0, bk0, bn1, bk1, bk0blocklength, ...
+    _QR_PAGEDKV_TDM_SCHED_TILES = {
+        (128, 128): FmhaFwdTileSize(128, 128, 32, 128, 32, 128, 4, 1, 1, 4, 1, 1, 16, 16, 32, 16, 16, 32, 1),
+    }  # fmt: skip
+
+    @staticmethod
+    def get_pipelines(dtype, hdim, mask_impl) -> List[FmhaFwdPipeline]:
+        # qr_pagedkv_tdm_sched: fp16/bf16, no bias / logits soft cap / lse / quant / sink. Its
+        # dispatch predicate overlaps qr_pagedkv's for the same traits, so it is listed
+        # first: the generated API checks traits in list order.
+        pipelines = []
+        if dtype in ["fp16", "bf16"]:
+            for mask in get_mask_map(mask_impl).keys():
+                # Only skpad "t": its dispatch check always passes, and in this pipeline
+                # kPadSeqLenK only adds the edge-tile mask test and the empty-range early exit.
+                pipelines.append(FmhaFwdPipeline("qr_pagedkv_tdm_sched", "row", "t", "t", "f", "f", "f", "no", "f", "t", "f", mask, "f", "f"))  # fmt: skip
+        return pipelines + KernelComponentFactoryBase.get_pipelines(
+            dtype, hdim, mask_impl
+        )
+
+    @classmethod
+    def get_pipeline_tile(cls, pipeline, hdim, tile) -> Optional[FmhaFwdTileSize]:
+        # qr_pagedkv_tdm_sched uses its own tile and only the geometries in the table;
+        # the generic qr_pagedkv instances cover the rest.
+        if pipeline.tag != "qr_pagedkv_tdm_sched":
+            return tile
+        return cls._QR_PAGEDKV_TDM_SCHED_TILES.get((hdim, tile.F_bn1))
+
     @staticmethod
     def get_hdim_tile_size_dict(dtype: str) -> Optional[dict]:
         if dtype in ["fp16", "bf16"]:
@@ -708,12 +773,19 @@ def get_fwd_blobs(
             tile = d[hdim_str]
             hdim = int(hdim_str)
             for pipeline in factory.get_pipelines(dtype, hdim, mask_impl):
+                kernel_tile = factory.get_pipeline_tile(pipeline, hdim, tile)
+                if kernel_tile is None:
+                    continue
                 # if pipeline.F_pagedkv == "f":
                 #     continue
                 if mode == "group":
                     if pipeline.F_spad != "t" or pipeline.F_skpad != "t":
                         # in group mode, spad/skpad must be true, since we can't predict if seqlen of current batch need pad or not
                         continue
+                # See KernelComponentFactoryGfx125.get_pipelines.
+                assert pipeline.tag != "qr_pagedkv_tdm_sched" or (
+                    pipeline.F_skpad == "t" and pipeline.F_sink == "f"
+                ), "qr_pagedkv_tdm_sched is generated with skpad and without sink only"
                 if hdim == 192 and tile.F_bn1 == 128:
                     # NOTE: this is used to speedup deepseek prefill case, we don't gen training
                     if pipeline.F_bias != "no" or pipeline.F_lse == "t":
@@ -730,7 +802,7 @@ def get_fwd_blobs(
                     F_hdim=hdim,
                     F_dtype=dtype,
                     F_mode=mode,
-                    F_tile=tile,
+                    F_tile=kernel_tile,
                     F_pipeline=pipeline,
                     mask_impl=mask_impl,
                 )

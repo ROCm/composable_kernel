@@ -118,15 +118,16 @@ else
 fi
 
 # Step 3b': the same for the ck_tile GDPA example (example/ck_tile/58_gdpa), whose generated
-# instances the parser does not trace either. test_ck_tile_gdpa is the umbrella target of its
+# instances the parser does not trace either; the instances compile the FMHA kernel and
+# pipeline headers, so a change there forces the test as well. test_ck_tile_gdpa is the umbrella target of its
 # tests and, unanchored, matches every test_ck_tile_gdpa_* ctest name (the codegen test runs on
 # any target; the gtest exists on gfx125x only).
 echo ""
 echo "Step 3b': Checking ck_tile GDPA example for changes..."
-GDPA_EXAMPLE_PATTERN='projects/composablekernel/example/ck_tile/58_gdpa/.*\.(cpp|cc|cxx|hpp|hxx|h|py)$'
+GDPA_EXAMPLE_PATTERN='projects/composablekernel/(example/ck_tile/58_gdpa|include/ck_tile/ops/fmha)/.*\.(cpp|cc|cxx|hpp|hxx|h|py)$'
 
 if echo "${CHANGED_FILES}" | grep -qE "${GDPA_EXAMPLE_PATTERN}"; then
-    echo "GDPA example changes detected - forcing test_ck_tile_gdpa build and run"
+    echo "GDPA example or FMHA header changes detected - forcing test_ck_tile_gdpa build and run"
     tmp_json=$(mktemp)
     jq --arg t "test_ck_tile_gdpa" '
         .executables = (.executables + [$t] | unique)
@@ -135,7 +136,7 @@ if echo "${CHANGED_FILES}" | grep -qE "${GDPA_EXAMPLE_PATTERN}"; then
         | .regex = (if (.regex | length) > 0 then .regex + "|" + $t else $t end)
     ' tests_to_run.json > "${tmp_json}" && mv "${tmp_json}" tests_to_run.json
 else
-    echo "No ck_tile GDPA example changes detected"
+    echo "No ck_tile GDPA example or FMHA header changes detected"
 fi
 
 # Step 3c: Force-include the ck_tile example build tests if their CMakeLists changed

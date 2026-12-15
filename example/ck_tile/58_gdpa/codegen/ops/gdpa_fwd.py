@@ -1,6 +1,6 @@
 # Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
-"""GDPA forward instances and their dispatcher (gdpa_fwd_api.cpp)."""
+"""GDPA forward instances and the dispatcher (gdpa_fwd_api.cpp)."""
 
 import fnmatch
 from dataclasses import dataclass
@@ -16,7 +16,7 @@ API_FILENAME = "gdpa_fwd_api.cpp"
 
 GDPA_HDIM = 128
 GDPA_DTYPES = ("fp16", "bf16")
-# (the kernels' activation as their code is written; every kernel takes any of
+# (the kernels' activation as the kernel code is written; every kernel takes any of
 # ck_tile::AttentionActivationId at run time)
 GDPA_ACTIVATIONS = ("fast_gelu",)
 
@@ -30,19 +30,29 @@ GDPA_WV = (16, 16, 32)
 
 # K and V resident (BlockFmhaPipelineQRKSVSTdmGdpaResidentPolicy): three teams of four
 # waves, one workgroup a CU, each keeping a batch's K and V in LDS while it walks the batch's
-# query tiles. It holds up to GFX125_GDPA_RESIDENT_MAX_KEYS keys, and pays only when the grid
-# fills the CUs twice over, counting one workgroup per GFX125_GDPA_RESIDENT_ROWS queries
-# (measured on 768 batches x 3 heads, 256 keys).
+# query tiles. It holds up to GFX125_GDPA_RESIDENT_MAX_KEYS keys, and is selected when the
+# grid fills the CUs twice over, counting one workgroup per GFX125_GDPA_RESIDENT_ROWS queries,
+# on batches of GFX125_GDPA_RESIDENT_MIN_ROWS queries or more (a batch's keys are staged for
+# that many query tiles), or on batches of up to GFX125_GDPA_RESIDENT_SHARED_MAX_ROWS queries
+# of which GFX125_GDPA_RESIDENT_SHARED_BATCHES or more take one key batch, on average and
+# rounded up (a workgroup then stages the keys once for a run of batches).
 GFX125_GDPA_RESIDENT_OCCUPANCY = 1
 GFX125_GDPA_RESIDENT_MAX_KEYS = 384
 GFX125_GDPA_RESIDENT_ROWS = 128 * 96
+GFX125_GDPA_RESIDENT_MIN_ROWS = 1536
+GFX125_GDPA_RESIDENT_SHARED_BATCHES = 16
+GFX125_GDPA_RESIDENT_SHARED_MAX_ROWS = 384
 GFX125_GDPA_RESIDENT = (
     f"a.max_seqlen_k > 0 && a.max_seqlen_k <= {GFX125_GDPA_RESIDENT_MAX_KEYS} && "
     f"1LL * a.batch * a.nhead_q * ((a.max_seqlen_q + {GFX125_GDPA_RESIDENT_ROWS - 1}) / "
-    f"{GFX125_GDPA_RESIDENT_ROWS}) >= 2LL * num_cus"
+    f"{GFX125_GDPA_RESIDENT_ROWS}) >= 2LL * num_cus && "
+    f"(a.max_seqlen_q >= {GFX125_GDPA_RESIDENT_MIN_ROWS} || "
+    f"(a.kv_batch_ptr != nullptr && a.key_batches > 0 && "
+    f"a.max_seqlen_q <= {GFX125_GDPA_RESIDENT_SHARED_MAX_ROWS} && "
+    f"a.batch > {GFX125_GDPA_RESIDENT_SHARED_BATCHES - 1}LL * a.key_batches))"
 )
 
-# The stream kernel stores O asynchronously through the TDM, a whole 128 x 128 tile at a time: O
+# The rotating kernel stores O asynchronously through the TDM, a whole 128 x 128 tile at a time: O
 # 16-byte aligned, its rows 8 elements apart at least, and a tile's span within the
 # descriptor's 4 GiB. FmhaFwdKernel::IsAsyncOStoreLayout checks the same.
 GFX125_GDPA_O_LAYOUT = (
@@ -55,9 +65,9 @@ GFX125_GDPA_O_LAYOUT = (
 # The pre-norm kernel (BlockFmhaPipelineQRKSVSTdmGdpaPreNormPolicy): the resident workgroup
 # with a head a team, so a workgroup takes up to three query heads; it normalizes each query
 # row over its heads. A team keeps up to GFX125_GDPA_PRENORM_STAGED_KEYS keys of a batch
-# staged; the kQKept instance streams any number of keys through the same LDS.
+# staged; the kQKept instance rotates any number of keys through the same LDS.
 GFX125_GDPA_PRENORM_OCCUPANCY = 1
-# (three heads a workgroup; more are a cluster of up to sixteen workgroups, which exchange their
+# (three heads a workgroup; more are a cluster of up to sixteen workgroups, which exchange the
 # rows' sums through norm_scratch_ptr)
 GFX125_GDPA_PRENORM_HEADS = 48
 GFX125_GDPA_PRENORM_GROUP_HEADS = 3
@@ -66,7 +76,13 @@ GFX125_GDPA_PRENORM = (
     f"a.nhead_q >= 1 && a.nhead_q <= {GFX125_GDPA_PRENORM_HEADS} && "
     f"(a.nhead_q <= {GFX125_GDPA_PRENORM_GROUP_HEADS} || a.norm_scratch_ptr != nullptr)"
 )
-GFX125_GDPA_PRENORM_STAGED = f"a.max_seqlen_k <= {GFX125_GDPA_PRENORM_STAGED_KEYS}"
+GFX125_GDPA_PRENORM_STAGED_MIN_KEYS = 65
+GFX125_GDPA_PRENORM_STAGED_MIN_ROWS = 1024
+GFX125_GDPA_PRENORM_STAGED = (
+    f"a.max_seqlen_k >= {GFX125_GDPA_PRENORM_STAGED_MIN_KEYS} && "
+    f"a.max_seqlen_k <= {GFX125_GDPA_PRENORM_STAGED_KEYS} && "
+    f"a.max_seqlen_q >= {GFX125_GDPA_PRENORM_STAGED_MIN_ROWS}"
+)
 # The residual past the RMS norm is Q, which the kQKept instance keeps in LDS: Q and O of
 # one layout.
 GFX125_GDPA_PRENORM_Q_KEPT = (
@@ -83,12 +99,13 @@ GDPA_PRENORM_KEPT = (False, True)
 
 
 def _prenorm_kept() -> str:
-    """The kQKept instance's calls: the residual (Q and O of one layout), and the streaming
+    """The kQKept instance's calls: the residual (Q and O of one layout), and the rotating
     calls without it (for that instance's end of a tile, the layer norm in registers)."""
     return (
         f"({GFX125_GDPA_PRENORM_Q_KEPT} || "
         f"(!a.prenorm_residual && !({GFX125_GDPA_PRENORM_STAGED})))"
     )
+
 
 _PATHS = {
     # path: (kBlockPerCu, policy, extra dispatch constraint); resident first
@@ -102,9 +119,9 @@ _PATHS = {
         "ck_tile::BlockFmhaPipelineQRKSVSTdmGdpaResidentPolicy",
         CppConstraint(GFX125_GDPA_RESIDENT),
     ),
-    "stream": (
+    "rotating": (
         -1,
-        "ck_tile::BlockFmhaPipelineQRKSVSTdmGdpaStreamPolicy",
+        "ck_tile::BlockFmhaPipelineQRKSVSTdmGdpaRotatingPolicy",
         CppConstraint(),
     ),
 }
@@ -209,13 +226,17 @@ template<>
 float gdpa_fwd_<trait, {F_arch.tag}>(const ck_tile::stream_config& s, gdpa_fwd_args a)
 {{
     using k_ = gdpa_kernel;
-    if(a.selected_kernel_name != nullptr)
+{F_dispatch_asserts}    if(a.selected_kernel_name != nullptr)
         *a.selected_kernel_name = "{F_name}";
     if(s.log_level_ > 0)
         std::cout << ", {F_name}" << std::flush;
     if(a.batch == 0 || a.max_seqlen_q == 0)
         return 0; // no queries: nothing to compute, and an empty grid would not launch
-    auto [kargs, grids] = gdpa_fwd_create_kargs_and_grids<k_>(a);
+    // (named apart from the structured binding: the launch below captures both)
+    const auto kargs_and_grids = gdpa_fwd_create_kargs_and_grids<k_>(a);
+    const auto& [kargs_, grids_] = kargs_and_grids;
+    const auto& kargs = kargs_;
+    const dim3& grids = grids_;
     if(!k_::IsSupportedArgument(kargs))
     {{
         ck_tile::CK_TILE_ERROR("Arguments not supported! Skipping gdpa_fwd!");
@@ -231,9 +252,14 @@ float gdpa_fwd_<trait, {F_arch.tag}>(const ck_tile::stream_config& s, gdpa_fwd_a
         if(head_groups > 1)
         {{
 #if CK_TILE_ENABLE_CLUSTER_LAUNCH
+            if(head_groups > ck_tile::get_max_cluster_size())
+            {{
+                ck_tile::CK_TILE_ERROR("gdpa_fwd: the device takes no cluster of this many workgroups!");
+                return -1.f;
+            }}
             return ck_tile::launch_kernel(
                 s,
-                ck_tile::make_kernel_in_clusters<kBlockPerCu, {F_arch.tag}>(
+                ck_tile::make_cluster_kernel<kBlockPerCu, {F_arch.tag}>(
                     kernel, dim3(head_groups, 1, 1), grids, blocks, 0, kargs));
 #else
             ck_tile::CK_TILE_ERROR("gdpa_fwd: this many heads need a cluster launch!");
@@ -266,8 +292,8 @@ _API_HEADER = """// SPDX-License-Identifier: MIT
 
 namespace {
 // Device properties never change, so each device's are queried once, on its first successful
-// call (a failed query is retried on the next). hipGetDeviceProperties costs ~0.2 us, and every
-// dispatch needs the CU count and the arch name.
+// call (a failed query is retried on the next): every dispatch needs the CU count and the arch
+// name.
 struct gdpa_fwd_device_info {
     unsigned num_cus;
     std::string name;
@@ -336,13 +362,24 @@ float gdpa_fwd([[maybe_unused]] gdpa_fwd_traits t, [[maybe_unused]] gdpa_fwd_arg
     if(a.broadcast_q && a.batch > 1 && a.seqstart_o_ptr == nullptr) {
         return -1;
     }
+    // the bit mask: records with room for the longest batch's key tiles, and in group mode
+    // each batch's first record
+    if(a.attn_mask_ptr != nullptr &&
+       (a.attn_mask_ktiles <= 0 || a.attn_mask_ktiles >= 32768 ||
+        a.max_seqlen_k > 32 * a.attn_mask_ktiles ||
+        (t.is_group_mode && a.attn_mask_seqstart_ptr == nullptr))) {
+        return -1;
+    }
+    if(a.attn_mask_ptr == nullptr && a.attn_mask_seqstart_ptr != nullptr) {
+        return -1;
+    }
     // the Q encoding tables: each with its buckets
     for(int i = 0; i < gdpa_fwd_args::kQEncodings; ++i) {
         if(a.q_encoding_ptr[i] != nullptr && a.q_encoding_bucket_ptr[i] == nullptr) {
             return -1;
         }
     }
-        // the norms' arguments come with their norm
+        // a norm's arguments come only with the norm
     if(!t.fused_prenorm &&
        (a.rms_norm_weight_ptr != nullptr || a.prenorm_residual ||
         a.layernorm_weight_ptr != nullptr || a.layernorm_bias_ptr != nullptr)) {
@@ -366,9 +403,9 @@ _API_FOOTER = """    return -1;
 class GdpaFwdKernel:
     dtype: str  # "fp16" / "bf16"
     mode: str  # "batch" / "group"
-    path: str  # "prenorm" / "resident" / "stream"
+    path: str  # "prenorm" / "resident" / "rotating"
     activation: str = "fast_gelu"
-    kept: bool = False  # prenorm: Q kept in LDS (the residual is Q, or the keys stream)
+    kept: bool = False  # prenorm: Q kept in LDS (the residual is Q, or the keys rotate)
     arch = GFX125
 
     @property
@@ -433,7 +470,7 @@ class GdpaFwdKernel:
 
     def prenorm_constraint(self) -> CppConstraint:
         """The pre-norm instance of a call: the keys staged and no residual, or Q kept (the
-        residual whatever the keys; no residual, the keys streaming)."""
+        residual whatever the keys; no residual, the keys rotating)."""
         if not self.is_prenorm:
             return CppConstraint()
         if self.kept:
@@ -445,6 +482,27 @@ class GdpaFwdKernel:
     @property
     def batch_runs(self) -> bool:
         return self.path == "resident" and self.is_group
+
+    def dispatch_asserts(self) -> str:
+        """The bounds of this instance's dispatch condition against the pipeline's."""
+        checks = []
+        if self.path == "resident":
+            checks += [
+                f"gdpa_pipeline::kStagedKeys == {GFX125_GDPA_RESIDENT_MAX_KEYS}",
+                "gdpa_pipeline::kM0 * gdpa_pipeline::kQTilesPerBlock == "
+                f"{GFX125_GDPA_RESIDENT_ROWS}",
+            ]
+        if self.is_prenorm:
+            checks += [
+                f"gdpa_pipeline::kTeams == {GFX125_GDPA_PRENORM_GROUP_HEADS}",
+                "gdpa_pipeline::kTeams * k_::kHeadClusterMax == "
+                f"{GFX125_GDPA_PRENORM_HEADS}",
+            ]
+            if not self.kept:
+                checks.append(
+                    f"gdpa_pipeline::kStagedKeys == {GFX125_GDPA_PRENORM_STAGED_KEYS}"
+                )
+        return "".join(f"    static_assert({c});\n" for c in checks)
 
     def render(self) -> str:
         bm0, bn0, bk0, bn1, bk1, bk0max = GDPA_BLOCK_TILE
@@ -482,6 +540,7 @@ class GdpaFwdKernel:
             F_policy=self.policy,
             F_trait=self.trait(),
             F_name=self.name,
+            F_dispatch_asserts=self.dispatch_asserts(),
             # (batches on shared keys, K and V resident, group mode: a third copy of the
             # kernel, in which a workgroup takes a run of batches)
             F_batch_run_kernel=(
@@ -504,7 +563,7 @@ class GdpaFwdKernel:
 def get_gdpa_fwd_blobs(
     targets: List[str], kernel_filter: Optional[str]
 ) -> List[GdpaFwdKernel]:
-    """The instances for targets, those whose name matches the fnmatch pattern kernel_filter
+    """The instances for targets: the instances whose name matches the fnmatch pattern kernel_filter
     when it is given (alternatives separated by '|')."""
     if not has_gfx125(targets):
         return []
@@ -525,7 +584,7 @@ def get_gdpa_fwd_blobs(
 
 def render_api(kernels: List[GdpaFwdKernel]) -> str:
     """gdpa_fwd(): per arch, dtype and head dims, the instances in order (resident before
-    stream), the first whose condition holds."""
+    rotating), the first whose condition holds."""
     body = []
     for arch in sorted({k.arch for k in kernels}, key=lambda a: a.name):
         body.append(f"    if({arch.device_name_check}) {{")

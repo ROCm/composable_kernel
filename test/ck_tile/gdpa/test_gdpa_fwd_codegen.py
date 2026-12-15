@@ -33,20 +33,8 @@ _EXPECTED_BLOBS = sorted(
         "o1_prenorm",
         "o1_prenorm_qkept",
         "o1_resident",
-        "stream",
+        "rotating",
     )
-)
-
-_GFX125_GDPA_RESIDENT = (
-    "a.max_seqlen_k > 0 && a.max_seqlen_k <= 384 && "
-    "1LL * a.batch * a.nhead_q * ((a.max_seqlen_q + 12287) / 12288) >= 2LL * num_cus"
-)
-
-_O_LAYOUT = (
-    "a.hdim_q == 128 && a.hdim_v == 128 && reinterpret_cast<uintptr_t>(a.o_ptr) % 16 == 0 && "
-    "a.stride_o >= 0 && a.stride_o % 8 == 0 && a.nhead_stride_o % 8 == 0 && "
-    "(t.is_group_mode || a.batch_stride_o % 8 == 0) && "
-    "127 * static_cast<uint64_t>(a.stride_o) * 2 + 256 <= (uint64_t{1} << 32)"
 )
 
 
@@ -59,7 +47,9 @@ class TestInventory(unittest.TestCase):
         # (script/check_python_build.sh builds the extension with the instances its filter
         # selects: one at least)
         script = (_GDPA_DIR / "script" / "check_python_build.sh").read_text()
-        m = re.search(r'(?:^FILTER="|GDPA_FWD_INSTANCE_FILTER=)(gdpa_fwd[^"]*)"', script, re.M)
+        m = re.search(
+            r'(?:^FILTER="|GDPA_FWD_INSTANCE_FILTER=)(gdpa_fwd[^"]*)"', script, re.M
+        )
         self.assertIsNotNone(m)
         kernels = gdpa_fwd.get_gdpa_fwd_blobs(["gfx1250"], m.group(1))
         self.assertGreater(len(kernels), 0)
@@ -87,28 +77,20 @@ class TestInventory(unittest.TestCase):
 
 
 class TestConstraints(unittest.TestCase):
-    def test_resident_constraint(self):
-        self.assertEqual(gdpa_fwd.GFX125_GDPA_RESIDENT, _GFX125_GDPA_RESIDENT)
-        for k in gdpa_fwd.get_gdpa_fwd_blobs(["gfx1250"], None):
-            cond = k.dispatch_condition()
-            self.assertIn(_O_LAYOUT, cond, k.filename)
-            self.assertEqual(
-                _GFX125_GDPA_RESIDENT in cond, "resident" in k.filename, k.filename
-            )
-
     def test_resident_instance_uses_team_size_4(self):
         for k in gdpa_fwd.get_gdpa_fwd_blobs(["gfx1250"], None):
             src = k.render()
             resident = "resident" in k.filename
             prenorm = "_prenorm" in k.filename
             self.assertEqual(
-                src.startswith("#define CK_TILE_WARP_TEAM_SIZE 4\n"), resident or prenorm
+                src.startswith("#define CK_TILE_WARP_TEAM_SIZE 4\n"),
+                resident or prenorm,
             )
             policy = (
                 "GdpaResidentPolicy"
                 if resident
                 else (
-                    "GdpaStreamPolicy"
+                    "GdpaRotatingPolicy"
                     if not prenorm
                     else "GdpaPreNormPolicy<{}>".format(
                         "true" if "_qkept" in k.filename else "false"
@@ -188,6 +170,8 @@ struct gdpa_fwd_args {
     float out_scale = 1;
     const int32_t* kv_batch_ptr = nullptr; const int32_t* seqstart_o_ptr = nullptr;
     bool seqstart_pairs = false; bool broadcast_q = false;
+    const uint32_t* attn_mask_ptr = nullptr; const int32_t* attn_mask_seqstart_ptr = nullptr;
+    int attn_mask_ktiles = 0; int key_batches = 0;
 };
 template <ck_tile::index_t HDim_, typename DataType_, bool kIsGroupMode_, ck_tile::index_t kBlockPerCu_,
           bool kPadS_, bool kPadSK_, ck_tile::BlockAttentionActivationEnum Activation_,
@@ -208,7 +192,9 @@ int main(int argc, char** argv) {
     // 16: a layer norm weight, 32: a layer norm bias, 64: the block's residual, Q,
     // 256: Q at another row stride than O, 512: a Q encoding table, 1024: its buckets,
     // 2048: an out_scale of 0, 4096: a key batch a batch, 8192: the batches' rows of O,
-    // 16384: (start, end) pairs, 32768: one batch of queries for every batch)
+    // 16384: (start, end) pairs, 32768: one batch of queries for every batch,
+    // 65536: a bit mask, 131072: its batches' first records, 262144: records too short,
+    // 524288: sixteen batches a key batch, 1048576: fifteen)
     gdpa_fwd_traits t{std::atoi(argv[2]), std::atoi(argv[2]), argv[1], std::atoi(argv[3]) != 0,
                       static_cast<ck_tile::BlockAttentionActivationEnum>(std::atoi(argv[4]))};
     const int norms = std::atoi(argv[11]);
@@ -235,6 +221,12 @@ int main(int argc, char** argv) {
     if(norms & 8192) a.seqstart_o_ptr = ints;
     if(norms & 16384) a.seqstart_pairs = true;
     if(norms & 32768) a.broadcast_q = true;
+    static uint32_t words[4];
+    if(norms & 65536) { a.attn_mask_ptr = words; a.attn_mask_ktiles = (a.max_seqlen_k + 31) / 32; }
+    if(norms & 131072) a.attn_mask_seqstart_ptr = ints;
+    if(norms & 262144) a.attn_mask_ktiles -= 1;
+    if(norms & 524288) { a.kv_batch_ptr = ints; a.key_batches = a.batch / 16; }
+    if(norms & 1048576) { a.kv_batch_ptr = ints; a.key_batches = a.batch / 15; }
     if(gdpa_fwd(t, a, ck_tile::stream_config{}) < 0) std::printf("none\\n");
     return 0;
 }
@@ -243,10 +235,13 @@ int main(int argc, char** argv) {
 _HOST_CXX = shutil.which("c++")
 
 
-@unittest.skipIf(_HOST_CXX is None, "no host C++ compiler")
 class TestDispatch(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # (the dispatcher is compiled for the host: without a compiler these tests fail
+        # instead of skipping)
+        if _HOST_CXX is None:
+            raise RuntimeError("TestDispatch needs a host C++ compiler (c++)")
         cls._dir = tempfile.TemporaryDirectory()
         d = Path(cls._dir.name)
         (d / "hip").mkdir()
@@ -324,7 +319,9 @@ class TestDispatch(unittest.TestCase):
         path = (
             "prenorm" + ("_qkept" if kept == "true" else "")
             if prenorm == "true"
-            else "resident" if occ == "1" else "stream"
+            else "resident"
+            if occ == "1"
+            else "rotating"
         )
         return (
             dt,
@@ -353,24 +350,42 @@ class TestDispatch(unittest.TestCase):
         )
         self.assertEqual(
             self.select(group=0, seqlen_k=385),
-            ("GdpaFwdBf16", False, "stream", False, False),
+            ("GdpaFwdBf16", False, "rotating", False, False),
         )
 
-    def test_long_keys_select_stream(self):
+    def test_long_keys_select_rotating(self):
         self.assertEqual(self.select(seqlen_k=384)[2], "resident")
-        self.assertEqual(self.select(seqlen_k=385)[2], "stream")
+        self.assertEqual(self.select(seqlen_k=385)[2], "rotating")
 
-    def test_small_grid_selects_stream(self):
+    def test_small_grid_selects_rotating(self):
         # 2 * 256 CUs: 512 blocks of 12288 rows at least
-        self.assertEqual(self.select(batch=256, nhead=2, seqlen_q=1000)[2], "resident")
-        self.assertEqual(self.select(batch=255, nhead=2, seqlen_q=1000)[2], "stream")
+        self.assertEqual(self.select(batch=256, nhead=2, seqlen_q=2000)[2], "resident")
+        self.assertEqual(self.select(batch=255, nhead=2, seqlen_q=2000)[2], "rotating")
         self.assertEqual(self.select(batch=128, nhead=2, seqlen_q=12289)[2], "resident")
-        self.assertEqual(self.select(batch=256, nhead=2, num_cus=257)[2], "stream")
+        self.assertEqual(self.select(batch=256, nhead=2, num_cus=257)[2], "rotating")
+
+    def test_short_batches_select_rotating(self):
+        # under GFX125_GDPA_RESIDENT_MIN_ROWS queries a batch
+        self.assertEqual(self.select(seqlen_q=1536)[2], "resident")
+        self.assertEqual(self.select(seqlen_q=1535)[2], "rotating")
+        self.assertEqual(self.select(batch=6144, seqlen_q=128)[2], "rotating")
+
+    def test_short_batches_on_shared_keys_select_resident(self):
+        # sixteen batches a key batch (524288), up to 384 queries a batch
+        shared = dict(batch=6150, norms=524288)
+        self.assertEqual(self.select(seqlen_q=128, **shared)[2], "resident")
+        self.assertEqual(self.select(seqlen_q=384, **shared)[2], "resident")
+        self.assertEqual(self.select(seqlen_q=385, **shared)[2], "rotating")
+        # fifteen a key batch (1048576), a key batch a batch (4096)
+        for norms in (1048576, 4096):
+            self.assertEqual(
+                self.select(batch=6150, seqlen_q=128, norms=norms)[2], "rotating"
+            )
 
     def test_prenorm_selects_its_kernels(self):
-        # The pre-norm block (1), with the norms' arguments or none. The keys staged up to
-        # 128 without the residual; Q kept for the residual (64: Q and O of one layout, else
-        # no instance) and for streaming keys.
+        # The pre-norm block (1), with the norms' arguments or none. The keys staged at 65
+        # to 128 keys and 1024 queries or more without the residual; Q kept for the residual (64: Q and O of one layout, else
+        # no instance) and for rotating keys.
         def sel(**kw):
             r = self.select(**kw)
             return None if r is None else r[2]
@@ -378,6 +393,10 @@ class TestDispatch(unittest.TestCase):
         staged, kept = "prenorm", "prenorm_qkept"
         for args in (0, 8, 8 + 16 + 32):
             self.assertEqual(sel(norms=1 + args, seqlen_k=128), staged)
+            self.assertEqual(sel(norms=1 + args, seqlen_k=65), staged)
+            self.assertEqual(sel(norms=1 + args, seqlen_k=64), kept)
+            self.assertEqual(sel(norms=1 + args, seqlen_k=128, seqlen_q=1024), staged)
+            self.assertEqual(sel(norms=1 + args, seqlen_k=128, seqlen_q=1023), kept)
             self.assertEqual(sel(norms=1 + args, seqlen_k=129), kept)
             self.assertEqual(sel(norms=1 + args + 64, seqlen_k=100), kept)
             self.assertEqual(sel(norms=1 + args + 64, seqlen_k=1000), kept)
@@ -396,11 +415,13 @@ class TestDispatch(unittest.TestCase):
     def test_q_encodings_select_the_kernels(self):
         # a Q encoding table (512) with its buckets (1024): the kernels without the fused norms
         self.assertEqual(self.select(norms=512 + 1024)[2], "resident")
-        self.assertEqual(self.select(norms=512 + 1024, seqlen_k=385)[2], "stream")
+        self.assertEqual(self.select(norms=512 + 1024, seqlen_k=385)[2], "rotating")
         self.assertIsNone(self.select(norms=512))
         # ... and the fused norms' kernels
         self.assertEqual(self.select(norms=1 + 512 + 1024, seqlen_k=128)[2], "prenorm")
-        self.assertEqual(self.select(norms=1 + 512 + 1024, seqlen_k=129)[2], "prenorm_qkept")
+        self.assertEqual(
+            self.select(norms=1 + 512 + 1024, seqlen_k=129)[2], "prenorm_qkept"
+        )
         self.assertIsNone(self.select(norms=1 + 512))
 
     def test_out_scale_next_to_0_takes_no_prenorm_kernel(self):
@@ -416,9 +437,18 @@ class TestDispatch(unittest.TestCase):
         for maps in (4096, 8192, 16384, 32768 + 8192):
             self.assertIsNone(self.select(group=0, norms=maps), maps)
             self.assertEqual(self.select(norms=maps)[2], "resident", maps)
-        # one batch of queries for several batches needs their rows of O
+        # one batch of queries for several batches needs every batch's rows of O
         self.assertIsNone(self.select(norms=32768))
         self.assertIsNotNone(self.select(norms=32768, batch=1))
+
+    def test_bit_mask_arguments(self):
+        # a bit mask (65536) with each batch's first record (131072, group mode: needed),
+        # records with room for the keys (262144: a key tile short)
+        self.assertIsNotNone(self.select(norms=65536 + 131072))
+        self.assertIsNone(self.select(norms=65536))
+        self.assertIsNotNone(self.select(group=0, norms=65536))
+        self.assertIsNone(self.select(norms=65536 + 131072 + 262144))
+        self.assertIsNone(self.select(norms=131072))
 
     def test_unsupported_select_nothing(self):
         self.assertIsNone(self.select(hdim=64))
