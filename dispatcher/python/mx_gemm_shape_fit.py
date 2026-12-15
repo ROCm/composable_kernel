@@ -7,8 +7,8 @@
 Per-problem fitting of MX-GEMM configs whose pipeline has shape traits (mx_gemm_utils).
 
 A pipeline extension with shape_traits fixes part of its tuning per problem shape at compile
-time (comp_tdm_scheduled: the edge and wide traits and tail_steps), so a sweep fits each such
-config to each problem:
+time (its shape_keys; comp_tdm_scheduled: the edge and wide traits and tail_steps, comp_tdm_ring:
+the wide traits), so a sweep fits each such config to each problem:
 
   has_shape_traits(cfg)                 : whether cfg's pipeline has them
   sweep_tuning_format(config_path)      : a sweep JSON's tuning section (only
@@ -60,8 +60,8 @@ def fit_to_problem(
     cfg: MxGemmKernelConfig, M: int, N: int, K: int
 ) -> Optional[MxGemmKernelConfig]:
     """The config that runs an M x N x K problem: None if the instance cannot run it, else a
-    copy with exactly the problem's shape traits, replacing the config's own (the extension's
-    fit_to_problem). The traits are those of the K the problem runs, storage_k(K) (fp6 pads K
+    copy with exactly the problem's values of the extension's shape_keys, replacing the config's
+    own (the extension's fit_to_problem). The traits are those of the K the problem runs, storage_k(K) (fp6 pads K
     to a multiple of 16). Configs whose pipeline has no shape traits raise ValueError."""
     if not has_shape_traits(cfg):
         raise ValueError(

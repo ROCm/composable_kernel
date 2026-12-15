@@ -6,14 +6,16 @@
 #include <utility>
 
 #include "ck_tile/core.hpp"
-#include "ck_tile/ops/gemm/block/block_gemm_areg_breg_creg_v1.hpp"
+#include "ck_tile/ops/gemm/block/block_gemm_mx_areg_breg_creg_tdm.hpp"
+#include "ck_tile/ops/gemm/pipeline/mx_gemm_pipeline_ag_bg_cr_tdm_base_policy.hpp"
 #include "ck_tile/ops/gemm/block/block_gemm_mx_tdm_scheduled_codegen.hpp"
 
 namespace ck_tile {
 
-/// The block GEMM of MxGemmPipelineAgBgCrCompTDMScheduled: BlockGemmARegBRegCRegV1 (PackMNIter,
-/// one K step per sub-tile) on A and B tiles it reads itself from the pipeline's LDS buffers (A
-/// and B in shared memory, C in registers).
+/// The block GEMM of MxGemmPipelineAgBgCrCompTDMScheduled: the compute part
+/// BlockGemmMxARegBRegCRegTDM (BlockGemmARegBRegCRegV1 with PackMNIter, one K step per sub-tile)
+/// on A and B tiles it reads itself from the pipeline's LDS buffers (A and B in shared memory, C
+/// in registers).
 ///
 /// The pipeline calls it per K step: LocalPrefetchA and LocalPrefetchB read a K step's A
 /// fragments and scales and a range of its B fragments (LocalPrefetchScales and
@@ -31,48 +33,44 @@ namespace ck_tile {
 /// warp tensor's words, one vector (FP6: three vectors of 4 words, see FragOf); element-wise
 /// copies into byte thread buffers change the register allocation of the loop.
 ///
-/// Policy is MxGemmPipelineAgBgCrCompTDMScheduledPolicy: the LDS layout, the read distributions
-/// and the C distribution are its. V1Policy is the BlockGemmARegBRegCRegV1CustomPolicy its
-/// GetBlockGemm builds.
+/// Policy is MxGemmPipelineAgBgCrCompTDMScheduledPolicy: the LDS layout and the read
+/// distributions are its, and its GetRegisterScales picks the compute part's scale form. V1Policy
+/// is the base policy's GetBlockGemmV1Policy.
 template <typename Problem_, typename Policy_, typename V1Policy_>
 struct BlockGemmMxAsmemBsmemCRegTDMScheduled
-    : BlockGemmARegBRegCRegV1<remove_cvref_t<Problem_>, remove_cvref_t<V1Policy_>>
+    : BlockGemmMxARegBRegCRegTDM<
+          Problem_,
+          MxGemmPipelineAgBgCrTDMBasePolicy,
+          V1Policy_,
+          remove_cvref_t<Policy_>::template GetRegisterScales<remove_cvref_t<Problem_>>()>
 {
-    using Base      = BlockGemmARegBRegCRegV1<remove_cvref_t<Problem_>, remove_cvref_t<V1Policy_>>;
-    using Problem   = remove_cvref_t<Problem_>;
-    using Policy    = remove_cvref_t<Policy_>;
-    using WarpGemm  = typename Base::WarpGemm;
-    using ADataType = typename Base::ADataType;
-    using BDataType = typename Base::BDataType;
+    using Core = BlockGemmMxARegBRegCRegTDM<
+        Problem_,
+        MxGemmPipelineAgBgCrTDMBasePolicy,
+        V1Policy_,
+        remove_cvref_t<Policy_>::template GetRegisterScales<remove_cvref_t<Problem_>>()>;
+    using Problem     = remove_cvref_t<Problem_>;
+    using Policy      = remove_cvref_t<Policy_>;
+    using WarpGemm    = typename Core::WarpGemm;
+    using AccTile     = typename Core::AccTile;
+    using AFrag       = typename Core::AFrag;
+    using BFrag       = typename Core::BFrag;
+    using ATile       = typename Core::ATile;
+    using BTile       = typename Core::BTile;
+    using AScaleTile  = typename Core::AScaleTile;
+    using BScaleTile  = typename Core::BScaleTile;
+    using AScaleWords = typename Core::AScaleWords;
+    using BScaleWords = typename Core::BScaleWords;
+    template <index_t Words>
+    using FragOf = typename Core::template FragOf<Words>;
 
-    static constexpr index_t kRm          = Base::MIterPerWarp;
-    static constexpr index_t kRn          = Base::NIterPerWarp;
+    static constexpr index_t kRm          = Core::kRm;
+    static constexpr index_t kRn          = Core::kRn;
+    static constexpr bool kRegisterScales = Core::kRegisterScales;
     static constexpr index_t kStepBytes   = Policy::template GetStepBytes<Problem>();
-    static constexpr bool kRegisterScales = Policy::template GetRegisterScales<Problem>();
-    static constexpr index_t kScaleWordsA = Policy::template GetScaleWords<Problem, true>();
-    static constexpr index_t kScaleWordsB = Policy::template GetScaleWords<Problem, false>();
-    static_assert(Base::PackMNIter && Base::KPerSubTile == 1 && !Base::UseDefaultScheduler,
-                  "comp_tdm_scheduled: V1 with PackMNIter, one K step per sub-tile");
-    // Protects Run's register scale operands: the pipeline places the words by the policy's
-    // repeats and Run picks them by V1's, so the counts must agree, and repeat r is word
-    // r % words of lane half r / words, so each lane half holds half the repeats (one repeat:
-    // both halves hold it) and the scale selector is 0 or 1.
-    static_assert(!kRegisterScales || (kRm == Policy::template GetWaveRepeatM<Problem>() &&
-                                       kRn == Policy::template GetWaveRepeatN<Problem>() &&
-                                       (kRm == 1 || kRm == 2 * kScaleWordsA) &&
-                                       (kRn == 1 || kRn == 2 * kScaleWordsB)),
-                  "comp_tdm_scheduled: RegisterScales splits each operand's repeats over the two "
-                  "lane halves");
-
-    /// The accumulators: V1's C block tile, in fragment order.
-    using AccTile = decltype(Base::MakeCBlockTile());
-    /// The C block tile of the epilogue: the accumulators' thread buffer, labelled with tile rows
-    /// and columns.
-    using CBlockTile = decltype(make_static_distributed_tensor<float>(
-        Policy::template MakeCBlockTileDistribution<Problem>()));
-    static_assert(std::is_same_v<remove_cvref_t<decltype(AccTile{}.get_thread_buffer())>,
-                                 remove_cvref_t<decltype(CBlockTile{}.get_thread_buffer())>>,
-                  "comp_tdm_scheduled: the C block tile holds the C fragments of every repeat");
+    // Protects the reader's layout: the compute part adds no members, so the reader's windows and
+    // origins are its only state.
+    static_assert(std::is_empty_v<Core>, "comp_tdm_scheduled: the compute part holds no state");
 
     /// Wave 0's window on A's or B's fragment of one K step at repeat 0 of buffer 0. The wave
     /// stays out of the window's per-lane coordinate so that its offset remains scalar.
@@ -123,46 +121,12 @@ struct BlockGemmMxAsmemBsmemCRegTDMScheduled
     };
     using AScaleWindow = typename LdsScaleTypes<true>::Window;
     using BScaleWindow = typename LdsScaleTypes<false>::Window;
-    using AScaleTile   = typename LdsScaleTypes<true>::Tile;
-    using BScaleTile   = typename LdsScaleTypes<false>::Tile;
-    /// With RegisterScales, a K step's per-lane E8M0 words of A's or B's repeats (the policy's
-    /// GetScaleWords): element w is word w of the lane's half (the policy's GetScalePlace), the
-    /// word of repeat w in lanes 0-15 and of repeat w + words in lanes 16-31 (of repeat 0 in both
-    /// with one repeat).
-    using AScaleWords = array<int32_t, kScaleWordsA>;
-    using BScaleWords = array<int32_t, kScaleWordsB>;
-
-    /// One repeat's A or B fragment of a K step, as the words of V1's warp tensor: one vector
-    /// when the word count is a power of two, else vectors of 4 words (FP6's 12: an ext_vector of
-    /// 12 words is 16 words long, so a 12-word thread buffer cannot be read or written as one).
-    template <index_t Words>
-    using FragOf = std::conditional_t<(Words & (Words - 1)) == 0,
-                                      ext_vector_t<int32_t, Words>,
-                                      array<ext_vector_t<int32_t, 4>, Words / 4>>;
-    using AFrag  = FragOf<sizeof(typename WarpGemm::AWarpTensor) / 4>;
-    using BFrag  = FragOf<sizeof(typename WarpGemm::BWarpTensor) / 4>;
-    // Protects the whole-fragment copies (set_as and get_as of AFrag / BFrag in Run and
-    // LdsFragment): a fragment is exactly its warp tensor's words, so one copy moves all of them.
-    static_assert(sizeof(AFrag) == sizeof(typename WarpGemm::AWarpTensor) &&
-                      sizeof(BFrag) == sizeof(typename WarpGemm::BWarpTensor),
-                  "comp_tdm_scheduled: a fragment holds exactly its warp tensor's words");
-    /// One WMMA's accumulators: slot mIter * kRn + nIter of the accumulators' thread buffer.
-    using CVec = ext_vector_t<float, WarpGemm::CWarpTensor::get_thread_buffer_size()>;
-    static_assert(AccTile::get_thread_buffer_size() == kRm * kRn * sizeof(CVec) / sizeof(float),
-                  "comp_tdm_scheduled: the accumulators are one C fragment per WMMA");
-    /// A K step's A fragments and the A and B scales: as read from LDS, or the lane's words
-    /// with RegisterScales.
-    struct ATile
-    {
-        AFrag a[kRm];
-        std::conditional_t<kRegisterScales, AScaleWords, AScaleTile> as;
-        std::conditional_t<kRegisterScales, BScaleWords, BScaleTile> bs;
-    };
-    /// A K step's B fragments: all of them, or two halves with half-B.
-    struct BTile
-    {
-        BFrag b[kRn];
-    };
+    // Protects ATile's scale members, the compute part's scale tiles: each is what the LDS scale
+    // window loads.
+    static_assert(kRegisterScales ||
+                      (std::is_same_v<typename LdsScaleTypes<true>::Tile, AScaleTile> &&
+                       std::is_same_v<typename LdsScaleTypes<false>::Tile, BScaleTile>),
+                  "comp_tdm_scheduled: the LDS scale windows load the compute part's scale tiles");
 
     CK_TILE_DEVICE constexpr BlockGemmMxAsmemBsmemCRegTDMScheduled() = default;
 
@@ -198,24 +162,24 @@ struct BlockGemmMxAsmemBsmemCRegTDMScheduled
             !kRegisterScales,
             "comp_tdm_scheduled: with RegisterScales the pipeline passes the scale words");
         ATile h;
-        h.as = LdsScales<true>(buffer, step);
-        h.bs = LdsScales<false>(buffer, step);
+        h.a_scales = LdsScales<true>(buffer, step);
+        h.b_scales = LdsScales<false>(buffer, step);
         static_for<0, kRm, 1>{}([&](auto rm) { h.a[rm] = LdsFragment<true>(buffer, rm, step); });
         return h;
     }
 
     /// With RegisterScales, a K step's A fragments in LDS buffer `buffer` (a byte offset) and its
-    /// scale words `as` and `bs`, which the pipeline loads (ScaleRegisters).
+    /// scale words `a_scales` and `b_scales`, which the pipeline loads (ScaleRegisters).
     CK_TILE_DEVICE ATile LocalPrefetchA(index_t buffer,
                                         index_t step,
-                                        const AScaleWords& as,
-                                        const BScaleWords& bs) const
+                                        const AScaleWords& a_scales,
+                                        const BScaleWords& b_scales) const
     {
         // Protects ATile's scale members: they are words only with RegisterScales.
         static_assert(kRegisterScales, "comp_tdm_scheduled: scale words need RegisterScales");
         ATile h;
-        h.as = as;
-        h.bs = bs;
+        h.a_scales = a_scales;
+        h.b_scales = b_scales;
         static_for<0, kRm, 1>{}([&](auto rm) { h.a[rm] = LdsFragment<true>(buffer, rm, step); });
         return h;
     }
@@ -235,8 +199,8 @@ struct BlockGemmMxAsmemBsmemCRegTDMScheduled
         static_assert(
             !kRegisterScales,
             "comp_tdm_scheduled: with RegisterScales the pipeline passes the scale words");
-        a.as = LdsScales<true>(buffer, step);
-        a.bs = LdsScales<false>(buffer, step);
+        a.a_scales = LdsScales<true>(buffer, step);
+        a.b_scales = LdsScales<false>(buffer, step);
     }
 
     /// A rows First .. First + Count - 1 of a K step into a's repeats First ...
@@ -248,95 +212,6 @@ struct BlockGemmMxAsmemBsmemCRegTDMScheduled
                       "comp_tdm_scheduled: the A rows are within the A repeats");
         static_for<First, First + Count, 1>{}(
             [&](auto rm) { a.a[rm] = LdsFragment<true>(buffer, rm, step); });
-    }
-
-    /// WMMAs [IssueBegin, IssueEnd) of the kRm x NCount WMMAs of B fragments [NFirst, NFirst +
-    /// NCount): half-B order (rn outer, rm inner) with NOuter, else rm outer; with LOrder the
-    /// policy's L order (GetLOrderWmma) of all kRn B fragments. The body is V1's scaled hot loop
-    /// with the K step's scales; with RegisterScales each repeat takes the word and scale
-    /// selector (OpSelA, OpSelB) of the policy's GetScalePlace.
-    template <index_t NFirst,
-              index_t NCount,
-              bool NOuter,
-              index_t IssueBegin,
-              index_t IssueEnd,
-              bool LOrder = false>
-    CK_TILE_DEVICE void Run(AccTile& c, const ATile& a, const BTile& b) const
-    {
-        static_assert(0 <= IssueBegin && IssueBegin <= IssueEnd && IssueEnd <= kRm * NCount,
-                      "comp_tdm_scheduled: the WMMA range is within the B fragments' WMMAs");
-        // Protects the L order's indices: they span every B fragment of the K step, in their own
-        // order rather than NOuter's.
-        static_assert(!LOrder || (NFirst == 0 && NCount == kRn && !NOuter),
-                      "comp_tdm_scheduled: the L order runs all B fragments");
-        using AWarpTensor = typename WarpGemm::AWarpTensor;
-        using BWarpTensor = typename WarpGemm::BWarpTensor;
-        using CWarpTensor = typename WarpGemm::CWarpTensor;
-
-        constexpr index_t AScaleTypeVal =
-            ScaleDataTypeToEnum<typename Problem::AScaleDataType>::value;
-        constexpr index_t BScaleTypeVal =
-            ScaleDataTypeToEnum<typename Problem::BScaleDataType>::value;
-
-        static_for<IssueBegin, IssueEnd, 1>{}([&](auto i) {
-            constexpr index_t issued = decltype(i)::value;
-            // In a constant expression ?: evaluates only the selected operand, so only the LOrder
-            // instantiations evaluate the L order.
-            constexpr index_t mIter = LOrder ? Policy::template GetLOrderWmma<Problem>(issued).m
-                                             : (NOuter ? issued % kRm : issued / NCount);
-            constexpr index_t nIter = LOrder ? Policy::template GetLOrderWmma<Problem>(issued).n
-                                             : NFirst + (NOuter ? issued / kRm : issued % NCount);
-            // Protects a.a[mIter], b.b[nIter] and accumulator slot mIter * kRn + nIter:
-            // GetLOrderWmma returns {-1, -1} past the policy's repeats.
-            static_assert(0 <= mIter && mIter < kRm && 0 <= nIter && nIter < kRn,
-                          "comp_tdm_scheduled: the WMMA's A row and B fragment are repeats of the "
-                          "K step");
-
-            AWarpTensor a_warp_tensor;
-            a_warp_tensor.get_thread_buffer().template set_as<AFrag>(number<0>{}, a.a[mIter]);
-            BWarpTensor b_warp_tensor;
-            b_warp_tensor.get_thread_buffer().template set_as<BFrag>(number<0>{}, b.b[nIter]);
-            auto& c_vec =
-                c.get_thread_buffer().template get_as<CVec>()(number<mIter * kRn + nIter>{});
-            CWarpTensor c_warp_tensor;
-            c_warp_tensor.get_thread_buffer().template set_as<CVec>(number<0>{}, c_vec);
-
-            if constexpr(kRegisterScales)
-            {
-                constexpr auto a_place = Policy::template GetScalePlace<Problem, true>(mIter);
-                constexpr auto b_place = Policy::template GetScalePlace<Problem, false>(nIter);
-                WarpGemm{}
-                    .template operator()<AScaleDataType<AScaleTypeVal>,
-                                         BScaleDataType<BScaleTypeVal>,
-                                         OpSelA<a_place.half>,
-                                         OpSelB<b_place.half>>(c_warp_tensor,
-                                                               a_warp_tensor,
-                                                               b_warp_tensor,
-                                                               a.as[a_place.word],
-                                                               a.bs[b_place.word]);
-            }
-            else
-            {
-                WarpGemm{}.template
-                operator()<AScaleDataType<AScaleTypeVal>, BScaleDataType<BScaleTypeVal>>(
-                    c_warp_tensor,
-                    a_warp_tensor,
-                    b_warp_tensor,
-                    a.as.get_thread_buffer()[number<mIter>{}],
-                    a.bs.get_thread_buffer()[number<nIter>{}]);
-            }
-
-            c_vec = c_warp_tensor.get_thread_buffer().template get_as<CVec>()[number<0>{}];
-        });
-    }
-
-    /// The accumulators as the epilogue's C block tile: the same thread buffer, with V1's
-    /// fragment-order rows and columns relabelled as tile rows and columns.
-    CK_TILE_DEVICE static CBlockTile ToCBlockTile(const AccTile& acc)
-    {
-        CBlockTile c;
-        c.get_thread_buffer() = acc.get_thread_buffer();
-        return c;
     }
 
     private:

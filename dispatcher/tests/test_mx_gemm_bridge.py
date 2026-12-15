@@ -1053,16 +1053,22 @@ class TestSweepExpansion(unittest.TestCase):
                         self.assertEqual(got, self._old_te_names(cfg, arch, dtype))
 
     def test_bridge_ci_configs_cover_every_pipeline(self):
-        for arch in ("gfx950", "gfx1250"):
-            for dtype in ("fp4", "fp8"):
-                cfgs = mx.expand_mx_sweep(
-                    _MX_CONFIGS / f"bridge_ci_config_{arch}.json", arch, dtype
-                )
-                self.assertEqual(
-                    {c.pipeline for c in cfgs},
-                    set(codegen.GEMM_MX_PIPELINES_BY_ARCH[arch]),
-                    f"{arch} {dtype}",
-                )
+        # Every pipeline of the arch that takes the type: comp_tdm_ring runs fp6 only, and fp6
+        # runs on the gfx1250 TDM pipelines only.
+        gfx1250 = set(codegen.GEMM_MX_PIPELINES_BY_ARCH["gfx1250"])
+        fp6 = {"comp_tdm", "comp_tdm_v2", "comp_tdm_scheduled", "comp_tdm_ring"}
+        for arch, dtype, want in (
+            ("gfx950", "fp4", set(codegen.GEMM_MX_PIPELINES_BY_ARCH["gfx950"])),
+            ("gfx950", "fp8", set(codegen.GEMM_MX_PIPELINES_BY_ARCH["gfx950"])),
+            ("gfx1250", "fp4", gfx1250 - {"comp_tdm_ring"}),
+            ("gfx1250", "fp6", fp6),
+            ("gfx1250", "fp8", gfx1250 - {"comp_tdm_ring"}),
+        ):
+            cfgs = mx.expand_mx_sweep(
+                _MX_CONFIGS / f"bridge_ci_config_{arch}.json", arch, dtype
+            )
+            self.assertEqual({c.pipeline for c in cfgs}, want, f"{arch} {dtype}")
+        self.assertTrue(fp6 <= gfx1250)
 
     def test_max_instances_caps_the_sweep(self):
         cfg = _MX_CONFIGS / "default_config.json"
@@ -1440,7 +1446,8 @@ class TestPaddedK(unittest.TestCase):
     def test_library_run_k(self):
         # dispatcher_mx_run_k of built libraries (host code, no device): FP6 comp_tdm takes every
         # K of whole packs; an FP6 comp_tdm_scheduled instance with tile_k 256 and tail_steps 1
-        # takes a K whose tail is 1 to 128 values; gfx1250 comp_async takes whole 128-wide tiles.
+        # takes a K whose tail is 1 to 128 values; gfx1250 comp_async takes whole 128-wide tiles;
+        # an FP6 comp_tdm_ring instance without a K tail takes whole periods of 2048, 8 K tiles.
         fp6 = dict(datatype="fp6", gpu_target="gfx1250", warp_tile_m=16, warp_tile_n=16)
         cases = {
             "tdm": (
@@ -1461,6 +1468,16 @@ class TestPaddedK(unittest.TestCase):
             "async": (
                 default_fp8_config("gfx1250", "comp_async"),
                 {24: 128, 520: 640, 1840: 1920},
+            ),
+            "ring": (
+                MxGemmKernelConfig(
+                    pipeline="comp_tdm_ring",
+                    c_datatype="bf16",
+                    tile_k=256,
+                    tuning={"cluster_dim": (1, 1)},
+                    **fp6,
+                ),
+                {24: 2048, 1000: 2048, 2048: 2048, 2064: 4096},
             ),
         }
         with tempfile.TemporaryDirectory() as tmp:

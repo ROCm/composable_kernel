@@ -116,7 +116,7 @@ class TestTuning(unittest.TestCase):
                 self.assertEqual(sched.instance_name_suffix(spec, tuning), suffix)
                 self.assertEqual(
                     sched.cpp_kernel_traits(spec, tuning),
-                    f"ck_tile::MxTdmScheduledGemmTraits<{traits}, 0>",
+                    f"ck_tile::MxTdmGemmTraits<{traits}, 0>",
                 )
 
     def test_lds_buffers_must_be_an_integer(self):
@@ -229,13 +229,13 @@ class TestTuning(unittest.TestCase):
         )
         self.assertEqual(
             sched.cpp_kernel_traits(spec, {"tail_steps": 2}),
-            "ck_tile::MxTdmScheduledGemmTraits<true, true, false, false, false, 2>",
+            "ck_tile::MxTdmGemmTraits<true, true, false, false, false, 2>",
         )
         self.assertEqual(
             sched.cpp_kernel_traits(
                 spec, {"edge_m": False, "wide_a": True, "wide_d": 1}
             ),
-            "ck_tile::MxTdmScheduledGemmTraits<false, true, true, false, true, 0>",
+            "ck_tile::MxTdmGemmTraits<false, true, true, false, true, 0>",
         )
         # LdsBuffers is spelled only when it is not 2, so 2-buffer sources stay as they were.
         t3 = {**t, "lds_buffers": 3}
@@ -717,7 +717,7 @@ class TestParity(unittest.TestCase):
     def test_ok_problem_rows_fit_their_instance(self):
         # GetUnsupportedReason also checks that the instance's traits cover the problem (edge,
         # wide, tail_steps); MxTdmScheduledSpec.validate does not, so the rows must. An ok row is
-        # wide exactly when its problem passes 2^31, as MxTdmScheduledSelectTraits picks, so a
+        # wide exactly when its problem passes 2^31, as MxTdmSelectTraits picks, so a
         # wide row runs the wide path.
         for row in parity_cases.PARITY_CASES:
             if row["mnk"] == (0, 0, 0) or row["reason"] != "ok":
@@ -967,7 +967,7 @@ class TestLdsLayout(unittest.TestCase):
     def test_wide_operands(self):
         # At M = N = 1024, A and B pass 2^31 bytes above K = 2^22 for FP4 (K / 2 bytes per row),
         # above K = 2796192 for FP6 (3 K / 4 bytes; the last multiple of 16 at most 2^23 / 3) and
-        # above K = 2^21 for the 8-bit types, as in MxTdmScheduledSelectTraits.
+        # above K = 2^21 for the 8-bit types, as in MxTdmSelectTraits.
         fp8 = {**TILE, "tile_m": 128, "tile_n": 128, "tile_k": 256, "warp_tile_m": 16}
         fp6 = {**TILE, "tile_m": 64, "tile_n": 128, "warp_tile_m": 16}
         for tile, a_dtype, k_max, k_step in (
@@ -1269,7 +1269,8 @@ def _cfg(**extra):
 
 def _name(cfg):
     """The kernel name of an MxGemmKernelConfig in this process: the codegen's kernel_name, which
-    its --list-name prints for MxGemmKernelConfig.name, without a subprocess per kernel."""
+    its --list-name prints for MxGemmKernelConfig.name, without a subprocess per kernel.
+    """
     return codegen.kernel_name(cfg.to_codegen_config())
 
 
@@ -1337,7 +1338,9 @@ class TestDispatcher(unittest.TestCase):
     def test_rejects(self):
         with self.assertRaisesRegex(ValueError, "split_b_read"):
             codegen.kernel_name(_cfg(prefetch_lds_read=False))
-        with self.assertRaisesRegex(ValueError, "only for comp_tdm_scheduled"):
+        with self.assertRaisesRegex(
+            ValueError, "only for comp_tdm_ring, comp_tdm_scheduled"
+        ):
             codegen.kernel_name(_cfg(pipeline="comp_tdm", cluster_dim=[2, 2]))
         for epilogue in ("cshuffle", "direct"):
             with self.assertRaisesRegex(ValueError, "epilogue"):
@@ -1358,6 +1361,20 @@ class TestDispatcher(unittest.TestCase):
         self.assertIn("KMajorScales = true", header)
         self.assertIn("_comp_tdm_scheduled_tdm_", path.name)
         self.assertIn("ck_tile::MxTdmStoreEpilogue<P>", header)
+        # The TDM extensions share the instance template: this pipeline's class and checks.
+        self.assertIn(
+            "// comp_tdm_scheduled (MxGemmPipelineAgBgCrCompTDMScheduled): K-major scales",
+            header,
+        )
+        self.assertIn(
+            "using Pipeline = ck_tile::MxGemmPipelineAgBgCrCompTDMScheduled<", header
+        )
+        self.assertIn("ck_tile::MxGemmTdmProblem<", header)
+        self.assertIn(
+            "return Pipeline::GetUnsupportedReasonCode(m, n, k) == "
+            "ck_tile::MxTdmScheduledReason::Ok;",
+            header,
+        )
 
     def test_three_lds_buffers(self):
         # The top-level lds_buffers key reaches the name (_lb3) and the policy's fifth argument;
@@ -1683,7 +1700,8 @@ class TestFp6(unittest.TestCase):
                 _cfg(datatype="fp6", tile_config={**fp6_tile, "warp_tile_m": 32})
             )
         with self.assertRaisesRegex(
-            ValueError, "fp6 runs on comp_tdm, comp_tdm_v2, comp_tdm_scheduled only"
+            ValueError,
+            "fp6 runs on comp_tdm, comp_tdm_v2, comp_tdm_scheduled, comp_tdm_ring only",
         ):
             codegen.kernel_name(_cfg(pipeline="comp_async", **fp6))
         path = _MX / "configs" / "bridge_ci_config_gfx1250.json"
@@ -1691,21 +1709,23 @@ class TestFp6(unittest.TestCase):
         self.assertTrue(cfgs)
         self.assertEqual(
             {c.pipeline for c in cfgs},
-            {"comp_tdm", "comp_tdm_v2", "comp_tdm_scheduled"},
+            {"comp_tdm", "comp_tdm_v2", "comp_tdm_scheduled", "comp_tdm_ring"},
         )
 
     def test_configs(self):
-        # The FP6 configs for compute-bound, memory-bound and small problems: each lists every
-        # tuning key, builds FP6 comp_tdm_scheduled kernels only, and every value it lists
+        # The FP6 configs for compute-bound, memory-bound and small problems: each is a
+        # pipeline_tuning_config sweep (fitting sets the shape traits per problem) that lists
+        # every tuning key, builds FP6 comp_tdm_scheduled kernels only, and every value it lists
         # survives the rules on some kernel.
-        for name, count in (("comp", 44), ("mem", 10), ("small", 4128)):
+        for name, count in (("comp", 44), ("mem", 5), ("small", 3096)):
             with self.subTest(config=name):
                 path = _MX / "configs" / f"comp_tdm_scheduled_fp6_{name}_gfx1250.json"
                 config = json.loads(path.read_text())
                 self.assertEqual(
-                    set(config["tuning_config"]),
-                    {*sched.TUNING_DEFAULTS, *sched.SHAPE_DEFAULTS},
+                    shape_fit.sweep_tuning_format(path), "pipeline_tuning_config"
                 )
+                section = config["pipeline_tuning_config"]["comp_tdm_scheduled"]
+                self.assertEqual(set(section), set(sched.TUNING_DEFAULTS))
                 cfgs = mx.expand_mx_sweep(path, "gfx1250", "fp6", c_datatype="bf16")
                 self.assertEqual(len(cfgs), count)
                 self.assertEqual(
@@ -1716,15 +1736,16 @@ class TestFp6(unittest.TestCase):
                     self.assertEqual(
                         {getattr(c, key) for c in cfgs}, set(entry["values"])
                     )
-                for key, entry in config["tuning_config"].items():
+                for key, entry in section.items():
                     want = {
                         sched.normalize_tuning({key: v})[key] for v in entry["values"]
                     }
                     self.assertEqual({c.tuning[key] for c in cfgs}, want, key)
 
     def test_instance_configs(self):
-        # Example 56's FP6 instances are kernels of these configs: their policy and traits, with a
-        # bf16 C. The small config builds every kernel with edge_m.
+        # Example 56's FP6 instances are kernels of these configs, fitted to a problem that needs
+        # their traits (small_fp6: an M that is not a multiple of the tile; mab_fp6_wide: A past
+        # 2^31 bytes): their policy and traits, with a bf16 C.
         expect = {
             "small_fp6": (
                 "small",
@@ -1769,28 +1790,39 @@ class TestFp6(unittest.TestCase):
                 "<false, false, false, false, false, 0>",
             ),
         }
-        named = {
-            name: [
-                (c, _name(c))
-                for c in mx.expand_mx_sweep(
-                    _MX / "configs" / f"comp_tdm_scheduled_fp6_{name}_gfx1250.json",
-                    "gfx1250",
-                    "fp6",
-                    c_datatype="bf16",
-                )
-            ]
+        problems = {
+            "small_fp6": (200, 2048, 2048),
+            "small_fp6_rg": (200, 2048, 2048),
+            "mab_fp6": (49152, 16, 32768),
+            "mab_fp6_t128_lb3": (49152, 16, 32768),
+            "mab_fp6_wide": (65536, 16, 65536),
+            "medium_fp6": (2048, 2048, 65536),
+            "maf_fp6": (3072, 4096, 65536),
+        }
+        sweeps = {
+            name: mx.expand_mx_sweep(
+                _MX / "configs" / f"comp_tdm_scheduled_fp6_{name}_gfx1250.json",
+                "gfx1250",
+                "fp6",
+                c_datatype="bf16",
+            )
             for name in ("comp", "mem", "small")
         }
+        self.assertEqual(set(problems), set(expect))
         for case, (config, suffix, policy, traits) in expect.items():
             with self.subTest(case=case):
-                found = [c for c, n in named[config] if n.endswith("_" + suffix)]
+                m, n, k = problems[case]
+                fitted, _, _ = shape_fit.specialize_configs(
+                    sweeps[config], [{"M": m, "N": n, "K": k}]
+                )
+                found = [c for c in fitted if _name(c).endswith("_" + suffix)]
                 self.assertEqual(len(found), 1, suffix)
                 with tempfile.TemporaryDirectory() as out:
                     header = codegen.generate_kernel(
                         Path(out), found[0].to_codegen_config()
                     ).read_text()
                 self.assertIn(f"CompTDMScheduledPolicy{policy};", header)
-                self.assertIn(f"MxTdmScheduledGemmTraits{traits};", header)
+                self.assertIn(f"MxTdmGemmTraits{traits};", header)
                 self.assertIn("using CDataType = ck_tile::bf16_t;", header)
 
     def test_codec(self):

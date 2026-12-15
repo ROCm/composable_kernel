@@ -1,9 +1,10 @@
 // Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
 // SPDX-License-Identifier: MIT
 
-// MX GEMM on the comp_tdm_scheduled pipeline (gfx1250): E = A @ B^T with K-major E8M0 scales
-// [ceil(K/128)][MN][4]. Named instances carry the policy's tuning knobs; -list prints them,
-// -kernel picks one. E is stored through LDS by TDM (MxTdmStoreEpilogue).
+// MX GEMM on the comp_tdm_scheduled pipeline (gfx1250), and FP6 on the comp_tdm_ring pipeline:
+// E = A @ B^T with K-major E8M0 scales [ceil(K/128)][MN][4]. Named instances carry the policy's
+// tuning knobs; -list prints them, -kernel picks one. E is stored through LDS by TDM
+// (MxTdmStoreEpilogue).
 //
 //   verify  the sparse check inputs, E bit for bit against the host reference (sampled rows
 //           when the problem is large)
@@ -53,16 +54,29 @@ template <typename A,
           typename Tuning,
           typename Traits>
 using Pipeline = ck_tile::MxGemmPipelineAgBgCrCompTDMScheduled<
-    ck_tile::MxGemmTdmScheduledProblem<
-        A,
-        B,
-        O,
-        ck_tile::ClusterTileGemmShape<typename Tuning::Cluster,
-                                      ck_tile::sequence<TileM, TileN, TileK>,
-                                      ck_tile::sequence<WarpM, WarpN, 1>,
-                                      ck_tile::sequence<AtomM, 16, 128>>,
-        Traits>,
+    ck_tile::MxGemmTdmProblem<A,
+                              B,
+                              O,
+                              ck_tile::ClusterTileGemmShape<typename Tuning::Cluster,
+                                                            ck_tile::sequence<TileM, TileN, TileK>,
+                                                            ck_tile::sequence<WarpM, WarpN, 1>,
+                                                            ck_tile::sequence<AtomM, 16, 128>>,
+                              Traits>,
     typename Tuning::Policy>;
+
+/// The FP6 ring (MxGemmPipelineAgBgCrCompTDMRing): the 256x256x256 tile, 2x2 waves, the 16x16x128
+/// WMMA, on a cluster of CX N tiles by CY M tiles, with GL2 prefetch distance Gl2.
+template <typename O, index_t CX, index_t CY, index_t Gl2 = 4>
+using RingPipeline = ck_tile::MxGemmPipelineAgBgCrCompTDMRing<
+    ck_tile::MxGemmTdmProblem<ck_tile::pk_fp6x16_t,
+                              ck_tile::pk_fp6x16_t,
+                              O,
+                              ck_tile::ClusterTileGemmShape<ck_tile::sequence<CY, CX, 1>,
+                                                            ck_tile::sequence<256, 256, 256>,
+                                                            ck_tile::sequence<2, 2, 1>,
+                                                            ck_tile::sequence<16, 16, 128>>,
+                              ck_tile::MxTdmRingGemmTraits<>>,
+    ck_tile::MxGemmPipelineAgBgCrCompTDMRingPolicy<Gl2>>;
 
 template <typename P>
 using Kernel =
@@ -115,11 +129,11 @@ template <index_t Gl2 = 4, bool Interleave = true, index_t LdsBuffers = 2>
 using DirectReads = ck_tile::MxTdmScheduledDirectReadsPolicy<Gl2, Interleave, LdsBuffers>;
 
 // Whole M and N tiles, no K tail.
-using Whole = ck_tile::MxTdmScheduledGemmTraits<false, false, false, false, false, 0>;
+using Whole = ck_tile::MxTdmGemmTraits<false, false, false, false, false, 0>;
 // Any M, N (edges), no K tail.
-using Any = ck_tile::MxTdmScheduledGemmTraits<true, true, false, false, false, 0>;
+using Any = ck_tile::MxTdmGemmTraits<true, true, false, false, false, 0>;
 // Whole M and N tiles, no K tail, A past 2^31 bytes (64-bit A offsets).
-using WholeWideA = ck_tile::MxTdmScheduledGemmTraits<false, false, true, false, false, 0>;
+using WholeWideA = ck_tile::MxTdmGemmTraits<false, false, true, false, false, 0>;
 
 using ck_tile::bf16_t;
 using ck_tile::bf8_t;
@@ -825,6 +839,8 @@ const std::map<std::string, std::pair<const char*, std::function<int(const Optio
                            16,
                            Tu<2, 4, ReadAhead<4, false, 3, true>>,
                            Whole>>}},
+            {"maf_fp6_ring",
+             {"mxfp6 ring t256x256x256 c4x4, bf16 out (MAF)", run<RingPipeline<bf16_t, 4, 4>>}},
         };
     return m;
 }

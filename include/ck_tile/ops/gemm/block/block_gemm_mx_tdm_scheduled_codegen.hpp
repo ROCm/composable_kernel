@@ -9,7 +9,7 @@
 
 // Value-preserving helpers that steer how LLVM generates code: each returns what plain C++
 // would, but in a form that blocks one transformation a hand-scheduled kernel cannot afford.
-// Used by MxGemmPipelineAgBgCrCompTDMScheduled and its block GEMM.
+// Used by MxGemmPipelineAgBgCrCompTDMScheduled, its block GEMM and MxGemmPipelineAgBgCrCompTDMRing.
 
 namespace ck_tile {
 namespace detail {

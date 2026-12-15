@@ -16,10 +16,30 @@ tile config and the data types.
 
 from __future__ import annotations
 
+import importlib.util
 import itertools
 import math
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+
+def _load_common():
+    """mx_tdm_common.py beside this file, the rules and helpers both MX TDM pipelines' modules
+    share, loaded by its path as this module is."""
+    name = "mx_tdm_common"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            name, Path(__file__).with_name("mx_tdm_common.py")
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
+_common = _load_common()
 
 #: The warp tile K (WMMA K) the pipeline supports (the policy's kAtomK): one K step.
 WMMA_K = 128
@@ -39,7 +59,7 @@ TDM_PAD_PERIOD_MIN = 8
 TDM_PAD_PERIOD_MAX = 1024
 TDM_PAD_MAX_BYTES = 128 * 4
 LDS_PAD_STEP_BYTES = 8
-I32_SPAN = 1 << 31
+I32_SPAN = _common.I32_SPAN
 LDS_CAPACITY_BYTES = 327680
 VGPRS = 1024
 LANE_GROUPS = 2
@@ -77,12 +97,11 @@ TUNING_DEFAULTS: Dict[str, object] = {
     "register_scales": False,
 }
 
-#: Shape-dependent code paths of an instance (the Problem's MxTdmScheduledGemmTraits<EdgeM,
-#: EdgeN, WideA, WideB, WideD, TailSteps>): an instance fixes them and runs every problem they
-#: cover. The defaults run any M and N (edge on, as the earlier single edge trait), narrow
-#: offsets and no K tail; they are not MxTdmScheduledGemmTraits<>'s, whose edge is off.
-#: shape_tuning sets them from a problem. Every instance runs any tile count (the pipeline's
-#: TailNumber picks the variant).
+#: Shape-dependent code paths of an instance (the Problem's MxTdmGemmTraits<EdgeM, EdgeN, WideA,
+#: WideB, WideD, TailSteps>): an instance fixes them and runs every problem they cover. The
+#: defaults run any M and N (edge on), narrow offsets and no K tail; they are not
+#: MxTdmGemmTraits<>'s, whose edge is off. shape_tuning sets them from a problem. Every instance
+#: runs any tile count (the pipeline's TailNumber picks the variant).
 SHAPE_DEFAULTS: Dict[str, object] = {
     "edge_m": True,
     "edge_n": True,
@@ -142,12 +161,8 @@ REASONS = (
 )
 
 
-def _round_up(v: int, m: int) -> int:
-    return (v + m - 1) // m * m
-
-
-def _ceil_div(v: int, d: int) -> int:
-    return (v + d - 1) // d
+_round_up = _common.round_up
+_ceil_div = _common.ceil_div
 
 
 def _pow2_ceil(v: int) -> int:
@@ -302,7 +317,7 @@ class MxTdmScheduledSpec:
     def k_bytes(self, k: int) -> int:
         """Bytes of k K values of an A or B row (the policy's GetKBytes): 6-bit elements take
         3 bytes per 4 values."""
-        return k // 4 * 3 if self.elem_bits == 6 else k // (8 // self.elem_bits)
+        return _common.packed_k(k, self.elem_bits)
 
     @property
     def step_bytes(self) -> int:
@@ -343,7 +358,7 @@ class MxTdmScheduledSpec:
 
     @property
     def tail_steps(self) -> int:
-        """The K steps of the K tail (MxTdmScheduledSelectTraits): 0 without one, and 0 for a
+        """The K steps of the K tail (MxTdmSelectTraits): 0 without one, and 0 for a
         partial tile of every K step, which the loop runs as a whole tile (full_tiles).
         """
         tail = self.K % self.tile_k
@@ -372,18 +387,23 @@ class MxTdmScheduledSpec:
         return self.k_bytes(self.K)
 
     @property
+    def spans(self) -> _common.Spans:
+        """The problem's extents that bound the offsets (MxTdmProblemSpans)."""
+        return _common.spans(
+            self.M, self.N, self.K, self.tile_m, self.tile_n, self.elem_bits
+        )
+
+    @property
     def wide_a(self) -> bool:
-        return _round_up(self.M, self.tile_m) * self.packed_k > I32_SPAN
+        return self.spans.wide_a()
 
     @property
     def wide_b(self) -> bool:
-        return _round_up(self.N, self.tile_n) * self.packed_k > I32_SPAN
+        return self.spans.wide_b()
 
     @property
     def wide_d(self) -> bool:
-        return (
-            _round_up(self.M, self.tile_m) * _round_up(self.N, self.tile_n) > I32_SPAN
-        )
+        return self.spans.wide_d()
 
     @property
     def has_cluster(self) -> bool:
@@ -680,10 +700,7 @@ class MxTdmScheduledSpec:
             return "tile_atoms"
         rm, rn = self.wave_repeat_m, self.wave_repeat_n
         if check_shape:
-            mn_span = max(
-                _round_up(self.M, self.tile_m), _round_up(self.N, self.tile_n)
-            )
-            if mn_span * _ceil_div(self.K, SCALE_PACK_K) * 4 > I32_SPAN:
+            if self.spans.scale_span():
                 return "scale_span"
             if self.K < self.tile_k and not fp6:
                 return "k_short"
@@ -725,8 +742,9 @@ class MxTdmScheduledSpec:
             return "cluster_dim"
         if cz != 1 or cx * cy > 16:
             return "cluster_size"
-        gx, gy = self.grid
-        if check_shape and (gx % cx or gy % cy):
+        if check_shape and not _common.cluster_divides_grid(
+            self.M, self.N, self.tile_m, self.tile_n, self.cluster_dim
+        ):
             return "cluster_grid"
         pads = self.derived_pads()
         checks = (
@@ -796,22 +814,11 @@ def normalize_tuning(tuning: Optional[Dict]) -> Dict[str, object]:
     )
     if unknown:
         raise ValueError(f"unknown comp_tdm_scheduled tuning keys: {sorted(unknown)}")
-    for alias, keys in SHAPE_ALIASES.items():
-        if alias not in tuning:
-            continue
-        both = [k for k in keys if k in tuning]
-        if both:
-            raise ValueError(
-                f"comp_tdm_scheduled tuning sets {alias!r} and {both}; set one or the other"
-            )
-        value = tuning.pop(alias)
-        tuning.update(dict.fromkeys(keys, value))
+    tuning = _common.spread_aliases("comp_tdm_scheduled", tuning, SHAPE_ALIASES)
     out = dict(TUNING_DEFAULTS)
     out.update(SHAPE_DEFAULTS)
     out.update(tuning)
-    out["cluster_dim"] = tuple(out["cluster_dim"])
-    if len(out["cluster_dim"]) == 2:
-        out["cluster_dim"] = (*out["cluster_dim"], 1)
+    out["cluster_dim"] = _common.cluster_dim("comp_tdm_scheduled", out["cluster_dim"])
     for key in (
         "prefetch_lds_read",
         "split_b_lds_read",
@@ -867,21 +874,9 @@ def schedule_tunings() -> List[Dict[str, object]]:
 def expand_tuning_config(tuning_config: Optional[Dict]) -> List[Dict[str, object]]:
     """The product of a sweep's comp_tdm_scheduled tuning section (``tuning_config`` or
     ``pipeline_tuning_config.comp_tdm_scheduled``: {"key": {"values": [...]}}), normalized."""
-    tuning_config = tuning_config or {}
-    keys = sorted(tuning_config)
-    values = []
-    for key in keys:
-        entry = tuning_config[key]
-        vals = entry.get("values") if isinstance(entry, dict) else entry
-        if not isinstance(vals, list) or not vals:
-            raise ValueError(
-                f"comp_tdm_scheduled tuning {key} must be "
-                "{'values': [...]} with a value"
-            )
-        values.append(vals)
-    return [
-        normalize_tuning(dict(zip(keys, combo))) for combo in itertools.product(*values)
-    ]
+    return _common.expand_tuning_config(
+        tuning_config, normalize_tuning, label="comp_tdm_scheduled tuning "
+    )
 
 
 #: tile_engine / dispatcher output datatype names to the spec's.
@@ -958,7 +953,7 @@ def instance_name_suffix(spec: MxTdmScheduledSpec, tuning: Optional[Dict]) -> st
 
 
 def shape_tuning(spec: MxTdmScheduledSpec, tuning: Optional[Dict]) -> Dict[str, object]:
-    """The tuning of the instance that runs spec's M x N x K problem (MxTdmScheduledSelectTraits):
+    """The tuning of the instance that runs spec's M x N x K problem (MxTdmSelectTraits):
     the tuning's knobs with exactly the edge and wide traits and the tail_steps the problem
     needs. The tuning's own shape traits are replaced, not kept. Whether the instance runs
     the problem at all is spec.validate()'s (k_short, k_long, ...)."""
@@ -996,8 +991,7 @@ def trait_reason(spec: MxTdmScheduledSpec, tuning: Optional[Dict]) -> str:
 
 def cpp_cluster_sequence(tuning: Optional[Dict]) -> str:
     """The ClusterTileGemmShape cluster of a tuning: (M tiles, N tiles, 1) = (y, x, 1)."""
-    cx, cy, _ = normalize_tuning(tuning)["cluster_dim"]
-    return f"ck_tile::sequence<{cy}, {cx}, 1>"
+    return _common.cpp_cluster_sequence(normalize_tuning(tuning)["cluster_dim"])
 
 
 def cpp_policy_type(tuning: Optional[Dict]) -> str:
@@ -1022,10 +1016,10 @@ def cpp_policy_type(tuning: Optional[Dict]) -> str:
 
 
 def cpp_kernel_traits(spec: MxTdmScheduledSpec, tuning: Optional[Dict]) -> str:
-    """The MxTdmScheduledGemmTraits<...> spelling of a tuning's shape traits."""
+    """The MxTdmGemmTraits<...> spelling of a tuning's shape traits."""
     t = normalize_tuning(tuning)
     flags = ", ".join("true" if t[k] else "false" for k in (*_EDGE_KEYS, *_WIDE_KEYS))
-    return f"ck_tile::MxTdmScheduledGemmTraits<{flags}, {t['tail_steps']}>"
+    return f"ck_tile::MxTdmGemmTraits<{flags}, {t['tail_steps']}>"
 
 
 __all__ = [

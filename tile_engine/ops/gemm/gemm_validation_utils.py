@@ -578,6 +578,7 @@ GEMM_MX_PIPELINES_BY_ARCH = {
         "comp_tdm",
         "comp_tdm_v2",
         "comp_tdm_scheduled",
+        "comp_tdm_ring",
         "comp_async",
         "comp_async_eight_waves",
         "weight_preshuffle",
@@ -634,6 +635,7 @@ def mx_datatype_pipeline_reject_reason(pipeline: str, datatype: str) -> str:
     if extension is not None:
         if datatype in extension.datatypes:
             return ""
+        return f"{pipeline} runs {', '.join(extension.datatypes)} only"
     else:
         pipelines = MX_DATATYPE_PIPELINES.get(datatype)
         if pipelines is None or pipeline in pipelines:

@@ -791,7 +791,7 @@ def _cpp_row(row):
         f"ck_tile::sequence<{t['warp_tile_m']}, 16, 128>>"
     )
     problem = (
-        f"ck_tile::MxGemmTdmScheduledProblem<{_CPP_DTYPES[row['a']]}, "
+        f"ck_tile::MxGemmTdmProblem<{_CPP_DTYPES[row['a']]}, "
         f"{_CPP_DTYPES[row['b']]}, {_CPP_DTYPES[row['out']]}, {shape}, "
         f"{sched.cpp_kernel_traits(row_spec(row), tuning)}>"
     )

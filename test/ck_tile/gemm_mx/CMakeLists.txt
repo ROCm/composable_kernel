@@ -80,6 +80,7 @@ if(GPU_TARGETS MATCHES "gfx125")
         endif()
     endif()
     add_subdirectory(tdm_scheduled)
+    add_subdirectory(tdm_ring)
 endif()
 
 if(GPU_TARGETS MATCHES "gfx95|gfx125")

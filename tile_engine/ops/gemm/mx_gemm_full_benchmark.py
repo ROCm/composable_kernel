@@ -2,8 +2,8 @@
 # Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
 """Full MX GEMM (fp4/fp6/fp8 microscaling) benchmark sweep driven through the
-Dispatcher bridge. fp6 builds the gfx1250 TDM kernels only (comp_tdm, comp_tdm_v2 and
-comp_tdm_scheduled).
+Dispatcher bridge. fp6 builds the gfx1250 TDM kernels only (comp_tdm, comp_tdm_v2,
+comp_tdm_scheduled and comp_tdm_ring).
 
 Same three phases as gemm_full_benchmark.py, whose multi-GPU Phase 3 runner it
 reuses:
@@ -15,8 +15,9 @@ reuses:
 
 A sweep JSON's "tuning_config" (comp_tdm_scheduled's knobs and shape traits) is
 built as configured, and every kernel runs on every problem. A
-"pipeline_tuning_config" ({pipeline: section}, no shape traits) is fitted per
-problem and needs --shape-specialize, which a tuning_config sweep cannot take.
+"pipeline_tuning_config" ({pipeline: section}, none of the keys its pipeline's
+fitting sets, the extension's shape_keys) is fitted per problem and needs
+--shape-specialize, which a tuning_config sweep cannot take.
 
 The sweep JSON is the one the Old-TE mx_gemm CMake build reads
 (mx_gemm/configs/, tile_config/trait_config schema). The kernel list comes from
@@ -31,17 +32,20 @@ Examples:
     python mx_gemm_full_benchmark.py mx_gemm/configs/default_config.json \\
         --dtype fp8 --verify --devices 4 --csv mx_out.csv
 
-    # FP6 with a bf16 C on the comp_tdm_scheduled kernels for compute-bound problems:
+    # FP6 with a bf16 C on the comp_tdm_scheduled kernels for compute-bound problems, each
+    # kernel fitted to the problem's shape traits:
     python mx_gemm_full_benchmark.py comp_tdm_scheduled_fp6_comp_gfx1250.json \\
-        --dtype fp6 --c-dtype bf16 --problems my_problems.json --verify
+        --dtype fp6 --c-dtype bf16 --shape-specialize --problems my_problems.json --verify
 
     # FP6 with a bf16 C on TDM V1 and V2 (the gfx1250 full sweep):
     python mx_gemm_full_benchmark.py default_config_gfx1250.json \\
         --dtype fp6 --c-dtype bf16 --verify
 
-    # Problems with any K, each kernel padding K with zeros to the smallest K it runs:
+    # Small problems with any K, 200 of the small config's tunings, each fitted to the
+    # problem's edge and K tail:
     python mx_gemm_full_benchmark.py comp_tdm_scheduled_fp6_small_gfx1250.json \\
-        --dtype fp6 --c-dtype bf16 --pad-k kernel --max-instances 200 --problems my_problems.json
+        --dtype fp6 --c-dtype bf16 --shape-specialize --max-instances 200 \\
+        --problems my_problems.json
 
 A bare config file name is looked up in mx_gemm/configs/. When no config is
 given the driver uses bridge_ci_config_<arch>.json, a small sweep covering every
@@ -142,8 +146,8 @@ def main():
         default="fp16",
         choices=C_DTYPES,
         help="C type of the kernels (default fp16); the kernels of pipelines that do not "
-        "write it are left out (comp_tdm_scheduled writes every one; comp_tdm and "
-        "comp_tdm_v2 write bf16 from fp6)",
+        "write it are left out (comp_tdm_scheduled and comp_tdm_ring write every one; "
+        "comp_tdm and comp_tdm_v2 write bf16 from fp6)",
     )
     parser.add_argument(
         "--problems",
