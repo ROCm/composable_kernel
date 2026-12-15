@@ -16,12 +16,11 @@
 #include "ck_tile/core/numeric/pk_fp4.hpp"
 #include "ck_tile/core/numeric/vector_type.hpp"
 #include "ck_tile/core/utility/bit_cast.hpp"
+#include "ck_tile/core/utility/ignore.hpp"
 #include "ck_tile/core/utility/type_traits.hpp"
 #include "ck_tile/ops/gemm/warp/warp_gemm_params.hpp"
 
 namespace ck_tile::core::arch::mma {
-
-#if defined(__gfx125__)
 
 namespace scale::detail {
 
@@ -53,7 +52,17 @@ inline constexpr int32x16_t to_wmma_scale_arg(const T& vec)
 
 } // namespace scale::detail
 
+// The specializations below stay visible to the host pass and to every device pass: host code
+// reads their traits (IsSupported, WaveSize, shapes) for a gfx1250 target and must select the
+// same specialization as the gfx1250 device pass. Only the builtin call is gfx1250-specific.
+// A #if cannot appear inside a #define, so the exec() body is chosen here, once per pass.
 // clang-format off
+#if defined(__gfx125__)
+#define WMMA_GFX125_EXEC(C_VEC, INSTRUCTION, ...) return {INSTRUCTION(__VA_ARGS__)}
+#else
+#define WMMA_GFX125_EXEC(C_VEC, INSTRUCTION, ...) ignore(__VA_ARGS__); return C_VEC
+#endif
+
 #define WMMA_SCALE_IMPL(A_TYPE, B_TYPE, NUM_ACC_A, NUM_ACC_B, OP_FAMILY, INSTRUCTION, SCALE_TYPE)                                    \
     template <typename CompilerTarget>                                                                                               \
     struct amdgcn_mma<A_TYPE, B_TYPE, fp32_t, 16u, 16u, 128u, CompilerTarget, OP_FAMILY, enable_if_target_gfx1250_t<CompilerTarget>> \
@@ -72,20 +81,22 @@ inline constexpr int32x16_t to_wmma_scale_arg(const T& vec)
             static_assert(                                                                                                           \
                 scale::detail::is_legal_combination<A_TYPE, B_TYPE, P::scale_a, P::scale_b>,                                         \
                 "Unsupported ADataType/BDataType/scale_a/scale_b combination");                                                      \
-            return {INSTRUCTION(PackedDataTypeToFlag_v<A_TYPE>,                                                                      \
-                                scale::detail::to_wmma_scale_arg<A_TYPE>(aVec),                                                      \
-                                PackedDataTypeToFlag_v<B_TYPE>,                                                                      \
-                                scale::detail::to_wmma_scale_arg<B_TYPE>(bVec),                                                      \
-                                0,                                                                                                   \
-                                cVec,                                                                                                \
-                                P::op_sel_a,                                                                                         \
-                                P::scale_a,                                                                                          \
-                                scaleA,                                                                                              \
-                                P::op_sel_b,                                                                                         \
-                                P::scale_b,                                                                                          \
-                                scaleB,                                                                                              \
-                                P::reuse_a,                                                                                          \
-                                P::reuse_b)};                                                                                        \
+            WMMA_GFX125_EXEC(cVec,                                                                                                   \
+                             INSTRUCTION,                                                                                            \
+                             PackedDataTypeToFlag_v<A_TYPE>,                                                                         \
+                             scale::detail::to_wmma_scale_arg<A_TYPE>(aVec),                                                         \
+                             PackedDataTypeToFlag_v<B_TYPE>,                                                                         \
+                             scale::detail::to_wmma_scale_arg<B_TYPE>(bVec),                                                         \
+                             0,                                                                                                      \
+                             cVec,                                                                                                   \
+                             P::op_sel_a,                                                                                            \
+                             P::scale_a,                                                                                             \
+                             scaleA,                                                                                                 \
+                             P::op_sel_b,                                                                                            \
+                             P::scale_b,                                                                                             \
+                             scaleB,                                                                                                 \
+                             P::reuse_a,                                                                                             \
+                             P::reuse_b);                                                                                            \
         }                                                                                                                            \
     };
 #define WMMA_SCALE32_IMPL(A_TYPE, B_TYPE, NUM_ACC_A, NUM_ACC_B)       \
@@ -148,12 +159,14 @@ WMMA_SCALE32_IMPL(pk_fp4_t,    pk_fp4_t,    1, 1)
                                                                                                                                               \
         CK_TILE_DEVICE static CVecType exec(AVecType const& aVec, BVecType const& bVec, CVecType const& cVec)                                 \
         {                                                                                                                                     \
-            return {__builtin_amdgcn_wmma_f32_16x16x128_f8f6f4(PackedDataTypeToFlag_v<A_TYPE>,                                                \
-                                                                scale::detail::to_wmma_scale_arg<A_TYPE>(aVec),                               \
-                                                                PackedDataTypeToFlag_v<B_TYPE>,                                               \
-                                                                scale::detail::to_wmma_scale_arg<B_TYPE>(bVec),                               \
-                                                                0,                                                                            \
-                                                                cVec)};                                                                       \
+            WMMA_GFX125_EXEC(cVec,                                                                                                            \
+                             __builtin_amdgcn_wmma_f32_16x16x128_f8f6f4,                                                                      \
+                             PackedDataTypeToFlag_v<A_TYPE>,                                                                                  \
+                             scale::detail::to_wmma_scale_arg<A_TYPE>(aVec),                                                                  \
+                             PackedDataTypeToFlag_v<B_TYPE>,                                                                                  \
+                             scale::detail::to_wmma_scale_arg<B_TYPE>(bVec),                                                                  \
+                             0,                                                                                                               \
+                             cVec);                                                                                                           \
         }                                                                                                                                     \
     };
 
@@ -207,8 +220,7 @@ WMMA_SCALE16_IMPL(pk_fp4_t,    pk_fp4_t,    1, 1)
 
 #undef WMMA_SCALE16_IMPL
 #undef WMMA_SCALE_IMPL
+#undef WMMA_GFX125_EXEC
 // clang-format on
-
-#endif // __gfx125__
 
 } // namespace ck_tile::core::arch::mma
