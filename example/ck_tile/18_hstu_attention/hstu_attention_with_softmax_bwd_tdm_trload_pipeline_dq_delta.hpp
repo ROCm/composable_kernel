@@ -398,12 +398,10 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ_D
         auto seqlen_k_curr = seqlen_k_start;
 
         // X(P, Y) = X(P, 0) + X(0, Y) for the P/dP tile: the P-dependent origin X(P, 0) is
-        // loop-invariant and is computed once here, outside main_loop_func; the Y-dependent part
-        // is a compile-time offset of idx0 (row) / idx1 (col) only
-        constexpr auto pcomp_dstr      = PcompBlockTileType::get_tile_distribution();
-        const auto pcomp_x_origin      = pcomp_dstr.calculate_index(partition_index);
-        const index_t pcomp_row_origin = q_origin.at(number<0>{}) + pcomp_x_origin[number<0>{}];
-        const index_t pcomp_col_offset = pcomp_x_origin[number<1>{}];
+        // computed inside main_loop_func, right where it is used (rather than hoisted out of the
+        // loop) to shorten its live range and save VGPRs; the Y-dependent part is a compile-time
+        // offset of idx0 (row) / idx1 (col) only
+        constexpr auto pcomp_dstr = PcompBlockTileType::get_tile_distribution();
 
         auto main_loop_func = [&](auto i_buf, auto is_last_tile) {
             // === STAGE 1: Gemm0 (S = Q@K) ===
@@ -506,14 +504,15 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ_D
             // would get S=0 -> P=exp(-LSE)!=0 and pollute dQ.
             if(need_mask)
             {
-                const index_t col_origin = seqlen_k_curr + pcomp_col_offset;
-                constexpr auto p_spans   = PcompBlockTileType::get_distributed_spans();
+                const auto pcomp_x_origin = pcomp_dstr.calculate_index(partition_index);
+                const index_t row_origin  = q_origin.at(number<0>{}) + pcomp_x_origin[number<0>{}];
+                const index_t col_origin  = seqlen_k_curr + pcomp_x_origin[number<1>{}];
+                constexpr auto p_spans    = PcompBlockTileType::get_distributed_spans();
                 sweep_tile_span(p_spans[number<0>{}], [&](auto idx0) {
                     constexpr auto i_idx       = make_tuple(idx0);
                     const CompDataType lse_val = type_convert<CompDataType>(lse_tile[i_idx]);
-                    const index_t row =
-                        pcomp_row_origin +
-                        get_x_index_offset_from_distributed_index(pcomp_dstr, number<0>{}, idx0);
+                    const index_t row = row_origin + get_x_index_offset_from_distributed_index(
+                                                         pcomp_dstr, number<0>{}, idx0);
                     sweep_tile_span(p_spans[number<1>{}], [&](auto idx1) {
                         const index_t col = col_origin + get_x_index_offset_from_distributed_index(
                                                              pcomp_dstr, number<1>{}, idx1);
@@ -542,7 +541,10 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ_D
                 constexpr auto p_spans = PcompBlockTileType::get_distributed_spans();
                 // only the column (X dim 1) is needed, and only for the last tile; unused (and
                 // dropped by the compiler) otherwise. See the need_mask branch above
-                [[maybe_unused]] const index_t col_origin = seqlen_k_curr + pcomp_col_offset;
+                [[maybe_unused]] const auto pcomp_x_origin =
+                    pcomp_dstr.calculate_index(partition_index);
+                [[maybe_unused]] const index_t col_origin =
+                    seqlen_k_curr + pcomp_x_origin[number<1>{}];
                 sweep_tile_span(p_spans[number<0>{}], [&](auto idx0) {
                     constexpr auto i_idx       = make_tuple(idx0);
                     const CompDataType lse_val = type_convert<CompDataType>(lse_tile[i_idx]);
