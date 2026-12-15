@@ -185,6 +185,55 @@ get_x_indices_from_distributed_indices(StaticTileDistribution tile_distribution,
         tile_distribution, distributed_indices, get_partition_index(tile_distribution));
 }
 
+// The ps_ys_to_xs adaptor is linear: each X is an unmerge of its Hs, and every H is fed either by
+// a P (through merge) or directly by a Y (passthrough). Hence
+//     X(P, Y) = X(P, 0) + X(0, Y)
+// where X(P, 0) == tile_distribution.calculate_index(partition_index) (runtime, computed once)
+// and X(0, Y) along dimension IDimX depends only on the IDimX-th distributed index, and is a
+// compile-time constant. This function returns that constant offset as number<>.
+//
+// Typical usage (instead of calling get_x_indices_from_distributed_indices() per element):
+//     const auto x_origin = dstr.calculate_index(partition_index);
+//     sweep_tile_span(spans[number<0>{}], [&](auto idx0) {
+//         const auto row = x_origin[number<0>{}] +
+//                          get_x_index_offset_from_distributed_index(dstr, number<0>{}, idx0);
+//         ...
+template <typename StaticTileDistribution, index_t IDimX, typename DistributedIndex>
+CK_TILE_HOST_DEVICE constexpr auto
+get_x_index_offset_from_distributed_index(StaticTileDistribution, number<IDimX>, DistributedIndex)
+{
+    using DstrEncode = typename remove_cvref_t<StaticTileDistribution>::DstrEncode;
+
+    constexpr index_t rh_major = IDimX + 1; // rh_major 0 is the R dimension
+
+    constexpr index_t offset = [] {
+        constexpr auto hs_lengths = DstrEncode::hs_lengthss_[number<IDimX>{}];
+        constexpr index_t ndim_h  = hs_lengths.size();
+
+        index_t off    = 0;
+        index_t stride = 1;
+
+        // unmerge: the last H is the fastest-changing one
+        static_for<0, ndim_h, 1>{}([&](auto i) {
+            constexpr index_t rh_minor = ndim_h - 1 - i;
+
+            if constexpr(DstrEncode::detail::rhs_major_minor_to_ys_[rh_major][rh_minor] >= 0)
+            {
+                constexpr index_t span_minor =
+                    DstrEncode::detail::rhs_major_minor_to_span_minor_[rh_major][rh_minor];
+
+                off += DistributedIndex::impl_[span_minor] * stride;
+            }
+
+            stride *= hs_lengths[number<rh_minor>{}];
+        });
+
+        return off;
+    }();
+
+    return number<offset>{};
+}
+
 template <typename DataType, typename StaticTileDistribution, typename XIndicesPredicate>
 CK_TILE_HOST_DEVICE void
 set_tile_if(static_distributed_tensor<DataType, StaticTileDistribution>& out_tensor,

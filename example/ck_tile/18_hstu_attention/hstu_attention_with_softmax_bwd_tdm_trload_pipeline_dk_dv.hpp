@@ -413,6 +413,14 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
 
         auto seqlen_q_curr = seqlen_q_start;
 
+        // X(P, Y) = X(P, 0) + X(0, Y) for the P/dP tile: the P-dependent origin X(P, 0) is
+        // loop-invariant and is computed once here, outside main_loop_func; the Y-dependent part
+        // is a compile-time offset of idx0 (row) / idx1 (col) only
+        constexpr auto pcomp_dstr      = PcompBlockTileType::get_tile_distribution();
+        const auto pcomp_x_origin      = pcomp_dstr.calculate_index(partition_index);
+        const index_t pcomp_row_offset = pcomp_x_origin[number<0>{}];
+        const index_t pcomp_col_origin = i_n0 + pcomp_x_origin[number<1>{}];
+
         auto main_loop_func = [&](auto i_buf, auto is_even_warp) {
             // =======================================================================
             // Loop 1: Gemm0 (S = Q@K); prefetch Q to LDS
@@ -530,17 +538,17 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
             // P = exp(S - inf) = 0 and dS = 0 there, keeping them out of the dK/dV reduction.
             if(need_mask)
             {
-                constexpr auto p_spans = PcompBlockTileType::get_distributed_spans();
+                const index_t row_origin = seqlen_q_curr + pcomp_row_offset;
+                constexpr auto p_spans   = PcompBlockTileType::get_distributed_spans();
                 sweep_tile_span(p_spans[number<0>{}], [&](auto idx0) {
                     constexpr auto i_idx       = make_tuple(idx0);
                     const CompDataType lse_val = lse_tile[i_idx];
+                    const index_t row = row_origin + get_x_index_offset_from_distributed_index(
+                                                         pcomp_dstr, number<0>{}, idx0);
                     sweep_tile_span(p_spans[number<1>{}], [&](auto idx1) {
-                        const auto tile_idx = get_x_indices_from_distributed_indices(
-                            pcomp_tile.get_tile_distribution(),
-                            make_tuple(idx0, idx1),
-                            partition_index);
-                        const auto row    = seqlen_q_curr + tile_idx.at(number<0>{});
-                        const auto col    = i_n0 + tile_idx.at(number<1>{});
+                        const index_t col =
+                            pcomp_col_origin + get_x_index_offset_from_distributed_index(
+                                                   pcomp_dstr, number<1>{}, idx1);
                         constexpr auto ij = make_tuple(idx0, idx1);
                         if(!mask.IsTokenPairInsideMask(row, col))
                             pcomp_tile(ij) = type_convert<CompDataType>(0.0f);
