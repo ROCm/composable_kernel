@@ -129,8 +129,8 @@ using HstuAttentionBwdKernel2BlockTile_Hdim64_M0_32_N128_Sub32_K1_32 =
 using HstuAttentionBwdKernel2BlockTile_Hdim96_M0_64_N64_Sub32_K1_32 =
     ck_tile::sequence<64, 64, 32, 32, 96>;
 
-using HstuAttentionBwdKernel2BlockTile_Hdim128_M0_32_N64_Sub32_K1_32_silu =
-    ck_tile::sequence<32, 64, 32, 32, 128>;
+using HstuAttentionBwdKernel2BlockTile_Hdim128_M0_32_N128_Sub32_K1_32_silu =
+    ck_tile::sequence<32, 128, 32, 32, 128>;
 using HstuAttentionBwdKernel2BlockTile_Hdim128_M0_32_N64_Sub32_K1_32_softmax =
     ck_tile::sequence<32, 64, 32, 32, 128>;
 
@@ -180,7 +180,7 @@ static constexpr auto GetHstuAttentionBwdKernel2TileSetting()
         else
         {
             return ck_tile::HstuAttentionBwdTileSettingClassForKernel2<
-                HstuAttentionBwdKernel2BlockTile_Hdim128_M0_32_N64_Sub32_K1_32_silu,
+                HstuAttentionBwdKernel2BlockTile_Hdim128_M0_32_N128_Sub32_K1_32_silu,
                 HstuAttentionBwdKernel2Gemm0Gemm2Warps,
                 WarpTile_16x16x32,
                 HstuAttentionBwdKernel2Gemm1Warps,
