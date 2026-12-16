@@ -241,7 +241,7 @@ __global__ void test_buffer_resource_3rd_dword_kernel(uint32_t* out)
 // default of 0x00020000).
 int64_t expected_buffer_resource_3rd_dword(amdgcn_target_id id)
 {
-    if(id == amdgcn_target_id::GFX1250)
+    if(id == amdgcn_target_id::GFX1250 || id == amdgcn_target_id::GFX1251)
         return 0;
     for(auto t : {amdgcn_target_id::GFX1100,
                   amdgcn_target_id::GFX1101,
@@ -251,6 +251,8 @@ int64_t expected_buffer_resource_3rd_dword(amdgcn_target_id id)
                   amdgcn_target_id::GFX1151,
                   amdgcn_target_id::GFX1152,
                   amdgcn_target_id::GFX1153,
+                  amdgcn_target_id::GFX1170,
+                  amdgcn_target_id::GFX1171,
                   amdgcn_target_id::GFX1200,
                   amdgcn_target_id::GFX1201})
         if(id == t)
@@ -258,6 +260,7 @@ int64_t expected_buffer_resource_3rd_dword(amdgcn_target_id id)
     for(auto t : {amdgcn_target_id::GFX1030,
                   amdgcn_target_id::GFX1031,
                   amdgcn_target_id::GFX1032,
+                  amdgcn_target_id::GFX1033,
                   amdgcn_target_id::GFX1034,
                   amdgcn_target_id::GFX1035,
                   amdgcn_target_id::GFX1036})
