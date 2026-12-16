@@ -529,7 +529,8 @@ struct MxGemmKernel
     using has_scale_packs_k_align = decltype(T::kScalePacksKAlign);
     // Scale packs per row of the A-scale layout, for the per-M-tile pointer shift: GetScalePacksK,
     // rounded up to whole K tiles when the pipeline's scale layout holds them
-    // (GemmPipeline::kScalePacksKAlign > 1, e.g. comp_tdm_v3 with kReadAheadAnyK).
+    // (GemmPipeline::kScalePacksKAlign > 1: comp_tdm_v3 with the swizzled layout, that is with
+    // kMxScaleLds or kMxScaleWide active).
     CK_TILE_HOST_DEVICE static constexpr index_t GetScalePacksKRowStride(index_t K)
     {
         if constexpr(is_detected<has_scale_packs_k_align, MxGemmPipeline>{})

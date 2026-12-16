@@ -46,6 +46,9 @@ if(GPU_TARGETS MATCHES "gfx125")
     add_gtest_executable(test_ck_tile_mx_gemm_tdm_v3 test_mx_gemm_tdm_v3.cpp)
     # comp_tdm_v3 with the read-ahead K loop and the scales in LDS (swizzled scale layout).
     add_gtest_executable(test_ck_tile_mx_gemm_tdm_v3_readahead test_mx_gemm_tdm_v3_readahead.cpp)
+    # Its deep-K and full K-tail cases (REGRESSION_TESTS: over a minute on the emulator).
+    add_gtest_executable(test_ck_tile_mx_gemm_tdm_v3_readahead_large_cases
+                         test_mx_gemm_tdm_v3_readahead_large_cases.cpp)
     # TDM exists only on gfx125. add_gtest_executable drops a source whose name carries a type
     # missing from DTYPES ("_bf16" for the bf16c test), or carries "mx_" (or "wmma") while
     # SUPPORTED_GPU_TARGETS, the requested targets the compiler supports, has no gfx95/gfx125
@@ -55,7 +58,8 @@ if(GPU_TARGETS MATCHES "gfx125")
     foreach(test_target test_ck_tile_mx_gemm_pipeline_tdm_wmma_smoke test_ck_tile_mx_gemm_tdm_bf16c
                         test_ck_tile_mx_gemm_tdm_gates test_ck_tile_mx_gemm_tdm_fp6
                         test_ck_tile_mx_gemm_tdm_fp6_kloop_shapes test_ck_tile_mx_gemm_tdm_k_tail
-                        test_ck_tile_mx_gemm_tdm_v3 test_ck_tile_mx_gemm_tdm_v3_readahead)
+                        test_ck_tile_mx_gemm_tdm_v3 test_ck_tile_mx_gemm_tdm_v3_readahead
+                        test_ck_tile_mx_gemm_tdm_v3_readahead_large_cases)
         if(TARGET ${test_target})
             target_compile_options(${test_target} PRIVATE ${TEST_MX_GEMM_COMPILE_OPTIONS})
             ck_tile_restrict_archs(${test_target} "^gfx125")
