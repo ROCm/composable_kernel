@@ -332,24 +332,25 @@ struct DeviceGroupedConvFwdMultipleABD_WaveletModel_Xdl_CShuffle_V3
     using DeviceOp = DeviceGroupedConvFwdMultipleABD_WaveletModel_Xdl_CShuffle_V3;
     GET_MXDL_PER_WAVE_IMPL
     // Force usage of 16x16 instruction for WMMA
-    // Note: transformation from 32x32 tile to 16x16 has been disabled because it was buggy
-    static constexpr bool Wave32Force16MNPerXDL = false;
+    static constexpr bool Wave32Force16MNPerXDL =
+        is_NSpatialGC_GKSpatial_NSpatialGK<ALayout, BLayout, ELayout>() &&
+        sizeof(AComputeDataType) == 2 && sizeof(BComputeDataType) == 2 &&
+        is_same_v<CDEElementwiseOperation, tensor_operation::element_wise::PassThrough> &&
+        (ConvForwardSpecialization == ConvolutionForwardSpecialization::Filter1x1Stride1Pad0 ||
+         ConvForwardSpecialization == ConvolutionForwardSpecialization::Default);
     static constexpr index_t Wave32MaxMNPerXDL =
         Wave32Force16MNPerXDL ? 16 : math::max(MPerXDL, NPerXDL);
 
     // BlockSize = TileMathThreadGroupSize for MFMA wave assignment (used by GET_NXDL_PER_WAVE_IMPL)
     static constexpr index_t BlockSize = TileMathThreadGroupSize;
 
-    static constexpr auto MXdlPerWave64 = GetMXdlPerWave<true>();
-    static constexpr auto MXdlPerWave32 =
-        GetMXdlPerWave<false,
-                       Wave32MaxMNPerXDL,
-                       Wave32MaxMNPerXDL,
-                       NXdlPerWave*(NPerXDL / Wave32MaxMNPerXDL)>();
-
     GET_NXDL_PER_WAVE_IMPL
     static constexpr auto NXdlPerWave64 = GetNXdlPerWave<true>();
-    static constexpr auto NXdlPerWave32 = GetNXdlPerWave<false>();
+    static constexpr auto NXdlPerWave32 =
+        GetNXdlPerWave<false,
+                       Wave32MaxMNPerXDL,
+                       Wave32MaxMNPerXDL,
+                       MXdlPerWave*(MPerXDL / Wave32MaxMNPerXDL)>();
 
     static_assert(NumGroupsToMerge >= 1);
 
@@ -572,7 +573,7 @@ struct DeviceGroupedConvFwdMultipleABD_WaveletModel_Xdl_CShuffle_V3
     static constexpr index_t NumGemmKPrefetchStage = 1;
 
     // Use appropriate gridwise gemm
-    template <index_t NXdlPerWave_>
+    template <index_t NXdlPerWave_, index_t MPerXDL_, index_t NPerXDL_>
     using GridwiseGemmBase = GridwiseGemm_xdl_waveletmodel_cshuffle_conv_v3<
         tensor_layout::gemm::RowMajor,
         tensor_layout::gemm::ColumnMajor,
@@ -593,9 +594,9 @@ struct DeviceGroupedConvFwdMultipleABD_WaveletModel_Xdl_CShuffle_V3
         KPerBlock,
         K1,
         K1,
-        MPerXDL,
-        NPerXDL,
-        MXdlPerWave,
+        MPerXDL_,
+        NPerXDL_,
+        MXdlPerWave*(MPerXDL / MPerXDL_),
         NXdlPerWave_,
         ABlockTransferThreadClusterLengths_AK0_M_AK1,
         ABlockTransferThreadClusterArrangeOrder,
@@ -613,7 +614,7 @@ struct DeviceGroupedConvFwdMultipleABD_WaveletModel_Xdl_CShuffle_V3
         BBlockTransferDstScalarPerVector_BK1,
         false,
         BBlockLdsExtraN,
-        CShuffleMXdlPerWavePerShuffle,
+        CShuffleMXdlPerWavePerShuffle*(MPerXDL / MPerXDL_),
         CShuffleNXdlPerWavePerShuffle,
         CDEBlockTransferClusterLengths_MBlock_MPerBlock_NBlock_NPerBlock,
         CDEBlockTransferScalarPerVector_NPerBlock,
@@ -625,8 +626,8 @@ struct DeviceGroupedConvFwdMultipleABD_WaveletModel_Xdl_CShuffle_V3
         UseNamedBarrier,
         false, // UseLdsTranspose
         MergeLoadWaves>;
-    using GridwiseGemm64 = GridwiseGemmBase<math::max(NXdlPerWave64, 1)>;
-    using GridwiseGemm32 = GridwiseGemmBase<NXdlPerWave32>;
+    using GridwiseGemm64 = GridwiseGemmBase<math::max(NXdlPerWave64, 1), MPerXDL, NPerXDL>;
+    using GridwiseGemm32 = GridwiseGemmBase<NXdlPerWave32, Wave32MaxMNPerXDL, Wave32MaxMNPerXDL>;
 
     using CGridDesc_MBlock_MPerBlock_NBlock_NPerBlock =
         decltype(GridwiseGemm64::MakeCGridDescriptor_MBlock_MPerBlock_NBlock_NPerBlock(
@@ -1282,14 +1283,14 @@ struct DeviceGroupedConvFwdMultipleABD_WaveletModel_Xdl_CShuffle_V3
         {
             if(get_warp_size() == 64)
             {
-                if constexpr(MXdlPerWave64 > 0)
+                if constexpr(NXdlPerWave64 > 0)
                 {
                     return RunImp<GridwiseGemm64>(arg, stream_config);
                 }
             }
             else
             {
-                if constexpr(MXdlPerWave32 > 0)
+                if constexpr(NXdlPerWave32 > 0)
                 {
                     return RunImp<GridwiseGemm32>(arg, stream_config);
                 }

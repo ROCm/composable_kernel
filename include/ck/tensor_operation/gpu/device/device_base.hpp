@@ -84,17 +84,20 @@ static constexpr auto GetXdlPerWave2()
     }
 }
 
-#define GET_NXDL_PER_WAVE_IMPL             \
-    template <bool IsWave64>               \
-    static constexpr auto GetNXdlPerWave() \
-    {                                      \
-        return GetXdlPerWave2<BlockSize,   \
-                              MPerBlock,   \
-                              NPerBlock,   \
-                              MPerXDL,     \
-                              NPerXDL,     \
-                              MXdlPerWave, \
-                              IsWave64>(); \
+#define GET_NXDL_PER_WAVE_IMPL                          \
+    template <bool IsWave64,                            \
+              index_t MPerXDLAligned     = MPerXDL,     \
+              index_t NPerXDLAligned     = NPerXDL,     \
+              index_t MXdlPerWaveAligned = MXdlPerWave> \
+    static constexpr auto GetNXdlPerWave()              \
+    {                                                   \
+        return GetXdlPerWave2<BlockSize,                \
+                              MPerBlock,                \
+                              NPerBlock,                \
+                              MPerXDLAligned,           \
+                              NPerXDLAligned,           \
+                              MXdlPerWaveAligned,       \
+                              IsWave64>();              \
     }
 
 #define GET_MXDL_PER_WAVE_IMPL                          \
