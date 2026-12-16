@@ -179,6 +179,24 @@ TYPED_TEST(TestGroupedConvndBwdData2d, Test2D)
         {2, 1, 2, 256, 96, {3, 3}, {16, 16}, {1, 1}, {1, 1}, {1, 1}, {1, 1}});
     this->conv_params.push_back(
         {2, 1, 2, 256, 48, {3, 3}, {16, 16}, {1, 1}, {1, 1}, {1, 1}, {1, 1}});
+
+    // Shapes for the direct load / TDM gather wavelet instances (the output channels K are a
+    // multiple of KPerBlock, 64 or 128): dilation, stride and asymmetric padding, groups, several K
+    // tiles, M smaller than a tile, non square filters
+    this->conv_params.push_back(
+        {2, 1, 2, 128, 128, {3, 3}, {16, 16}, {1, 1}, {2, 2}, {2, 2}, {2, 2}});
+    this->conv_params.push_back(
+        {2, 1, 2, 128, 192, {3, 3}, {15, 17}, {2, 2}, {1, 1}, {1, 1}, {0, 1}});
+    this->conv_params.push_back(
+        {2, 3, 2, 128, 128, {3, 3}, {12, 12}, {1, 1}, {1, 1}, {1, 1}, {1, 1}});
+    this->conv_params.push_back(
+        {2, 1, 2, 256, 64, {3, 3}, {10, 10}, {1, 1}, {1, 1}, {1, 1}, {1, 1}});
+    this->conv_params.push_back(
+        {2, 1, 1, 128, 128, {3, 3}, {9, 9}, {1, 1}, {1, 1}, {1, 1}, {1, 1}});
+    this->conv_params.push_back(
+        {2, 1, 2, 128, 128, {5, 5}, {20, 20}, {2, 2}, {1, 1}, {2, 2}, {2, 2}});
+    this->conv_params.push_back(
+        {2, 1, 2, 128, 128, {1, 3}, {16, 16}, {1, 2}, {1, 1}, {0, 1}, {0, 1}});
     this->template Run<2>();
 }
 

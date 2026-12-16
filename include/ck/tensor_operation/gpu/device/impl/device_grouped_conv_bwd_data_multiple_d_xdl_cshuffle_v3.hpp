@@ -546,7 +546,10 @@ template <index_t NDimSpatial,
           bool LargeTensors                           = false,
           index_t LoadBlockSize                       = 0,
           bool UseTdmB                                = false,
-          bool UseNamedBarrier                        = false>
+          bool UseNamedBarrier                        = false,
+          bool UseTdmA        = false, // A (output gradient) loaded with TDM gather
+          bool MergeLoadWaves = false> // no wave specialization: the first LoadBlockSize threads of
+                                       // the BlockSize threads also issue the loads
 struct DeviceGroupedConvBwdDataMultipleD_Xdl_CShuffleV3
     : public DeviceGroupedConvBwdDataMultipleD<NDimSpatial,
                                                ALayout,    // output image
@@ -579,6 +582,12 @@ struct DeviceGroupedConvBwdDataMultipleD_Xdl_CShuffleV3
 
     static constexpr bool WaveletEnabled  = (LoadBlockSize > 0);
     static constexpr bool UseLdsTranspose = WaveletEnabled && DirectLoad;
+
+    static_assert(!UseTdmA || (WaveletEnabled && DirectLoad && UseTdmB),
+                  "TDM for matrix A needs the wavelet direct load pipeline with TDM for B");
+    static_assert(
+        !MergeLoadWaves || (WaveletEnabled && DirectLoad),
+        "Merging the load and the math waves is part of the wavelet direct load pipeline");
 
     // MaxGroupedGemmGroupsNum  is used to specify number of gemm args in compile time. With this
     // implementation we can avoid copy data to workspace before kernel launch since number of
@@ -681,11 +690,36 @@ struct DeviceGroupedConvBwdDataMultipleD_Xdl_CShuffleV3
                                       false,                         /*CTranspose*/
                                       WaveletEnabled && DirectLoad>; // MergeOutPadding
 
+    template <typename Desc_K0_M_K1>
+    static auto transform_k0_m_k1_to_m_k(const Desc_K0_M_K1& desc_k0_m_k1)
+    {
+        const auto grid_desc_m_k = transform_tensor_descriptor(
+            desc_k0_m_k1,
+            make_tuple(make_pass_through_transform(desc_k0_m_k1.GetLength(I1)),
+                       make_merge_transform(
+                           make_tuple(desc_k0_m_k1.GetLength(I0), desc_k0_m_k1.GetLength(I2)))),
+            make_tuple(Sequence<1>{}, Sequence<0, 2>{}),
+            make_tuple(Sequence<0>{}, Sequence<1>{}));
+
+        return grid_desc_m_k;
+    }
+
+    // A descriptor of the GEMM: [AK0, M, AK1], or with TDM for A the 2D [M, K] (the vector width is
+    // handled by the instruction, as for B)
+    static auto MakeAGridDescriptor(const ConvToGemmBwdDataTransform& conv_to_gemm_transform)
+    {
+        const auto a_grid_desc_ak0_m_ak1 = conv_to_gemm_transform.MakeADescriptor_AK0_M_AK1();
+        if constexpr(UseTdmA)
+            return transform_k0_m_k1_to_m_k(a_grid_desc_ak0_m_ak1);
+        else
+            return a_grid_desc_ak0_m_ak1;
+    }
+
     // Dummy function just used to create an alias to Grid Descriptors
     static auto
     GetDummyABDsEGridDescriptor(const ConvToGemmBwdDataTransform& conv_to_gemm_transform)
     {
-        const auto a_grid_desc_ak0_m_ak1 = conv_to_gemm_transform.MakeADescriptor_AK0_M_AK1();
+        const auto a_grid_desc_ak0_m_ak1 = MakeAGridDescriptor(conv_to_gemm_transform);
 
         const auto b_grid_desc_bk0_n_bk1 = [&]() {
             if constexpr(!UseTdmB)
@@ -818,10 +852,11 @@ struct DeviceGroupedConvBwdDataMultipleD_Xdl_CShuffleV3
         AComputeType,
         BComputeType,
         DirectLoad,
-        false, // UseTdmA
+        UseTdmA,
         UseTdmB,
         UseNamedBarrier,
-        UseLdsTranspose>;
+        UseLdsTranspose,
+        MergeLoadWaves>;
 
     template <index_t MNRepeat_, index_t MPerXdl_, index_t NPerXdl_>
     using GridwiseGemmBase = std::conditional_t<WaveletEnabled,
@@ -837,20 +872,6 @@ struct DeviceGroupedConvBwdDataMultipleD_Xdl_CShuffleV3
     // Default GridwiseGemm alias for use in non-wave-size-dependent code paths
     using GridwiseGemm = GridwiseGemm64;
 
-    template <typename Desc_K0_M_K1>
-    static auto transform_k0_m_k1_to_m_k(const Desc_K0_M_K1& desc_k0_m_k1)
-    {
-        const auto grid_desc_m_k = transform_tensor_descriptor(
-            desc_k0_m_k1,
-            make_tuple(make_pass_through_transform(desc_k0_m_k1.GetLength(I1)),
-                       make_merge_transform(
-                           make_tuple(desc_k0_m_k1.GetLength(I0), desc_k0_m_k1.GetLength(I2)))),
-            make_tuple(Sequence<1>{}, Sequence<0, 2>{}),
-            make_tuple(Sequence<0>{}, Sequence<1>{}));
-
-        return grid_desc_m_k;
-    }
-
     // Note: the dummy function is used just to create the alias
     constexpr static ConvToGemmBwdDataTransform dummy_conv_to_gemm_transform;
     using ABDsEGridDesc = decltype(GetDummyABDsEGridDescriptor(dummy_conv_to_gemm_transform));
@@ -859,7 +880,34 @@ struct DeviceGroupedConvBwdDataMultipleD_Xdl_CShuffleV3
     using BGridDesc_BK0_N_BK1                  = remove_cvref_t<tuple_element_t<1, ABDsEGridDesc>>;
     using EGridDesc_MPerBlock_NBlock_NPerBlock = remove_cvref_t<tuple_element_t<2, ABDsEGridDesc>>;
 
-    using AGridDesc_M_K = decltype(transform_k0_m_k1_to_m_k(AGridDesc_AK0_M_AK1{}));
+    static auto MakeAGridDesc_M_K(const AGridDesc_AK0_M_AK1& desc)
+    {
+        if constexpr(UseTdmA)
+            return desc;
+        else
+            return transform_k0_m_k1_to_m_k(desc);
+    }
+
+    using AGridDesc_M_K = decltype(MakeAGridDesc_M_K(AGridDesc_AK0_M_AK1{}));
+
+    // GEMM M and K of a descriptor of A (the descriptor is [AK0, M, AK1] or, with TDM for A, [M,
+    // K])
+    template <typename Desc>
+    static index_t GetAGemmM(const Desc& desc)
+    {
+        if constexpr(UseTdmA)
+            return desc.GetLength(I0);
+        else
+            return desc.GetLength(I1);
+    }
+    template <typename Desc>
+    static index_t GetAGemmK(const Desc& desc)
+    {
+        if constexpr(UseTdmA)
+            return desc.GetLength(I1);
+        else
+            return desc.GetLength(I0) * desc.GetLength(I2);
+    }
 
     static auto MakeBGridDesc_N_K(const BGridDesc_BK0_N_BK1& desc)
     {
@@ -1054,9 +1102,8 @@ struct DeviceGroupedConvBwdDataMultipleD_Xdl_CShuffleV3
 
                         conv_N_per_block_ = conv_to_gemm_transform_.N_;
 
-                        const auto a_grid_desc_ak0_m_ak1 = [&]() {
-                            return conv_to_gemm_transform_.MakeADescriptor_AK0_M_AK1();
-                        }();
+                        const auto a_grid_desc_ak0_m_ak1 =
+                            MakeAGridDescriptor(conv_to_gemm_transform_);
 
                         const auto b_grid_desc_bk0_n_bk1 = [&]() {
                             if constexpr(!UseTdmB)
@@ -1066,8 +1113,7 @@ struct DeviceGroupedConvBwdDataMultipleD_Xdl_CShuffleV3
                         }();
 
                         // desc for problem definition
-                        const auto a_grid_desc_m_k =
-                            transform_k0_m_k1_to_m_k(a_grid_desc_ak0_m_ak1);
+                        const auto a_grid_desc_m_k = MakeAGridDesc_M_K(a_grid_desc_ak0_m_ak1);
                         const auto b_grid_desc_n_k = [&]() {
                             if constexpr(!UseTdmB)
                                 return transform_k0_m_k1_to_m_k(b_grid_desc_bk0_n_bk1);
@@ -1326,17 +1372,18 @@ struct DeviceGroupedConvBwdDataMultipleD_Xdl_CShuffleV3
                                                                     tail,
                                                                     ElementOp>();
 
-                    return launch_and_time_kernel_with_preprocess(stream_config,
-                                                                  clear_workspace,
-                                                                  kernel,
-                                                                  dim3(gdx, gdy, gdz),
-                                                                  dim3(BlockSize + LoadBlockSize),
-                                                                  0,
-                                                                  gemm_arg,
-                                                                  gemm_kernel_args,
-                                                                  gemms_count_for_set,
-                                                                  arg.compute_ptr_offset_of_batch_,
-                                                                  1);
+                    return launch_and_time_kernel_with_preprocess(
+                        stream_config,
+                        clear_workspace,
+                        kernel,
+                        dim3(gdx, gdy, gdz),
+                        dim3(MergeLoadWaves ? BlockSize : BlockSize + LoadBlockSize),
+                        0,
+                        gemm_arg,
+                        gemm_kernel_args,
+                        gemms_count_for_set,
+                        arg.compute_ptr_offset_of_batch_,
+                        1);
                 };
                 if(has_loop_in_all_gemm)
                 {
@@ -1529,7 +1576,7 @@ struct DeviceGroupedConvBwdDataMultipleD_Xdl_CShuffleV3
             }
         }
 
-        if constexpr(UseNamedBarrier || UseTdmB)
+        if constexpr(UseNamedBarrier || UseTdmB || UseTdmA)
         {
             if(!is_gfx125_supported())
             {
@@ -1735,14 +1782,32 @@ struct DeviceGroupedConvBwdDataMultipleD_Xdl_CShuffleV3
             return false;
         }
 
+        // TDM gather of A (output gradient): every gathered row is KPerBlock contiguous channels of
+        // one output pixel (the row index is derived from the element offset), so the channels must
+        // be contiguous and a K tile must stay inside the channels of one filter tap (GemmK =
+        // (ydot, xdot, k), k fastest).
+        if constexpr(UseTdmA)
+        {
+            if(!(arg.a_g_n_k_wos_lengths_[2] % KPerBlock == 0 && arg.a_g_n_k_wos_strides_[2] == 1))
+            {
+                if(ck::EnvIsEnabled(CK_ENV(CK_LOGGING)))
+                {
+                    std::cout
+                        << "[TDM A] the output channels must be contiguous with K % KPerBlock == 0"
+                        << " In " << __FILE__ << ":" << __LINE__ << ", in function: " << __func__
+                        << std::endl;
+                }
+                return false;
+            }
+        }
+
         // Check gridwise gemm validity
         for(std::size_t i = 0; i < arg.a_grid_desc_ak0_m_ak1_container_.size(); i++)
         {
-            const index_t GemmM = arg.a_grid_desc_ak0_m_ak1_container_[i].GetLength(I1);
+            const index_t GemmM = GetAGemmM(arg.a_grid_desc_ak0_m_ak1_container_[i]);
             const index_t GemmN = !UseTdmB ? arg.b_grid_desc_bk0_n_bk1_container_[i].GetLength(I1)
                                            : arg.b_grid_desc_bk0_n_bk1_container_[i].GetLength(I0);
-            const index_t GemmK = arg.a_grid_desc_ak0_m_ak1_container_[i].GetLength(I0) *
-                                  arg.a_grid_desc_ak0_m_ak1_container_[i].GetLength(I2);
+            const index_t GemmK = GetAGemmK(arg.a_grid_desc_ak0_m_ak1_container_[i]);
             // Create gemm arguments with dummy values to check for validity
             typename GridwiseGemm::Argument gemm_arg{nullptr, // p_as_grid
                                                      nullptr, // p_bs_grid
@@ -2263,6 +2328,8 @@ struct DeviceGroupedConvBwdDataMultipleD_Xdl_CShuffleV3
             << (get_warp_size() != 64 ? "_WmmaPorted" : "")
             << (DirectLoad ? "_DirectLoad" : "")
             << (UseTdmB ? "_Tdm" : "")
+            << (UseTdmA ? "_Tdm_Gather" : "")
+            << (MergeLoadWaves ? "_MergedWaves" : "")
             << (UseNamedBarrier ? "_PingPong" : "")
             << (LargeTensors ? "_Large_Tensor" : "")
             << "<"
@@ -2365,7 +2432,9 @@ template <index_t NDimSpatial,
           typename AComputeType                       = ADataType,
           typename BComputeType                       = AComputeType,
           bool UseTdmB                                = false,
-          bool UseNamedBarrier                        = false>
+          bool UseNamedBarrier                        = false,
+          bool UseTdmA                                = false,
+          bool MergeLoadWaves                         = false>
 using DeviceGroupedConvBwdDataMultipleD_Wavelet_Xdl_CShuffleV3 =
 DeviceGroupedConvBwdDataMultipleD_Xdl_CShuffleV3<
         NDimSpatial,
@@ -2421,7 +2490,9 @@ DeviceGroupedConvBwdDataMultipleD_Xdl_CShuffleV3<
         false, // LargeTensors
         LoadBlockSize,
         UseTdmB,
-        UseNamedBarrier>;
+        UseNamedBarrier,
+        UseTdmA,
+        MergeLoadWaves>;
 
 } // namespace device
 } // namespace tensor_operation

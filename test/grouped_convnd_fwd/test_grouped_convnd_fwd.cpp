@@ -11,7 +11,7 @@
 #include "ck/host_utility/device_prop.hpp"
 #include "profiler/profile_grouped_conv_fwd_impl.hpp"
 
-static ck::index_t param_mask     = 0xffff;
+static ck::index_t param_mask     = 0xffffff;
 static ck::index_t instance_index = -1;
 using I8                          = int8_t;
 using F8                          = ck::f8_t;
@@ -187,6 +187,24 @@ TYPED_TEST(TestGroupedConvndFwd2d, Test2D)
         {2, 96, 1, 1, 1, {1, 1}, {120, 160}, {1, 1}, {1, 1}, {1, 1}, {1, 1}});
     this->conv_params.push_back(
         {2, 96, 1, 1, 1, {3, 3}, {120, 160}, {1, 1}, {1, 1}, {1, 1}, {1, 1}});
+
+    // Shapes for the direct load / TDM gather wavelet instances (the input channels are a multiple
+    // of KPerBlock, 64 or 128): dilation, stride and asymmetric padding, groups, several K tiles, M
+    // smaller than a tile, non square filters
+    this->conv_params.push_back(
+        {2, 1, 2, 128, 128, {3, 3}, {16, 16}, {1, 1}, {2, 2}, {2, 2}, {2, 2}});
+    this->conv_params.push_back(
+        {2, 1, 2, 192, 128, {3, 3}, {15, 17}, {2, 2}, {1, 1}, {1, 1}, {0, 1}});
+    this->conv_params.push_back(
+        {2, 3, 2, 128, 128, {3, 3}, {12, 12}, {1, 1}, {1, 1}, {1, 1}, {1, 1}});
+    this->conv_params.push_back(
+        {2, 1, 2, 64, 384, {3, 3}, {10, 10}, {1, 1}, {1, 1}, {1, 1}, {1, 1}});
+    this->conv_params.push_back(
+        {2, 1, 1, 128, 128, {3, 3}, {9, 9}, {1, 1}, {1, 1}, {1, 1}, {1, 1}});
+    this->conv_params.push_back(
+        {2, 1, 2, 128, 256, {1, 3}, {20, 20}, {1, 1}, {1, 1}, {0, 1}, {0, 1}});
+    this->conv_params.push_back(
+        {2, 1, 2, 128, 128, {5, 5}, {14, 14}, {1, 1}, {1, 1}, {2, 2}, {2, 2}});
     this->template Run<2>();
 }
 

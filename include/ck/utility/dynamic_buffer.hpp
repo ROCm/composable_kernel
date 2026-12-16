@@ -348,6 +348,33 @@ struct DynamicBuffer
         amd_tensor_load_to_lds<coherence>(tdm_desc);
     }
 
+    // TDM gather: loads 8 rows (32-bit row indices) of a 2D tensor into LDS, see
+    // MakeTDMGatherDescriptorPack.
+    template <typename DstBuffer, typename TDMConfig>
+    __device__ void TdmGatherCopyToLds(DstBuffer& dst_buf,
+                                       IndexType src_offset,
+                                       IndexType dst_offset,
+                                       uint32_t tensor_dim0,
+                                       uint32_t tensor_dim1,
+                                       uint64_t row_pitch,
+                                       uint16_t tile_dim0,
+                                       const uint32_t (&row_idx)[8],
+                                       const TDMConfig& tdm_config) const
+    {
+        auto tdm_desc =
+            detail::MakeTDMGatherDescriptorPack<remove_cvref_t<typename DstBuffer::type>>(
+                p_data_ + src_offset,
+                dst_buf.p_data_ + dst_offset,
+                tensor_dim0,
+                tensor_dim1,
+                row_pitch,
+                tile_dim0,
+                row_idx,
+                tdm_config);
+
+        amd_tensor_load_to_lds<coherence>(tdm_desc);
+    }
+
     template <typename X,
               typename enable_if<is_same<typename scalar_type<remove_cvref_t<X>>::type,
                                          typename scalar_type<remove_cvref_t<T>>::type>::value ||
