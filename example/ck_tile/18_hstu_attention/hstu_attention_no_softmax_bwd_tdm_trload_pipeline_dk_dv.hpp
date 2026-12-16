@@ -397,11 +397,16 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
         auto main_loop_func = [&](auto i_buf, auto is_even_warp) {
             bool need_mask;
 
-            // dsilu(S) with the mask / dropout decision folded in, computed together with P in
-            // mask_and_calc_func(). pcomp_tile holds P (not S) after that, so dS = dP * scale_p *
-            // dsilu_tile must not re-derive anything from pcomp_tile.
-            PcompBlockTileType dsilu_tile;
-
+            // mask_and_calc_func() runs after both Gemm0 and Gemm2, so pcomp_tile holds S and
+            // dscomp_tile holds dP on entry. P and dS = dP * dsilu(S) are computed in a single
+            // sweep and written back in place (pcomp_tile <- P, dscomp_tile <- dS), so dsilu(S)
+            // is never materialized as a separate tile (saves a full fp32 [kM0, kN0] tile of
+            // VGPRs). Corrections folded in:
+            //  - masked-out pairs: P is 0 and dS must be forced to 0 as well (dsilu(0) = 0.5 != 0;
+            //    reference: locals_dS = 0 for masked-out)
+            //  - padded tail Q rows (row >= seqlen_q_end): Kernel 2 reduces over Q, so these rows
+            //    must contribute nothing; BOTH P (-> dV) and dS (-> dK) are 0 there
+            //  - dropout: kept -> *rp_undrop on BOTH P and dS; dropped -> 0
             auto mask_and_calc_func = [&]() {
                 need_mask =
                     !mask.IsFullTileInsideMask(seqlen_q_curr, i_n0, number<kN0>{}, number<kM0>{});
@@ -448,26 +453,26 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
                         sweep_tile_span(spans[number<1>{}], [&](auto idx1) {
                             constexpr auto ij      = make_tuple(idx0, idx1);
                             const CompDataType s   = pcomp_tile[ij];
+                            const CompDataType dp  = dscomp_tile[ij];
                             const CompDataType sig = f_sigmoid(s);
                             CompDataType p         = f_silu(s, sig);
-                            CompDataType dsilu     = f_dsilu(s, sig);
+                            CompDataType ds        = dp * f_dsilu(s, sig);
 
-                            // Dropout propagates through the chain rule: kept -> *rp_undrop on
-                            // BOTH P (-> dV) and dS (-> dK); dropped -> 0. drop_mask > 0 means
-                            // kept. The *rp_undrop of dS is applied after Gemm2.
+                            // drop_mask > 0 means kept
                             if(combined_mask[ij] > 0)
                             {
-                                p = p * dropout.rp_undrop;
+                                p  = p * dropout.rp_undrop;
+                                ds = ds * dropout.rp_undrop;
                             }
                             else
                             {
-                                p     = type_convert<CompDataType>(0.0f);
-                                dsilu = type_convert<CompDataType>(0.0f);
+                                p  = type_convert<CompDataType>(0.0f);
+                                ds = type_convert<CompDataType>(0.0f);
                             }
                             // P stored back into pcomp_tile for dV (Gemm1)
                             pcomp_tile(ij) = p;
-                            // dsilu(S) (0 if dropped / masked out) kept for dS (Gemm3)
-                            dsilu_tile(ij) = dsilu;
+                            // dS stored into dscomp_tile for dK (Gemm3)
+                            dscomp_tile(ij) = ds;
                         });
                     });
                 }
@@ -479,13 +484,13 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
                         sweep_tile_span(spans[number<1>{}], [&](auto idx1) {
                             constexpr auto ij      = make_tuple(idx0, idx1);
                             const CompDataType s   = pcomp_tile[ij];
+                            const CompDataType dp  = dscomp_tile[ij];
                             const CompDataType sig = f_sigmoid(s);
-                            CompDataType p         = f_silu(s, sig);
 
                             // P stored back into pcomp_tile for dV (Gemm1)
-                            pcomp_tile(ij) = p;
-                            // dsilu(S) * mask kept for dS (Gemm3); the mask is 0 or 1
-                            dsilu_tile(ij) = f_dsilu(s, sig);
+                            pcomp_tile(ij) = f_silu(s, sig);
+                            // dS stored into dscomp_tile for dK (Gemm3)
+                            dscomp_tile(ij) = dp * f_dsilu(s, sig);
                         });
                     });
 
@@ -505,8 +510,8 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
                                 constexpr auto ij = make_tuple(idx0, idx1);
                                 if(!mask.IsTokenPairInsideMask(row, col))
                                 {
-                                    pcomp_tile(ij) = type_convert<CompDataType>(0.0f);
-                                    dsilu_tile(ij) = type_convert<CompDataType>(0.0f);
+                                    pcomp_tile(ij)  = type_convert<CompDataType>(0.0f);
+                                    dscomp_tile(ij) = type_convert<CompDataType>(0.0f);
                                 }
                             });
                         });
@@ -597,6 +602,11 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
                 }
             });
 
+            // Keep the scale / SiLU / mask VALU work from being hoisted into the tail of the
+            // second Gemm (gemm_2 for even warps, gemm_0 for odd warps). Interleaving it there
+            // raised the VGPR peak and caused a V-tile fragment to spill to scratch.
+            __builtin_amdgcn_sched_barrier(0);
+
             if constexpr(kHasBias)
             {
                 const auto bias_tile = load_tile(bias_dram_window);
@@ -614,35 +624,6 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
             }
 
             mask_and_calc_func();
-
-            {
-                constexpr auto spans = PcompBlockTileType::get_distributed_spans();
-
-                // ---- Compute dS = dP * scale_p * dsilu(S) ----
-                // pcomp_tile already holds P (computed in mask_and_calc_func), so dsilu(S) comes
-                // from dsilu_tile, where the corrections are already folded in:
-                //  - masked-out pairs: P is already 0 (silu(0) = 0), but dsilu(0) = 0.5 != 0, so dS
-                //    must be explicitly forced to 0 (reference: locals_dS = 0 for masked-out);
-                //    dsilu_tile is 0 there.
-                //  - padded tail Q rows (row >= seqlen_q_end): Kernel 2 reduces over Q, so these
-                //    rows must contribute nothing; BOTH P (-> dV) and dS (-> dK) are 0 because
-                //    pcomp_tile and dsilu_tile are both 0 there.
-                //  - dropout: dropped pairs have dsilu_tile = 0; kept pairs get *rp_undrop here, as
-                //    P got it in mask_and_calc_func.
-                sweep_tile_span(spans[number<0>{}], [&](auto idx0) {
-                    sweep_tile_span(spans[number<1>{}], [&](auto idx1) {
-                        constexpr auto ij     = make_tuple(idx0, idx1);
-                        const CompDataType dp = dscomp_tile[ij];
-                        CompDataType ds       = dp * dsilu_tile[ij];
-
-                        if constexpr(kHasDropout)
-                            ds = ds * dropout.rp_undrop;
-
-                        // dS stored into dscomp_tile for dK (Gemm3)
-                        dscomp_tile(ij) = ds;
-                    });
-                });
-            }
 
             const auto run_gemm_1 = [&]() {
                 auto p_gemm_tile = cast_tile<QKVDataType>(pcomp_tile);
