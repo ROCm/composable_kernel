@@ -1638,6 +1638,19 @@ CK_TILE_DEVICE void s_wait_asynccnt()
 #endif
 }
 
+// Waits on the ASYNCcnt hardware counter itself, for async loads the compiler cannot track (inline
+// asm, or loads without an asyncmark). Emits nothing when the compiler has no s_wait_asynccnt
+// builtin for the target: targets without the counter, and compilers that predate it (ROCm 7.0).
+template <index_t N = 0>
+CK_TILE_DEVICE void s_wait_asynccnt_hw()
+{
+#if defined(__has_builtin) && __has_builtin(__builtin_amdgcn_s_wait_asynccnt)
+    __builtin_amdgcn_s_wait_asynccnt(N);
+#else
+    (void)N;
+#endif
+}
+
 template <index_t vmcnt   = waitcnt_arg::kMaxVmCnt,
           index_t expcnt  = waitcnt_arg::kMaxExpCnt,
           index_t lgkmcnt = waitcnt_arg::kMaxLgkmCnt>
