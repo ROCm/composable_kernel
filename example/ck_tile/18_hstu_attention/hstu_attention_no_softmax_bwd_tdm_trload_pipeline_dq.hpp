@@ -351,12 +351,22 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ
 
                 // Gemm0: sacc_tile = Q @ K_sub
                 // Gemm2: dpacc_tile = dO @ V_sub
+                // The K and V Tdm prefetches of the next sub-tile are both issued in the Gemm0
+                // prologue hook (as Kernel 2 does with Q/dO), so V gets a full sub-tile of lead
+                // time before the s_wait_tensorcnt at the top of the next sub-tile. Writing the
+                // V buffer this early is safe: it was last read by the Gemm2 of the previous
+                // sub-tile (or of the previous main_loop_func call), which every wave has
+                // completed before passing the barrier above.
                 if constexpr(i_n0 < n0_loops - 1)
                 {
                     const auto gemm_0_hook = [&]() {
                         load_tile_tdm(
                             tdm_config_k, k_lds_windows[i_buf][number<i_n0 + 1>{}], k_dram_window);
                         move_tile_window(k_dram_window, {kN0Sub, 0});
+
+                        load_tile_tdm(
+                            tdm_config_v, v_lds_windows[i_buf][i_lds_buf_1], v_dram_window);
+                        move_tile_window(v_dram_window, {kN0Sub, 0});
                     };
 
                     gemm_0(sacc_tile, q_tile, k_lds_windows[i_buf][i_n0], gemm_0_hook);
@@ -367,13 +377,7 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ
                                    sequence<0, i_n0 * kN0Sub>{},
                                    sequence<kM0, (i_n0 + 1) * kN0Sub>{});
 
-                    const auto gemm_2_hook = [&]() {
-                        load_tile_tdm(
-                            tdm_config_v, v_lds_windows[i_buf][i_lds_buf_1], v_dram_window);
-                        move_tile_window(v_dram_window, {kN0Sub, 0});
-                    };
-
-                    gemm_2(dpacc_tile, do_tile, v_lds_windows[i_buf][i_lds_buf_0], gemm_2_hook);
+                    gemm_2(dpacc_tile, do_tile, v_lds_windows[i_buf][i_lds_buf_0]);
                 }
                 else
                 {
@@ -385,6 +389,10 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ
                             load_tile_tdm(
                                 tdm_config_k, k_lds_windows[next_buf][number<0>{}], k_dram_window);
                             move_tile_window(k_dram_window, {kN0Sub, 0});
+
+                            load_tile_tdm(
+                                tdm_config_v, v_lds_windows[next_buf][number<0>{}], v_dram_window);
+                            move_tile_window(v_dram_window, {kN0Sub, 0});
                         }
                     };
 
@@ -397,13 +405,6 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ
                                    sequence<kM0, (i_n0 + 1) * kN0Sub>{});
 
                     const auto gemm_2_hook = [&]() {
-                        if constexpr(!is_last_tile)
-                        {
-                            load_tile_tdm(
-                                tdm_config_v, v_lds_windows[next_buf][number<0>{}], v_dram_window);
-                            move_tile_window(v_dram_window, {kN0Sub, 0});
-                        }
-
                         // dsilu(S) only depends on S, not on dP, so it is computed here, in the
                         // prologue hook of the last Gemm2, rather than after Gemm2. The sched
                         // barriers around the hook let VALU/TRANS cross, so the scale/tanh/fma
@@ -453,7 +454,8 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ
                 // so  dS = (drop_scale . dP) * scale_p * dsilu(S),  drop_scale = rp_undrop (kept)
                 // / 0 (dropped). BlockDropout::Run applies exactly that mask (kept -> *rp_undrop,
                 // dropped -> 0) to dpcomp_tile (= dP), leaving pcomp_tile (= dsilu(S), computed
-                // in the last Gemm2 hook) intact for Stage 4. Matches reference_hstu_attention_bwd.hpp:
+                // in the last Gemm2 hook) intact for Stage 4. Matches
+                // reference_hstu_attention_bwd.hpp:
                 //   locals_dS = drop_scale * dP * scale_p * dsilu(S).
                 dropout.template Run<Gemm0Combined, CompDataType, uint8_t>(
                     randval_lds_ptr, seqlen_k_curr, dpcomp_tile, null_randval_window);
@@ -476,7 +478,7 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ
 
             sweep_tile_span(ds_spans[number<0>{}], [&](auto idx0) {
                 sweep_tile_span(ds_spans[number<1>{}], [&](auto idx1) {
-                    constexpr auto ij     = make_tuple(idx0, idx1);
+                    constexpr auto ij = make_tuple(idx0, idx1);
                     // pcomp_tile already holds dsilu(S), computed in the last Gemm2 hook
                     const CompDataType dsilu_s = pcomp_tile[ij];
                     const CompDataType dp      = dpcomp_tile[ij];

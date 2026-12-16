@@ -417,12 +417,22 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ_D
 
                 // Gemm0: sacc_tile = Q @ K_sub
                 // Gemm2: dpacc_tile = dO @ V_sub
+                // The K and V Tdm prefetches of the next sub-tile are both issued in the Gemm0
+                // prologue hook (as Kernel 2 does with Q/dO), so V gets a full sub-tile of lead
+                // time before the s_wait_tensorcnt at the top of the next sub-tile. Writing the
+                // V buffer this early is safe: it was last read by the Gemm2 of the previous
+                // sub-tile (or of the previous main_loop_func call), which every wave has
+                // completed before passing the barrier above.
                 if constexpr(i_n0 < n0_loops - 1)
                 {
                     const auto gemm_0_hook = [&]() {
                         load_tile_tdm(
                             tdm_config_k, k_lds_windows[i_buf][number<i_n0 + 1>{}], k_dram_window);
                         move_tile_window(k_dram_window, {kN0Sub, 0});
+
+                        load_tile_tdm(
+                            tdm_config_v, v_lds_windows[i_buf][i_lds_buf_1], v_dram_window);
+                        move_tile_window(v_dram_window, {kN0Sub, 0});
                     };
                     gemm_0(sacc_tile, q_tile, k_lds_windows[i_buf][i_n0], gemm_0_hook);
 
@@ -432,12 +442,7 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ_D
                                    sequence<0, i_n0 * kN0Sub>{},
                                    sequence<kM0, (i_n0 + 1) * kN0Sub>{});
 
-                    const auto gemm_2_hook = [&]() {
-                        load_tile_tdm(
-                            tdm_config_v, v_lds_windows[i_buf][i_lds_buf_1], v_dram_window);
-                        move_tile_window(v_dram_window, {kN0Sub, 0});
-                    };
-                    gemm_2(dpacc_tile, do_tile, v_lds_windows[i_buf][i_lds_buf_0], gemm_2_hook);
+                    gemm_2(dpacc_tile, do_tile, v_lds_windows[i_buf][i_lds_buf_0]);
                 }
                 else
                 {
@@ -449,6 +454,10 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ_D
                             load_tile_tdm(
                                 tdm_config_k, k_lds_windows[next_buf][number<0>{}], k_dram_window);
                             move_tile_window(k_dram_window, {kN0Sub, 0});
+
+                            load_tile_tdm(
+                                tdm_config_v, v_lds_windows[next_buf][number<0>{}], v_dram_window);
+                            move_tile_window(v_dram_window, {kN0Sub, 0});
                         }
                     };
                     gemm_0(sacc_tile, q_tile, k_lds_windows[i_buf][i_n0], gemm_0_hook);
@@ -460,13 +469,6 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ_D
                                    sequence<kM0, (i_n0 + 1) * kN0Sub>{});
 
                     const auto gemm_2_hook = [&]() {
-                        if constexpr(!is_last_tile)
-                        {
-                            load_tile_tdm(
-                                tdm_config_v, v_lds_windows[next_buf][number<0>{}], v_dram_window);
-                            move_tile_window(v_dram_window, {kN0Sub, 0});
-                        }
-
                         if constexpr(kHasBias)
                         {
                             const auto bias_tile = load_tile(bias_dram_window);
