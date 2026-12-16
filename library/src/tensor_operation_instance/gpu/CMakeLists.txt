@@ -264,6 +264,25 @@ set(CK_DEVICE_MHA_INSTANCES)
 set(CK_DEVICE_CONTRACTION_INSTANCES)
 set(CK_DEVICE_REDUCTION_INSTANCES)
 
+set(BUILD_DEVICE_OTHER_LIB TRUE)
+set(BUILD_DEVICE_GEMM_LIB TRUE)
+set(BUILD_DEVICE_CONV_LIB TRUE)
+set(BUILD_DEVICE_MHA_LIB TRUE)
+set(BUILD_DEVICE_CONTRACTION_LIB TRUE)
+set(BUILD_DEVICE_REDUCTION_LIB TRUE)
+if(MIOPEN_REQ_LIBS_ONLY OR HIPTENSOR_REQ_LIBS_ONLY)
+    set(BUILD_DEVICE_GEMM_LIB FALSE)
+    set(BUILD_DEVICE_MHA_LIB FALSE)
+    if(NOT MIOPEN_REQ_LIBS_ONLY)
+        set(BUILD_DEVICE_CONV_LIB FALSE)
+    endif()
+    if(NOT HIPTENSOR_REQ_LIBS_ONLY)
+        set(BUILD_DEVICE_OTHER_LIB FALSE)
+        set(BUILD_DEVICE_CONTRACTION_LIB FALSE)
+        set(BUILD_DEVICE_REDUCTION_LIB FALSE)
+    endif()
+endif()
+
 # Track convolution operations that are now split by layout
 set(layout_split_ops
     "grouped_conv1d_fwd"
@@ -428,25 +447,33 @@ FOREACH(subdir_path ${dir_list})
             set(add_inst 0)
         endif()
 
+        # Classify the target library before add_subdirectory so object libraries
+        # belonging to disabled umbrella libraries are not compiled and discarded.
+        if("${cmake_instance}" MATCHES "gemm")
+            set(instance_lib "GEMM")
+        elseif("${cmake_instance}" MATCHES "conv")
+            set(instance_lib "CONV")
+        elseif("${cmake_instance}" MATCHES "mha")
+            set(instance_lib "MHA")
+        elseif("${cmake_instance}" MATCHES "contr")
+            set(instance_lib "CONTRACTION")
+        elseif("${cmake_instance}" MATCHES "reduce")
+            set(instance_lib "REDUCTION")
+        else()
+            set(instance_lib "OTHER")
+        endif()
+
+        if(NOT BUILD_DEVICE_${instance_lib}_LIB)
+            set(add_inst 0)
+        endif()
+
         if((add_inst EQUAL 1))
             get_filename_component(target_dir ${subdir_path} NAME)
 
             if(NOT target_dir IN_LIST layout_split_ops)
                 add_subdirectory(${target_dir})
                 if (TARGET device_${target_dir}_instance)
-                    if("${cmake_instance}" MATCHES "gemm")
-                        list(APPEND CK_DEVICE_GEMM_INSTANCES $<TARGET_OBJECTS:device_${target_dir}_instance>)
-                    elseif("${cmake_instance}" MATCHES "conv")
-                        list(APPEND CK_DEVICE_CONV_INSTANCES $<TARGET_OBJECTS:device_${target_dir}_instance>)
-                    elseif("${cmake_instance}" MATCHES "mha")
-                        list(APPEND CK_DEVICE_MHA_INSTANCES $<TARGET_OBJECTS:device_${target_dir}_instance>)
-                    elseif("${cmake_instance}" MATCHES "contr")
-                        list(APPEND CK_DEVICE_CONTRACTION_INSTANCES $<TARGET_OBJECTS:device_${target_dir}_instance>)
-                    elseif("${cmake_instance}" MATCHES "reduce")
-                        list(APPEND CK_DEVICE_REDUCTION_INSTANCES $<TARGET_OBJECTS:device_${target_dir}_instance>)
-                    else()
-                        list(APPEND CK_DEVICE_OTHER_INSTANCES $<TARGET_OBJECTS:device_${target_dir}_instance>)
-                    endif()
+                    list(APPEND CK_DEVICE_${instance_lib}_INSTANCES $<TARGET_OBJECTS:device_${target_dir}_instance>)
                     message(DEBUG "add_instance_directory ${subdir_path}")
                 endif()
             endif()  # NOT IN_LIST check
@@ -462,7 +489,7 @@ ENDFOREACH()
 # These operations are now split by data layout for selective linking.
 # Each operation includes multiple layout subdirectories (gnhwc, nhwgc, etc.)
 
-if(NOT HIPTENSOR_REQ_LIBS_ONLY OR MIOPEN_REQ_LIBS_ONLY)
+if(BUILD_DEVICE_CONV_LIB)
     message(STATUS "Including layout-split convolution operations...")
 
     # 1D convolutions
@@ -554,7 +581,7 @@ endif()
 # End of Layout-Split Operations
 # =============================================================================
 
-if(CK_DEVICE_OTHER_INSTANCES AND (NOT MIOPEN_REQ_LIBS_ONLY OR HIPTENSOR_REQ_LIBS_ONLY))
+if(CK_DEVICE_OTHER_INSTANCES AND BUILD_DEVICE_OTHER_LIB)
         add_library(device_other_operations ${CK_DEVICE_OTHER_INSTANCES})
         add_library(composablekernels::device_other_operations ALIAS device_other_operations)
         set_target_properties(device_other_operations PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -590,7 +617,7 @@ if(CK_DEVICE_OTHER_INSTANCES AND (NOT MIOPEN_REQ_LIBS_ONLY OR HIPTENSOR_REQ_LIBS
             DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/composable_kernel
         )
 endif()
-if(CK_DEVICE_GEMM_INSTANCES AND NOT MIOPEN_REQ_LIBS_ONLY AND NOT HIPTENSOR_REQ_LIBS_ONLY)
+if(CK_DEVICE_GEMM_INSTANCES AND BUILD_DEVICE_GEMM_LIB)
         add_library(device_gemm_operations ${CK_DEVICE_GEMM_INSTANCES})
         add_library(composablekernels::device_gemm_operations ALIAS device_gemm_operations)
         target_compile_features(device_gemm_operations PUBLIC)
@@ -612,7 +639,7 @@ if(CK_DEVICE_GEMM_INSTANCES AND NOT MIOPEN_REQ_LIBS_ONLY AND NOT HIPTENSOR_REQ_L
         )
 endif()
 
-if(CK_DEVICE_MHA_INSTANCES AND NOT MIOPEN_REQ_LIBS_ONLY AND NOT HIPTENSOR_REQ_LIBS_ONLY AND BUILD_MHA_LIB)
+if(CK_DEVICE_MHA_INSTANCES AND BUILD_DEVICE_MHA_LIB AND BUILD_MHA_LIB)
         set(gpu_list ${INST_TARGETS})
         if(gpu_list MATCHES "gfx94" OR gpu_list MATCHES "gfx90a" OR gpu_list MATCHES "gfx95")
             add_library(device_mha_operations ${CK_DEVICE_MHA_INSTANCES})
@@ -634,7 +661,7 @@ if(CK_DEVICE_MHA_INSTANCES AND NOT MIOPEN_REQ_LIBS_ONLY AND NOT HIPTENSOR_REQ_LI
             )
         endif()
 endif()
-if(CK_DEVICE_CONTRACTION_INSTANCES AND (NOT MIOPEN_REQ_LIBS_ONLY OR HIPTENSOR_REQ_LIBS_ONLY))
+if(CK_DEVICE_CONTRACTION_INSTANCES AND BUILD_DEVICE_CONTRACTION_LIB)
         add_library(device_contraction_operations ${CK_DEVICE_CONTRACTION_INSTANCES})
         add_library(composablekernels::device_contraction_operations ALIAS device_contraction_operations)
         target_compile_features(device_contraction_operations PUBLIC)
@@ -656,7 +683,7 @@ if(CK_DEVICE_CONTRACTION_INSTANCES AND (NOT MIOPEN_REQ_LIBS_ONLY OR HIPTENSOR_RE
             DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/composable_kernel
         )
 endif()
-if(CK_DEVICE_REDUCTION_INSTANCES AND (NOT MIOPEN_REQ_LIBS_ONLY OR HIPTENSOR_REQ_LIBS_ONLY))
+if(CK_DEVICE_REDUCTION_INSTANCES AND BUILD_DEVICE_REDUCTION_LIB)
         add_library(device_reduction_operations ${CK_DEVICE_REDUCTION_INSTANCES})
         add_library(composablekernels::device_reduction_operations ALIAS device_reduction_operations)
         target_compile_features(device_reduction_operations PUBLIC)
@@ -686,7 +713,7 @@ endif()
 # Conditional on MIOPEN_REQ_LIBS_ONLY to include only required layouts or all layouts
 
 # Create device_conv_operations from CK_DEVICE_CONV_INSTANCES (like the old approach)
-if(CK_DEVICE_CONV_INSTANCES AND (NOT HIPTENSOR_REQ_LIBS_ONLY OR MIOPEN_REQ_LIBS_ONLY))
+if(CK_DEVICE_CONV_INSTANCES AND BUILD_DEVICE_CONV_LIB)
     add_library(device_conv_operations ${CK_DEVICE_CONV_INSTANCES})
     add_library(composablekernels::device_conv_operations ALIAS device_conv_operations)
     target_compile_features(device_conv_operations PUBLIC)
