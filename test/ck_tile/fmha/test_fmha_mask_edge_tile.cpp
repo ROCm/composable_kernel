@@ -89,14 +89,13 @@ void CheckGenericMaskEdgeTileForValidRows()
                     }
 }
 
-// The scheduled TDM pipeline masks an edge tile with the per-row range of GetRowRangeUnsigned;
-// it must mark exactly the pixels IsOutOfBound marks, including rows at or beyond y_total.
-TEST(FmhaMask, RowRangeUnsignedMatchesIsOutOfBound)
+template <typename Mask>
+void CheckRowRangeUnsignedMatchesIsOutOfBound()
 {
-    using Mask = ck_tile::SimplifiedGenericAttentionMask<true>;
     using ck_tile::index_t;
     for(index_t y_total = 1; y_total <= 40; y_total += 3)
         for(index_t x_total = 1; x_total <= 48; x_total += 5)
+        {
             for(index_t left : {-1, 0, 3, 17})
                 for(index_t right : {-1, 0, 5})
                     for(bool top_left : {true, false})
@@ -116,6 +115,33 @@ TEST(FmhaMask, RowRangeUnsignedMatchesIsOutOfBound)
                                     << " c=" << c;
                         }
                     }
+            for(index_t y : {-3, -1, 0, 1, 5})
+                for(index_t x : {-3, -1, 0, 1, 4})
+                {
+                    const Mask mask{y, x, 0, y_total, x_total};
+                    for(index_t r = 0; r < y_total + 9; ++r)
+                    {
+                        const auto range      = mask.GetRowRangeUnsigned(r);
+                        const index_t x_start = range.at(ck_tile::number<0>{});
+                        const uint32_t width  = range.at(ck_tile::number<1>{});
+                        for(index_t c = 0; c < x_total + 9; ++c)
+                            ASSERT_EQ(uint32_t(c) - uint32_t(x_start) >= width,
+                                      mask.IsOutOfBound(r, c))
+                                << "y_total=" << y_total << " x_total=" << x_total << " y=" << y
+                                << " x=" << x << " r=" << r << " c=" << c;
+                    }
+                }
+        }
+}
+
+// The scheduled TDM pipeline masks an edge tile with the per-row range of GetRowRangeUnsigned;
+// it must mark exactly the pixels IsOutOfBound marks, including rows at or beyond y_total and
+// empty/shifted rows, for both SimplifiedGenericAttentionMask and GenericAttentionMask.
+TEST(FmhaMask, RowRangeUnsignedMatchesIsOutOfBound)
+{
+    CheckRowRangeUnsignedMatchesIsOutOfBound<ck_tile::SimplifiedGenericAttentionMask<true>>();
+    CheckRowRangeUnsignedMatchesIsOutOfBound<ck_tile::GenericAttentionMask<true, false>>();
+    CheckRowRangeUnsignedMatchesIsOutOfBound<ck_tile::GenericAttentionMask<true, true>>();
 }
 
 TEST(FmhaMask, GenericMaskEdgeTileForValidRows)

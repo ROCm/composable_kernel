@@ -111,6 +111,18 @@ using ScheduledMappingKernel = ck_tile::FmhaFwdKernel<
     ck_tile::Default2DEpilogue<
         ck_tile::Default2DEpilogueProblem<float, ck_tile::bf16_t, false, false>>>;
 
+using ScheduledLseMappingKernel = ck_tile::FmhaFwdKernel<
+    ck_tile::BlockFmhaPipelineQRKSVSTdmSched<
+        MappingProblem<128,
+                       true,
+                       true,
+                       ck_tile::bf16_t,
+                       ck_tile::BlockAttentionBiasEnum::NO_BIAS,
+                       false,
+                       128>>,
+    ck_tile::Default2DEpilogue<
+        ck_tile::Default2DEpilogueProblem<float, ck_tile::bf16_t, false, false>>>;
+
 // Bias, dropout, softcap and quantization are rejected by the scheduled pipeline
 // itself. These probes inherit a valid pipeline and override only eligibility
 // facts; they exercise the real FmhaFwdKernel predicate without GPU computation.
@@ -160,6 +172,7 @@ struct ScheduledEligibilityPipeline : ScheduledMappingKernel::FmhaPipeline
     };
     static constexpr auto kM0               = M;
     static constexpr auto kN0               = N;
+    static constexpr auto kN1               = HeadDim == 192 ? 128 : HeadDim;
     static constexpr bool kIsGroupMode      = Group;
     static constexpr bool kStoreLSE         = Traits_::kStoreLSE;
     static constexpr bool kHasDropout       = Traits_::kHasDropout;
@@ -181,8 +194,9 @@ using DefaultEligibilityTraits = EligibilityTraits<>;
 
 // Pin each exclusion independently: removing any one gate must fail compilation.
 static_assert(ScheduledMappingKernel::kSupportsXcdCausalOrder);
+static_assert(ScheduledLseMappingKernel::kSupportsXcdCausalOrder);
 static_assert(kSupportsXcdCausal<ScheduledEligibilityPipeline<>>);
-static_assert(!kSupportsXcdCausal<ScheduledEligibilityPipeline<EligibilityTraits<true>>>);
+static_assert(kSupportsXcdCausal<ScheduledEligibilityPipeline<EligibilityTraits<true>>>);
 static_assert(!kSupportsXcdCausal<ScheduledEligibilityPipeline<EligibilityTraits<false, true>>>);
 static_assert(
     !kSupportsXcdCausal<ScheduledEligibilityPipeline<EligibilityTraits<false, false, true>>>);
@@ -336,6 +350,35 @@ using GlobalCausalMappingKernel = ck_tile::FmhaFwdKernel<
 static_assert(ck_tile::detail::uses_global_causal_order_v<GlobalCausalMappingKernel::FmhaPipeline>);
 static_assert(!ck_tile::detail::uses_global_causal_order_v<MappingKernel<128, true>::FmhaPipeline>);
 static_assert(!GlobalCausalMappingKernel::kUseBatchLocalCausalOrder);
+
+template <typename Pipeline>
+constexpr bool kSupportsGroupKvSwizzle =
+    ck_tile::FmhaFwdKernel<Pipeline,
+                           ScheduledMappingKernel::EpiloguePipeline>::kSupportsGroupKvHeadSwizzle;
+
+struct GroupQrTdmEligibilityPipeline
+    : ck_tile::BlockFmhaPipelineQRKSVSTdm<
+          MappingProblem<128, true, false, bf16_t, BlockAttentionBiasEnum::NO_BIAS, false, 128>>
+{
+    static constexpr bool kIsGroupMode = true;
+};
+
+static_assert(kSupportsGroupKvSwizzle<GeometryEligibilityPipeline<128, 128, 128, true, true>>);
+static_assert(!kSupportsGroupKvSwizzle<GeometryEligibilityPipeline<128, 128, 128, true, false>>);
+static_assert(!kSupportsGroupKvSwizzle<GeometryEligibilityPipeline<128, 128, 128, false, true>>);
+static_assert(kSupportsGroupKvSwizzle<GeometryEligibilityPipeline<128, 128, 64, false, true>>);
+static_assert(!kSupportsGroupKvSwizzle<GeometryEligibilityPipeline<128, 128, 64, false, false>>);
+static_assert(!kSupportsGroupKvSwizzle<GeometryEligibilityPipeline<128, 128, 128, false, false>>);
+static_assert(!kSupportsGroupKvSwizzle<ScheduledEligibilityPipeline<EligibilityTraits<false, true>,
+                                                                    bf16_t,
+                                                                    bf16_t,
+                                                                    bf16_t,
+                                                                    128,
+                                                                    128,
+                                                                    128,
+                                                                    true,
+                                                                    true>>);
+static_assert(!kSupportsGroupKvSwizzle<GroupQrTdmEligibilityPipeline>);
 
 template <typename Kernel>
 __global__ void capture_mapping(typename Kernel::Kargs args, int* output)
@@ -667,6 +710,7 @@ TEST(QrTdmCausalMapping, CausalOverridePrecedesUniformLengthCheck)
         EXPECT_EQ((capture<128, true>(2, 1, 3, -1, 0, 128, 128, true, pointer)), expected);
 }
 
+template <typename Kernel = ScheduledMappingKernel>
 std::vector<int> capture_scheduled(bool bhsd,
                                    int tiles            = 4,
                                    int ratio            = 1,
@@ -677,7 +721,6 @@ std::vector<int> capture_scheduled(bool bhsd,
                                        ck_tile::GenericAttentionMaskEnum::MASK_FROM_TOP_LEFT,
                                    int right = 0)
 {
-    using Kernel = ScheduledMappingKernel;
     typename Kernel::Kargs args{};
     args.hdim_q = args.hdim_v = 128;
     args.seqlen_q = args.seqlen_k = tiles * 128;
@@ -768,6 +811,21 @@ TEST(QrTdmCausalMapping, ScheduledXcdCausalGroupsKeepWholeHeadsInBothLayouts)
                 }
                 EXPECT_EQ(actual, expected);
             }
+}
+
+TEST(QrTdmCausalMapping, ScheduledLseXcdCausalMatchesNonLseXcdCausal)
+{
+    if(!ck_tile::is_gfx125_supported())
+        GTEST_SKIP();
+    if(compiled_xcd_count() != 8 || !compiled_xcd_causal_enabled())
+        GTEST_SKIP();
+    for(bool bhsd : {true, false})
+    {
+        constexpr int batches = 32;
+        constexpr int tiles   = 8;
+        EXPECT_EQ((capture_scheduled<ScheduledLseMappingKernel>(bhsd, tiles, 1, 0, batches)),
+                  capture_scheduled(bhsd, tiles, 1, 0, batches));
+    }
 }
 
 TEST(QrTdmCausalMapping, ScheduledVarlenGqaAndLongSequencesRetainTheirFallbacks)
@@ -920,13 +978,22 @@ TEST(QrTdmCausalMapping, ScheduledFiniteLeftGqaRetainsItsFallbacks)
         GTEST_SKIP();
     if(compiled_xcd_count() != 8 || !compiled_xcd_causal_enabled())
         GTEST_SKIP();
-    // XCD grouping requires MHA. Finite-left GQA keeps batch-local order for BHSD
-    // and the contiguous head-major XCD segments for BSHD.
+    // XCD grouping requires MHA. Finite-left GQA keeps batch-local order for BHSD up to
+    // BH = 512 (batches = 256, heads = 2), falls through to BhsdXcd above BH = 512 on uniform
+    // multi-Q-tile grids while keeping BatchCausal for varlen / single-Q-tile, and keeps
+    // contiguous head-major XCD segments for BSHD.
     constexpr int tiles   = 4;
     constexpr int batches = 128;
     const auto mask       = ck_tile::GenericAttentionMaskEnum::MASK_FROM_TOP_LEFT;
     EXPECT_EQ(capture_scheduled(true, tiles, 2, 0, batches, 127, mask),
               expected_batch_local(batches, tiles));
+    EXPECT_EQ(capture_scheduled(true, tiles, 2, 0, 256, 127, mask),
+              expected_batch_local(256, tiles));
+    EXPECT_EQ(capture_scheduled(true, tiles, 2, 0, 260, 127, mask),
+              expected_head_major_xcd_segments(260, tiles));
+    EXPECT_EQ(capture_scheduled(true, tiles, 2, 1, 260, 127, mask),
+              expected_batch_local(260, tiles));
+    EXPECT_EQ(capture_scheduled(true, 1, 2, 0, 260, 127, mask), expected_batch_local(260, 1));
     EXPECT_EQ(capture_scheduled(false, tiles, 2, 0, batches, 127, mask),
               expected_head_major_xcd_segments(batches, tiles));
 }

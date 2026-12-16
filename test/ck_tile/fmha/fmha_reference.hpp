@@ -420,7 +420,8 @@ inline Metrics Compare(const std::vector<Sequence>& sequences,
     if(sequences.size() != outputs.size())
         throw std::invalid_argument("attention output sequence count mismatch");
     if(contract && ((contract->mantissa_bits != 7 && contract->mantissa_bits != 10) ||
-                    (contract->key_tile_size != 64 && contract->key_tile_size != 128)))
+                    (contract->key_tile_size != 64 && contract->key_tile_size != 96 &&
+                     contract->key_tile_size != 128 && contract->key_tile_size != 256)))
         throw std::invalid_argument("unsupported attention accuracy contract");
     if(contract && reference.key_chunk_size == 0)
         throw std::invalid_argument("missing attention reference chunk size");

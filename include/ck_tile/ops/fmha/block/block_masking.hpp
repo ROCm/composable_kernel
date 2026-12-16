@@ -343,6 +343,25 @@ struct GenericAttentionMask
         }
     }
 
+    // The valid non-negative key columns of row i_y as (x_start, width): for i_x >= 0,
+    // uint32_t(i_x) - uint32_t(x_start) >= width matches IsOutOfBound(i_y, i_x).
+    CK_TILE_HOST_DEVICE constexpr auto GetRowRangeUnsigned(index_t i_y) const
+    {
+        static_assert(IsMasking);
+        const index_t x_end = min(i_y + x, x_total);
+        if constexpr(IsLocal)
+        {
+            const index_t x_start = -y + i_y + 1;
+            const uint32_t width  = x_start < x_end ? uint32_t(x_end) - uint32_t(x_start) : 0u;
+            return ck_tile::make_tuple(x_start, width);
+        }
+        else
+        {
+            const uint32_t width = i_y < y_total && x_end > 0 ? uint32_t(x_end) : 0u;
+            return ck_tile::make_tuple(index_t{0}, width);
+        }
+    }
+
     // Same contract as SimplifiedGenericAttentionMask::IsEdgeTileForValidRows. This mask keeps the
     // conservative IsEdgeTile answer: without a local window it never tests the bottom edge, and
     // the local-window form is not narrowed to the valid rows.

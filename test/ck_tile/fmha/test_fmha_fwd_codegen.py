@@ -7,6 +7,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -108,10 +109,18 @@ def _is_family_kernel(kernel):
 # These stubs provide types and unique launch IDs only. All selection predicates,
 # branch ordering, and v3/v2 fallback come from the renderer.
 _HOST_HIP_STUB = """#pragma once
+#include <cstdint>
 #include <cstdlib>
 constexpr int hipSuccess = 0;
+using hipStream_t = void*;
+inline const hipStream_t hipStreamLegacy = reinterpret_cast<hipStream_t>(std::uintptr_t{0x1});
+inline const hipStream_t hipStreamPerThread = reinterpret_cast<hipStream_t>(std::uintptr_t{0x2});
 struct hipDeviceProp_t { unsigned multiProcessorCount = 256; };
-inline int hipGetDevice(int* device) { *device = 0; return hipSuccess; }
+inline int& stub_current_device() { static int dev = 0; return dev; }
+inline int& stub_get_device_calls() { static int calls = 0; return calls; }
+inline int& stub_set_device_calls() { static int calls = 0; return calls; }
+inline int hipGetDevice(int* device) { ++stub_get_device_calls(); *device = stub_current_device(); return hipSuccess; }
+inline int hipSetDevice(int device) { ++stub_set_device_calls(); stub_current_device() = device; return hipSuccess; }
 inline int hipGetDeviceProperties(hipDeviceProp_t* props, int) {
     const char* value = std::getenv("FMHA_TEST_NUM_CUS");
     if(value != nullptr) props->multiProcessorCount = std::atoi(value);
@@ -123,13 +132,36 @@ _HOST_FMHA_STUB = """#pragma once
 #include <cstdint>
 #include <cstdlib>
 #include <string>
+#include <utility>
+#include <hip/hip_runtime.h>
 namespace ck_tile {
 using index_t = int;
-struct stream_config {};
+struct stream_config { hipStream_t stream_id_ = nullptr; };
 struct gfx125_t {};
-inline std::string get_device_name() {
+namespace detail {
+inline bool is_default_stream(hipStream_t stream) {
+    return stream == nullptr || stream == hipStreamLegacy || stream == hipStreamPerThread;
+}
+inline int resolve_device_id(hipStream_t stream = nullptr) {
+    return !is_default_stream(stream) ? 1 : stub_current_device();
+}
+}
+inline std::string get_device_name(hipStream_t stream = nullptr) {
+    if(!detail::is_default_stream(stream)) {
+        if(const char* sdev = std::getenv("FMHA_TEST_STREAM_DEVICE"); sdev != nullptr)
+            return sdev;
+    }
     const char* value = std::getenv("FMHA_TEST_DEVICE");
     return value == nullptr ? "gfx1250" : value;
+}
+inline std::pair<std::uint32_t, std::uint32_t> GetFmhaFwdCuXccTopology(hipStream_t stream = nullptr) {
+    if(!detail::is_default_stream(stream)) {
+        if(const char* scus = std::getenv("FMHA_TEST_STREAM_NUM_CUS"); scus != nullptr)
+            return {static_cast<std::uint32_t>(std::atoi(scus)), 8u};
+    }
+    hipDeviceProp_t props{};
+    hipGetDeviceProperties(&props, 0);
+    return {props.multiProcessorCount, 8u};
 }
 template <bool> struct SimplifiedGenericAttentionMask {};
 enum class BlockFmhaPipelineEnum { QRKSVS, QRKSVS_TDM, QRKSVS_TDM_SCHED, QRKSVS_TDM_PINGPONG, QRKSVS_TDM_SCHED_FP8 };
@@ -186,7 +218,9 @@ inline bool fmha_fwd_can_merge_head_groups(const fmha_fwd_args&, int, bool, bool
 }
 template <typename Trait, typename Arch> struct dispatch_id;
 template <typename Trait, typename Arch>
-float fmha_fwd_(const ck_tile::stream_config&, const fmha_fwd_args&) {
+float fmha_fwd_(const ck_tile::stream_config& s, const fmha_fwd_args&) {
+    if(stub_current_device() != ck_tile::detail::resolve_device_id(s.stream_id_))
+        return -999;
     return dispatch_id<Trait, Arch>::value;
 }
 """
@@ -245,7 +279,23 @@ int main() {
         if(layout == 11) a.batch_stride_o += a.hdim_v;
     }
     a.o_ptr = reinterpret_cast<const void*>(std::uintptr_t{4096} + o_offset);
-    std::cout << fmha_fwd(t, a, {}) << '\\n';
+    ck_tile::stream_config sc{};
+    const bool use_peer_stream = std::getenv("FMHA_TEST_USE_PEER_STREAM") != nullptr;
+    if(use_peer_stream)
+        sc.stream_id_ = reinterpret_cast<hipStream_t>(std::uintptr_t{0x100});
+    else if(const char* tok = std::getenv("FMHA_TEST_DEFAULT_STREAM"); tok != nullptr)
+        sc.stream_id_ = std::string(tok) == "legacy" ? hipStreamLegacy : hipStreamPerThread;
+    const float out = fmha_fwd(t, a, sc);
+    if(stub_current_device() != 0)
+        return 3;
+    if(use_peer_stream) {
+        if(stub_get_device_calls() != 1 || stub_set_device_calls() != 2)
+            return 4;
+    } else {
+        if(stub_get_device_calls() != 0 || stub_set_device_calls() != 0)
+            return 5;
+    }
+    std::cout << out << '\\n';
 }
 """
 
@@ -329,7 +379,15 @@ class _CompiledDispatcher:
             )
         return matches.pop()
 
-    def run(self, device="gfx1250", num_cus=256, **changes):
+    def run(
+        self,
+        device="gfx1250",
+        num_cus=256,
+        stream_device=None,
+        stream_num_cus=None,
+        default_stream=None,
+        **changes,
+    ):
         case = dict(
             hdim_q=192,
             hdim_v=128,
@@ -379,6 +437,14 @@ class _CompiledDispatcher:
             FMHA_TEST_DEVICE=device,
             FMHA_TEST_NUM_CUS=str(num_cus),
         )
+        if stream_device is not None or stream_num_cus is not None:
+            environment["FMHA_TEST_USE_PEER_STREAM"] = "1"
+            if stream_device is not None:
+                environment["FMHA_TEST_STREAM_DEVICE"] = stream_device
+            if stream_num_cus is not None:
+                environment["FMHA_TEST_STREAM_NUM_CUS"] = str(stream_num_cus)
+        if default_stream is not None:
+            environment["FMHA_TEST_DEFAULT_STREAM"] = default_stream
         result = subprocess.run(
             [str(self.binary)],
             input=" ".join(map(str, case.values())) + "\n",
@@ -392,17 +458,23 @@ class _CompiledDispatcher:
 
 
 def _check_sched_m64_twins(test, kernels):
-    """Check the M64xN128 scheduled tiles of D64 and D128 and return them.
+    """Check the group-mode M64 scheduled tiles of D64, D128, and D192 and return them.
 
-    They are emitted in group mode only, one for each group-mode M128xN128 scheduled trait with
-    the same pipeline traits (check_qr_tdm_sched_codegen_compatibility).
+    They are emitted in group mode only, one for each matching group-mode M128 scheduled trait with
+    the same pipeline traits (plus M64xN256 on non-generic-window D128 traits).
     """
     sched = [k for k in kernels if k.F_pipeline.tag == "qr_tdm_sched"]
     m64 = [k for k in sched if k.F_tile.F_bm0 == 64]
     for kernel in m64:
         test.assertEqual(kernel.F_mode, "group", kernel.filename)
-        test.assertEqual(kernel.F_tile.F_bn0, 128, kernel.filename)
-        test.assertIn(kernel.F_hdim, (64, 128), kernel.filename)
+        test.assertIn(kernel.F_hdim, (64, 128, 192), kernel.filename)
+        expected_bn0 = (64, 128) if kernel.F_hdim == 192 else (128, 256)
+        test.assertIn(kernel.F_tile.F_bn0, expected_bn0, kernel.filename)
+        is_wide_m64 = (kernel.F_hdim in (64, 128) and kernel.F_tile.F_bn0 == 256) or (
+            kernel.F_hdim == 192 and kernel.F_tile.F_bn0 == 128
+        )
+        if is_wide_m64:
+            test.assertNotEqual(kernel.F_pipeline.F_mask, "generic", kernel.filename)
 
     def key(kernel):
         return (kernel.F_dtype, kernel.F_hdim, repr(kernel.F_pipeline))
@@ -411,11 +483,36 @@ def _check_sched_m64_twins(test, kernels):
         key(k)
         for k in sched
         if k.F_tile.F_bm0 == 128
-        and k.F_tile.F_bn0 == 128
         and k.F_mode == "group"
-        and k.F_hdim in (64, 128)
+        and k.F_hdim in (64, 128, 192)
+        and k.F_tile.F_bn0 == (64 if k.F_hdim == 192 else 128)
+        and (k.F_hdim != 192 or k.F_pipeline.F_mask in ("causal", "s_mask"))
     )
-    test.assertEqual(Counter(key(k) for k in m64), twins)
+    m64_primary = [
+        k
+        for k in m64
+        if not (
+            (k.F_hdim in (64, 128) and k.F_tile.F_bn0 == 256)
+            or (k.F_hdim == 192 and k.F_tile.F_bn0 == 128)
+        )
+    ]
+    m64_wide = [
+        k
+        for k in m64
+        if (k.F_hdim in (64, 128) and k.F_tile.F_bn0 == 256)
+        or (k.F_hdim == 192 and k.F_tile.F_bn0 == 128)
+    ]
+    test.assertEqual(Counter(key(k) for k in m64_primary), twins)
+    expected_wide = Counter(
+        key(k)
+        for k in sched
+        if k.F_tile.F_bm0 == 128
+        and k.F_mode == "group"
+        and k.F_hdim in (64, 128, 192)
+        and k.F_tile.F_bn0 == 128
+        and k.F_pipeline.F_mask != "generic"
+    )
+    test.assertEqual(Counter(key(k) for k in m64_wide), expected_wide)
     return m64
 
 
@@ -441,6 +538,22 @@ class TestGfx125D192Codegen(unittest.TestCase):
         mx_sched_source = fp8_sched_source.replace("_fp8bf16_", "_mxfp8_").replace(
             "_pertensor_", "_mx_"
         )
+        d128_m256_source = (
+            "fmha_fwd_d128_bf16_batch_b256x128x32x128x32x128_r8x1x1_r8x1x1_"
+            "w16x16x32_w16x16x32_o1_qr_tdm_sched_vr_psskddv_nlogits_nbias_"
+            "nmask_nlse_ndropout_nskip_nqscale_ntrload_nsink_gfx125.cpp"
+        )
+        d128_m256_fp16_source = d128_m256_source.replace("_bf16_", "_fp16_").replace(
+            "_batch_", "_group_"
+        )
+        d128_m128_source = d128_m256_source.replace(
+            "_b256x128x32x128x32x128_r8x1x1_r8x1x1_",
+            "_b128x128x32x128x32x128_r4x1x1_r4x1x1_",
+        )
+        d128_m64_source = d128_m256_source.replace("_batch_", "_group_").replace(
+            "_b256x128x32x128x32x128_r8x1x1_r8x1x1_",
+            "_b64x128x32x128x32x128_r4x1x1_r4x1x1_",
+        )
         sources = (
             _D192_BATCH_NMASK_FILENAME,
             _D192_BATCH_N128_FILENAME,
@@ -448,6 +561,10 @@ class TestGfx125D192Codegen(unittest.TestCase):
             _D192_BATCH_NMASK_FILENAME.replace("_nlse_", "_lse_"),
             _D192_BATCH_MASK_FILENAME,
             _D192_GROUP_NMASK_FILENAME,
+            d128_m256_source,
+            d128_m256_fp16_source,
+            d128_m128_source,
+            d128_m64_source,
             d256_source,
             fp8_sched_source,
             mx_sched_source,
@@ -502,13 +619,74 @@ endforeach()
             no_expert = (d256_source,) + (
                 (mx_sched_source,) if hip_version == "23.0.0" else ()
             )
+            skip_unif = (
+                mx_sched_source,
+                d128_m256_source,
+                d128_m256_fp16_source,
+                d128_m128_source,
+            )
             for source in sources:
                 with self.subTest(hip_version=hip_version, source=source):
                     self.assertNotIn("-wwm-regalloc=fast", commands[source])
                     self.assertEqual(
-                        "-amdgpu-expert-scheduling-mode" in commands[source],
+                        "-mllvm -amdgpu-expert-scheduling-mode" in commands[source],
                         source not in no_expert,
                     )
+                    self.assertEqual(
+                        "-mllvm -structurizecfg-skip-uniform-regions"
+                        in commands[source],
+                        source in skip_unif,
+                    )
+
+    @unittest.skipUnless(shutil.which("cmake"), "cmake is required")
+    def test_cmake_test_target_options_preserve_mllvm_pairs(self):
+        cmake_text = (Path(__file__).resolve().parent / "CMakeLists.txt").read_text()
+        blocks = [
+            match.group(1)
+            for match in re.finditer(
+                r"target_compile_options\(\s*\S+\s+(?:PRIVATE|PUBLIC|INTERFACE)\s+([^)]*?)\)",
+                cmake_text,
+                re.S,
+            )
+            if "-mllvm" in match.group(1)
+        ]
+        self.assertEqual(len(blocks), 3)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            lines = [
+                "cmake_minimum_required(VERSION 3.20)",
+                "project(fmha_target_mllvm_flags LANGUAGES CXX)",
+                "set(CMAKE_EXPORT_COMPILE_COMMANDS ON)",
+            ]
+            for idx, opts in enumerate(blocks):
+                src = f"target_{idx}.cpp"
+                (root / src).write_text("int x;\n")
+                lines.append(f"add_library(target_{idx} OBJECT {src})")
+                lines.append(f"target_compile_options(target_{idx} PRIVATE {opts})")
+            (root / "CMakeLists.txt").write_text("\n".join(lines) + "\n")
+            subprocess.run(
+                ["cmake", "-S", str(root), "-B", str(root / "build")],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            commands = {
+                Path(entry["file"]).name: entry["command"]
+                for entry in json.loads(
+                    (root / "build" / "compile_commands.json").read_text()
+                )
+            }
+        self.assertEqual(len(commands), len(blocks))
+        for idx, cmd in enumerate(commands.values()):
+            tokens = shlex.split(cmd)
+            with self.subTest(block_index=idx, command=cmd):
+                self.assertIn("-mllvm -amdgpu-expert-scheduling-mode", cmd)
+                self.assertIn("-mllvm -structurizecfg-skip-uniform-regions", cmd)
+                for pos, tok in enumerate(tokens):
+                    if tok.startswith(("-amdgpu-", "-structurizecfg-")):
+                        self.assertGreater(pos, 0)
+                        self.assertEqual(tokens[pos - 1], "-mllvm")
 
     @unittest.skipUnless(shutil.which("cmake"), "cmake is required")
     def test_cmake_fp8_sched_rule_scope(self):
@@ -683,7 +861,7 @@ message(\"options:${{options}}\")
                     self.assertEqual(kernel.F_hdim, 192)
                     self.assertIn(
                         (kernel.F_tile.F_bn0, kernel.F_tile.F_occupancy),
-                        ((64, 2), (128, 1)),
+                        ((64, 2), (96, 2), (128, 1)),
                     )
                     if kernel.F_tile.F_bn0 == 128:
                         self.assertEqual(
@@ -715,7 +893,7 @@ message(\"options:${{options}}\")
                 )
                 self.assertEqual(
                     sum(kernel.F_tile.F_bn0 == 128 for kernel in candidates),
-                    2 if receipt == 600 else 1,
+                    {100: 1, 200: 2, 600: 3}[receipt],
                 )
 
     def test_d128_retains_short_query_fallback_tiles(self):
@@ -898,7 +1076,7 @@ message(\"options:${{options}}\")
         )
         expected = Counter(
             {
-                (mode, mask, lse): 1
+                (mode, mask, lse): (2 if mode == "group" else 1)
                 for mode in ("batch", "group")
                 for mask in masks
                 for lse in ("f", "t")
@@ -934,7 +1112,9 @@ class TestCompiledGfx125D192Dispatch(unittest.TestCase):
         return _CompiledDispatcher(self, pool, kernels, filter_fn, mutate), kernels
 
     @staticmethod
-    def candidate_id(dispatch, mode, mask="s_no", lse="f", bn0=64, dtype="bf16"):
+    def candidate_id(
+        dispatch, mode, mask="s_no", lse="f", bn0=64, bm0=128, dtype="bf16"
+    ):
         return dispatch.expected_id(
             mode=mode,
             dtype=dtype,
@@ -942,6 +1122,7 @@ class TestCompiledGfx125D192Dispatch(unittest.TestCase):
             pipeline=_D192_PIPELINE,
             mask=mask,
             lse=lse,
+            bm0=bm0,
             bn0=bn0,
             sink="f",
         )
@@ -1076,14 +1257,72 @@ class TestCompiledGfx125D192Dispatch(unittest.TestCase):
                 window_size_left=-1,
                 window_size_right=0,
             )
+            for sq, sk in ((512, 512), (256, 512), (128, 513)):
+                self.assertEqual(
+                    dispatch.run(**{**causal, "seqlen_q": sq, "seqlen_k": sk}),
+                    [self.candidate_id(dispatch, "batch", mask="s_mask", bn0=128)],
+                )
             self.assertEqual(
-                dispatch.run(**causal),
-                [self.candidate_id(dispatch, "batch", mask="s_mask", bn0=128)],
+                dispatch.run(
+                    group=1,
+                    batch=2,
+                    mask=mask,
+                    seqlen_q=128,
+                    max_seqlen_q=128,
+                    seqlen_k=1024,
+                    window_size_left=-1,
+                    window_size_right=0,
+                ),
+                [self.candidate_id(dispatch, "group", mask="s_mask", bm0=64, bn0=64)],
+            )
+            self.assertEqual(
+                dispatch.run(
+                    group=1,
+                    batch=2,
+                    mask=mask,
+                    seqlen_q=128,
+                    max_seqlen_q=128,
+                    seqlen_k=12290,
+                    window_size_left=-1,
+                    window_size_right=0,
+                ),
+                [self.candidate_id(dispatch, "group", mask="s_mask", bm0=64, bn0=128)],
+            )
+            self.assertEqual(
+                dispatch.run(
+                    group=1,
+                    batch=2,
+                    num_cus=31,
+                    mask=mask,
+                    seqlen_q=128,
+                    max_seqlen_q=128,
+                    seqlen_k=12290,
+                    window_size_left=-1,
+                    window_size_right=0,
+                ),
+                [self.candidate_id(dispatch, "group", mask="s_mask", bn0=128)],
+            )
+            self.assertEqual(
+                dispatch.run(
+                    group=1,
+                    batch=2,
+                    num_cus=15,
+                    mask=mask,
+                    seqlen_q=128,
+                    max_seqlen_q=128,
+                    seqlen_k=12290,
+                    window_size_left=-1,
+                    window_size_right=0,
+                ),
+                [self.candidate_id(dispatch, "group", mask="s_mask", bn0=96)],
             )
             for disqualifier in (
+                {"window_size_left": 0},
                 {"window_size_left": 128},
+                {"window_size_right": -1},
+                {"window_size_right": 1},
                 {"window_size_right": 64},
-                {"seqlen_q": 256},
+                {"seqlen_k": 511},
             ):
                 self.assertEqual(
                     dispatch.run(**{**causal, **disqualifier}),
@@ -1091,6 +1330,12 @@ class TestCompiledGfx125D192Dispatch(unittest.TestCase):
                 )
         self.assertEqual(
             dispatch.run(mask=3, seqlen_k=512),
+            [self.candidate_id(dispatch, "batch", mask="s_mask")],
+        )
+        self.assertEqual(
+            dispatch.run(
+                mask=3, seqlen_k=512, window_size_left=-1, window_size_right=0
+            ),
             [self.candidate_id(dispatch, "batch", mask="s_mask")],
         )
         self.assertEqual(
@@ -1129,7 +1374,13 @@ class TestCompiledGfx125D192Dispatch(unittest.TestCase):
             {
                 (dtype, hdim, bn0)
                 for dtype in ("fp16", "bf16")
-                for hdim, bn0 in ((128, 128), (192, 64), (192, 128))
+                for hdim, bn0 in (
+                    (128, 128),
+                    (128, 256),
+                    (192, 64),
+                    (192, 96),
+                    (192, 128),
+                )
             },
         )
 
@@ -1196,8 +1447,37 @@ class TestCompiledGfx125D192Dispatch(unittest.TestCase):
                     window_size_right=0,
                 )
                 n128 = self.candidate_id(dispatch, mode, mask="causal", bn0=128)
-                self.assertEqual(dispatch.run(**causal), [n128])
-                self.assertEqual(dispatch.run(**{**causal, "mask": 2}), [n128])
+                n64_causal = self.candidate_id(dispatch, mode, mask="causal")
+                expected_short_k = (
+                    self.candidate_id(dispatch, "group", mask="causal", bm0=64, bn0=64)
+                    if group
+                    else n128
+                )
+                self.assertEqual(dispatch.run(**causal), [expected_short_k])
+                self.assertEqual(
+                    dispatch.run(**{**causal, "mask": 2}), [expected_short_k]
+                )
+                n128_long_k = (
+                    self.candidate_id(dispatch, "group", mask="causal", bm0=64, bn0=128)
+                    if group
+                    else n128
+                )
+                for mask_val in (1, 2):
+                    self.assertEqual(
+                        dispatch.run(
+                            **{
+                                **causal,
+                                "mask": mask_val,
+                                "seqlen_q": 128,
+                                "seqlen_k": 12290 if group else 512,
+                            }
+                        ),
+                        [n128_long_k],
+                    )
+                    self.assertEqual(
+                        dispatch.run(**{**causal, "mask": mask_val, "seqlen_k": 511}),
+                        [expected_short_k if group else n64_causal],
+                    )
                 generic = self.candidate_id(dispatch, mode, mask="generic")
                 self.assertEqual(
                     dispatch.run(**{**causal, "mask": 3, "window_size_left": 64}),
@@ -1265,6 +1545,7 @@ class TestCompiledGfx125D192Dispatch(unittest.TestCase):
                         hdim=128,
                         pipeline="qr_tdm_sched",
                         bm0=64 if group and length in (128, 2048) else 128,
+                        bn0=128,
                         mask="s_no",
                         lse="f",
                         sink="f",
@@ -1288,6 +1569,7 @@ class TestCompiledGfx125D192Dispatch(unittest.TestCase):
                 hdim=128,
                 pipeline="qr_tdm_sched",
                 bm0=64 if group else 128,
+                bn0=128,
                 mask="s_no",
                 lse="f",
                 sink="f",
@@ -1303,22 +1585,73 @@ class TestCompiledGfx125D192Dispatch(unittest.TestCase):
                 sink="f",
                 dpad="f",
             )
-            rejected = [
+            rejected_m128 = [
                 dict(o_offset=2),
                 dict(stride_o=1028),
                 dict(nhead_stride_o=132),
                 dict(stride_o=-1024),
                 dict(stride_o=16909320),
             ]
-            accepted = [dict(stride_o=16909312)]
-            (rejected if group == 0 else accepted).append(dict(batch_stride_o=262148))
-            for changes in rejected + accepted:
-                selected = fallback if changes in rejected else sched
+            accepted_m128 = [dict(stride_o=16909312)]
+            (rejected_m128 if group == 0 else accepted_m128).append(
+                dict(batch_stride_o=262148)
+            )
+            # In group mode D128 selects bm0=64 (max row 63 -> limit 34087040), whereas
+            # batch D128 and D192 below select bm0=128 (max row 127 -> limit 16909312).
+            rejected_d128 = (
+                rejected_m128[:-1] + [dict(stride_o=34087048)]
+                if group
+                else rejected_m128
+            )
+            accepted_d128 = (
+                accepted_m128 + [dict(stride_o=16909320), dict(stride_o=34087040)]
+                if group
+                else accepted_m128
+            )
+            for changes in rejected_d128 + accepted_d128:
+                selected = fallback if changes in rejected_d128 else sched
                 self.assertEqual(
                     dispatch.run(
                         group=group, hdim_q=128, hdim_v=128, seqlen_q=2048, **changes
                     ),
                     [selected],
+                    changes,
+                )
+            rejected = rejected_m128
+            accepted = accepted_m128
+            sched192 = dispatch.expected_id(
+                mode=mode,
+                hdim=192,
+                pipeline="qr_tdm_sched",
+                bm0=128,
+                bn0=64,
+                mask="s_no",
+                lse="f",
+                sink="f",
+            )
+            fallback192 = dispatch.expected_id(
+                mode=mode,
+                hdim=192,
+                pipeline="qr_tdm",
+                bm0=128,
+                spad="t" if group else "f",
+                mask="s_no",
+                lse="f",
+                sink="f",
+                dpad="t",
+            )
+            for changes in rejected + accepted:
+                selected192 = fallback192 if changes in rejected else sched192
+                self.assertEqual(
+                    dispatch.run(
+                        group=group,
+                        hdim_q=192,
+                        hdim_v=128,
+                        seqlen_q=256,
+                        seqlen_k=256,
+                        **changes,
+                    ),
+                    [selected192],
                     changes,
                 )
 
@@ -1346,6 +1679,7 @@ class TestCompiledGfx125D192Dispatch(unittest.TestCase):
                         hdim=128,
                         pipeline="qr_tdm_sched",
                         bm0=bm0,
+                        bn0=128,
                         mask="s_mask" if masked else "s_no",
                         lse="f",
                         sink="f",
@@ -1366,6 +1700,55 @@ class TestCompiledGfx125D192Dispatch(unittest.TestCase):
                         ),
                         [expected],
                     )
+            # Sparse M64 grid (2 x 8 heads x 2 M64 tiles = 32 <= cus) with long K >= 4096*batch
+            # and K >= 4*max_q*batch takes M64xN256 on dense and unrestricted causal, while
+            # sliding windows, sub-threshold K, >1 M64 block/CU, or K pointers keep M64xN128.
+            n256_causal = dispatch.expected_id(
+                dtype=dtype,
+                mode="group",
+                hdim=128,
+                pipeline="qr_tdm_sched",
+                bm0=64,
+                bn0=256,
+                mask="s_mask",
+                lse="f",
+                sink="f",
+            )
+            n128_causal = dispatch.expected_id(
+                dtype=dtype,
+                mode="group",
+                hdim=128,
+                pipeline="qr_tdm_sched",
+                bm0=64,
+                bn0=128,
+                mask="s_mask",
+                lse="f",
+                sink="f",
+            )
+            base_n256 = dict(
+                dtype=dtype,
+                num_cus=256,
+                group=1,
+                hdim_q=128,
+                hdim_v=128,
+                seqlen_q=256,
+                max_seqlen_q=128,
+                seqlen_k=8192,
+                mask=2,
+                window_size_left=-1,
+                window_size_right=0,
+            )
+            self.assertEqual(dispatch.run(**base_n256), [n256_causal])
+            for fallback_override in (
+                dict(seqlen_k=8191),
+                dict(window_size_left=2047),
+                dict(num_cus=31),
+                dict(has_sk_ptr=1),
+                dict(has_cu_sk=1),
+            ):
+                self.assertEqual(
+                    dispatch.run(**{**base_n256, **fallback_override}), [n128_causal]
+                )
             batch = dispatch.expected_id(
                 dtype=dtype,
                 mode="batch",
@@ -1827,19 +2210,26 @@ class TestCompiledGfx125D64N128Dispatch(unittest.TestCase):
     def test_group_m64_grid_rule(self):
         # GFX125_D64_SCHED_M64_CONSTRAINT: group mode takes M64xN128 when the M128 grid
         # (2 sequences x 8 heads x Q tiles) is below the CU count, or equals it with
-        # max_seqlen_q >= 2048; a window does not matter for D64. Batch mode has no M64 tile.
+        # max_seqlen_q >= 2048 and either unrestricted causal or short total K <= 2*max_q*batch.
         dispatch, _ = self.compile()
         for dtype in ("bf16", "fp16"):
-            for max_q, cus, window, bm0 in (
-                (1920, 256, -1, 64),
-                (2047, 256, -1, 128),
-                (2048, 256, -1, 64),
-                (2049, 256, -1, 128),
-                (2047, 257, -1, 64),
-                (2048, 255, -1, 128),
-                (2048, 256, 2047, 64),
+            for max_q, sk, cus, window, bm0 in (
+                (1920, 8192, 256, -1, 64),
+                (2047, 8192, 256, -1, 128),
+                (2048, 8192, 256, -1, 64),
+                (2049, 8192, 256, -1, 128),
+                (2047, 8192, 257, -1, 64),
+                (2048, 8192, 255, -1, 128),
+                (2048, 8192, 256, 2047, 64),
+                (2048, 8193, 256, 2047, 64),
+                (2048, 8193, 256, 4096, 64),
+                (2048, 8193, 256, 4097, 128),
+                (2048, 8192, 256, 6000, 64),
+                (2048, 8193, 256, 6000, 128),
             ):
-                with self.subTest(dtype=dtype, max_q=max_q, cus=cus, window=window):
+                with self.subTest(
+                    dtype=dtype, max_q=max_q, sk=sk, cus=cus, window=window
+                ):
                     masked = window >= 0
                     self.assertEqual(
                         dispatch.run(
@@ -1849,7 +2239,7 @@ class TestCompiledGfx125D64N128Dispatch(unittest.TestCase):
                             | dict(
                                 group=1,
                                 seqlen_q=2 * max_q,
-                                seqlen_k=8192,
+                                seqlen_k=sk,
                                 max_seqlen_q=max_q,
                                 mask=2 if masked else 0,
                                 window_size_left=window,
@@ -1872,6 +2262,35 @@ class TestCompiledGfx125D64N128Dispatch(unittest.TestCase):
             self.assertEqual(
                 dispatch.run(dtype=dtype, **self.case()),
                 [self.sched_id(dispatch, dtype=dtype, bn0=128)],
+            )
+            # Logical K length pointers disqualify the short-K wide-window disjunct.
+            self.assertEqual(
+                dispatch.run(
+                    dtype=dtype,
+                    num_cus=256,
+                    **self.case()
+                    | dict(
+                        group=1,
+                        seqlen_q=4096,
+                        seqlen_k=8192,
+                        max_seqlen_q=2048,
+                        mask=2,
+                        window_size_left=6000,
+                        window_size_right=0,
+                        has_sk_ptr=1,
+                    ),
+                ),
+                [
+                    self.sched_id(
+                        dispatch,
+                        dtype=dtype,
+                        mode="group",
+                        spad="t",
+                        bn0=128,
+                        bm0=128,
+                        mask="s_mask",
+                    )
+                ],
             )
 
 
@@ -1948,13 +2367,18 @@ class TestGfx125V128Codegen(unittest.TestCase):
         )
         self.assertEqual({k.F_hdim for k in kernels}, selected_dims)
         m64 = _check_sched_m64_twins(self, kernels)
+        m256 = [k for k in kernels if k.F_tile.F_bm0 == 256]
         self.assertEqual(
-            len(kernels) - len(m64),
+            len(kernels) - len(m64) - len(m256),
             sum(
                 (
                     2 * {0: 12, 100: 8, 200: 4, 600: 12}[receipt]
                     if dim == 64
-                    else count * (2 if dim == 192 else 1)
+                    else (
+                        count * 2 + (0 if receipt == 100 else 4)
+                        if dim == 192
+                        else count
+                    )
                 )
                 for dim in selected_dims
             ),
@@ -2001,7 +2425,10 @@ class TestGfx125V128Codegen(unittest.TestCase):
             m64 = _check_sched_m64_twins(self, kernels)
             self.assertTrue(m64)
             for kernel in m64:
-                self.assertEqual(kernel.F_tile.F_occupancy, 3)
+                self.assertEqual(
+                    kernel.F_tile.F_occupancy,
+                    2 if kernel.F_tile.F_bn0 == 256 else 3,
+                )
                 self.assertEqual(kernel.F_pipeline.F_spad, "t")
                 self.assertEqual(kernel.F_pipeline.F_skpad, "t")
             # The M128 tiles below.
@@ -2650,12 +3077,16 @@ class TestGfx125V128Codegen(unittest.TestCase):
         )
         family = [k for k in kernels if k.F_pipeline.tag == "qr_tdm_sched"]
         m64 = _check_sched_m64_twins(self, family)
-        self.assertEqual(len(family) - len(m64), count)
+        m256 = [k for k in family if k.F_tile.F_bm0 == 256]
+        self.assertEqual(len(m256), 8 if receipt in (0, 600) else 4)
+        self.assertEqual(len(family) - len(m64) - len(m256), count)
         self.assertEqual(len(family), len(kernels))
         self.assertEqual(len({k.filename for k in kernels}), len(kernels))
         for kernel in family:
             self.assertEqual(kernel.F_hdim, 128)
-            self.assertEqual(kernel.F_tile.F_bn0, 128)
+            self.assertIn(
+                kernel.F_tile.F_bn0, (128, 256) if kernel.F_tile.F_bm0 == 64 else (128,)
+            )
             self.assertEqual(kernel.F_tile.F_bn1, 128)
             self.assertEqual(kernel.F_tile.F_bk0max, 128)
             self.assertEqual(kernel.F_tile.F_occupancy, 1)
@@ -2674,8 +3105,10 @@ class TestGfx125V128Codegen(unittest.TestCase):
             kernels.extend(selected)
         family = [k for k in kernels if k.F_pipeline.tag == "qr_tdm_sched"]
         m64 = _check_sched_m64_twins(self, family)
+        m256 = [k for k in family if k.F_tile.F_bm0 == 256]
         self.assertTrue(m64)
-        self.assertEqual(len(family) - len(m64), 48)
+        self.assertEqual(len(m256), 16)
+        self.assertEqual(len(family) - len(m64) - len(m256), 56)
         rule = KernelComponentFactoryGfx125.get_rules()[-1]
         for kernel in family:
             with self.subTest(shape=kernel.F_hdim, name=kernel.filename):
@@ -2764,8 +3197,8 @@ class TestGfx125V128Codegen(unittest.TestCase):
                     for tile in inventory[(hdim, 128)]
                     if factory.is_tile_supported_by_qr_tdm_sched(tile, hdim)
                 ]
-                # D128: M128xN128 and M64xN128; D192: N128 and N64.
-                self.assertEqual(len(tiles), 2)
+                # D128: M64xN256, M64xN128, M128xN128, M256xN128; D192: M64xN128, M64xN64, M128xN128, M128xN96, M128xN64.
+                self.assertEqual(len(tiles), 4 if hdim == 128 else 5)
                 for tile in tiles:
                     # Runtime selection does not change tile compatibility.
                     self.assertTrue(
@@ -2828,8 +3261,16 @@ class TestGfx125V128Codegen(unittest.TestCase):
             ["gfx1250"], "*d64_*16*_qr_tdm_sched_*", 600, [64], "simplified"
         )
         for kernel in d64_n128:
-            if kernel.F_tile.F_bn0 == 128:
-                candidates.setdefault((kernel.F_dtype, 64, 128, 64), kernel)
+            if kernel.F_tile.F_bn0 in (128, 256):
+                candidates.setdefault(
+                    (kernel.F_dtype, 64, kernel.F_tile.F_bn0, 64), kernel
+                )
+        _, d128_n256 = get_fwd_blobs(
+            ["gfx1250"], "*d128_*16*_qr_tdm_sched_*", 600, [128], "simplified"
+        )
+        for kernel in d128_n256:
+            if kernel.F_tile.F_bn0 == 256:
+                candidates.setdefault((kernel.F_dtype, 128, 256, 128), kernel)
         self.assertEqual(
             set(candidates),
             {
@@ -2838,11 +3279,13 @@ class TestGfx125V128Codegen(unittest.TestCase):
                 for head, n, v in (
                     (64, 64, 64),
                     (128, 128, 128),
+                    (128, 256, 128),
                     (192, 64, 128),
+                    (192, 96, 128),
                     (192, 128, 128),
                 )
             }
-            | {(dtype, 64, 128, 64) for dtype in ("bf16", "fp16")},
+            | {(dtype, 64, n, 64) for dtype in ("bf16", "fp16") for n in (128, 256)},
         )
         with tempfile.TemporaryDirectory(
             prefix="fmha-occupancy-contract-"
@@ -3042,7 +3485,9 @@ class TestCompiledGfx125V128Dispatch(unittest.TestCase):
         # The entry point hands FP8 inputs with MX scales to the MX instances.
         stub = """#include <iostream>
 #include <string>
-namespace ck_tile { struct stream_config {}; }
+using hipStream_t = void*;
+struct ScopedStreamDevice { explicit ScopedStreamDevice(hipStream_t) {} };
+namespace ck_tile { struct stream_config { hipStream_t stream_id_ = nullptr; }; }
 enum class quant_scale_enum { no_scale, pertensor, blockscale, kv_blockscale, mx, perhead };
 struct fmha_fwd_traits { std::string data_type; quant_scale_enum qscale_type; };
 struct fmha_fwd_args { int max_seqlen_q = 1; };
@@ -3269,9 +3714,26 @@ int main() {
                 lse="t" if lse else "f",
                 sink="f",
             )
-            candidate = dispatch.expected_id(pipeline="qr_tdm_sched", **features)
+            candidate = dispatch.expected_id(
+                pipeline="qr_tdm_sched", bm0=128, **features
+            )
             args = dict(hdim_q=128, group=0, mask=mask, lse=lse)
             self.assertEqual(dispatch.run(**args), [candidate])
+            if not mask:
+                m256_candidate = dispatch.expected_id(
+                    pipeline="qr_tdm_sched", bm0=256, **features
+                )
+                self.assertEqual(
+                    dispatch.run(
+                        batch=2,
+                        nhead_q=8,
+                        nhead_k=8,
+                        seqlen_q=16384,
+                        seqlen_k=16384,
+                        **args,
+                    ),
+                    [m256_candidate],
+                )
 
     def test_group_max_q_is_independent_of_member_length_and_head_ratio(self):
         pool, kernels = get_fwd_blobs(
@@ -3434,7 +3896,10 @@ int main() {
                             blocks < 256 or (blocks == 256 and size >= 2048)
                         )
                         candidate = dispatch.expected_id(
-                            pipeline="qr_tdm_sched", bm0=64 if m64 else 128, **features
+                            pipeline="qr_tdm_sched",
+                            bm0=64 if m64 else 128,
+                            bn0=128,
+                            **features,
                         )
                         fallback = dispatch.expected_id(
                             pipeline="qr_tdm",
@@ -3461,6 +3926,7 @@ int main() {
                 hdim=128,
                 pipeline="qr_tdm_sched",
                 bm0=64 if group else 128,
+                bn0=128,
                 mask="s_no",
                 lse="f",
                 sink="f",
@@ -3979,9 +4445,9 @@ class TestGfx125QrReplacement(unittest.TestCase):
                             seen.add(condition)
 
     def test_instance_budget(self):
-        # Padding-pruned inventory: gfx1250, receipt 0, --optdim=-1, no filter. The bounds are the
-        # counts (12408 / 17044, with the fp8 bm0=64 blockscale tiles) plus under 2% headroom; the
-        # default optdim build is much smaller. They allow further pruning while catching growth.
+        # Padding-pruned inventory: gfx1250, receipt 0, --optdim=-1, no filter. Current totals are
+        # 12,500 / 12,500 (simplified, exact cap with zero headroom after +16 D128 256x128 tiles)
+        # and 17,140 / 17,300 (generic, +16 D128 256x128 tiles and fp8 bm0=64 blockscale tiles).
         for mask, total in (
             ("simplified", 12500),
             ("generic", 17300),
@@ -4279,6 +4745,694 @@ class SplitKVDecodeDispatch(unittest.TestCase):
                 ],
                 receipt,
             )
+
+
+class TestQrTdmSchedTileDispatchAndSpanBounds(unittest.TestCase):
+    """Regression coverage for M64 vs M128 async O-span bounds, D64 M64xN256 contracts,
+    D192 64x64 mask-trait pruning, no_mask zero window_size_left, and D192 2-wave causal scope."""
+
+    def test_d192_m64_n64_emits_only_satisfiable_causal_mask_traits(self):
+        for mask_impl, expected_mask in (("simplified", "s_mask"), ("generic", "causal")):
+            _, kernels = get_fwd_blobs(
+                targets=["gfx1250"],
+                kernel_filter="*qr_tdm_sched*",
+                receipt=0,
+                optdim_list=[192],
+                mask_impl=mask_impl,
+            )
+            m64_n64 = [
+                k for k in kernels if k.F_tile.F_bm0 == 64 and k.F_tile.F_bn0 == 64
+            ]
+            self.assertEqual(len(m64_n64), 4)
+            for k in m64_n64:
+                self.assertEqual(k.F_pipeline.F_mask, expected_mask)
+
+    def test_v128_async_o_span_uses_tile_bm0_minus_one(self):
+        for hdim in (128, 192):
+            _, kernels = get_fwd_blobs(
+                targets=["gfx1250"],
+                kernel_filter="*qr_tdm_sched*",
+                receipt=0,
+                optdim_list=[hdim],
+                mask_impl="simplified",
+            )
+            self.assertTrue(kernels)
+            for k in kernels:
+                trait = k.api_trait()
+                cond = str(trait.constraint)
+                expected_max_row = k.F_tile.F_bm0 - 1
+                self.assertIn(
+                    f"{expected_max_row} * static_cast<uint64_t>(a.stride_o) * 2 + 256",
+                    cond,
+                )
+
+    @unittest.skipUnless(_HOST_CXX, "a C++17 host compiler is required")
+    def test_d64_m64_n256_inherits_d64_n128_and_generic_causal_contracts(self):
+        for mask_impl in ("simplified", "generic"):
+            pool, kernels = get_fwd_blobs(
+                targets=["gfx1250"],
+                kernel_filter="fmha_fwd_d64_bf16_group_*_nlogits_nbias_*_nlse_ndropout_nskip_nqscale_*_nsink",
+                receipt=0,
+                optdim_list=[64],
+                mask_impl=mask_impl,
+            )
+            dispatch = _CompiledDispatcher(self, pool, kernels)
+            by_id = {idx: k for k, idx in dispatch.kernel_ids}
+
+            # Eligible long-K group prefill selects b64x256 under simplified, and under generic when max_q >= 4096.
+            if mask_impl == "simplified":
+                sel = dispatch.run(
+                    hdim_q=64, hdim_v=64, group=1, batch=2, nhead_q=8, nhead_k=2,
+                    seqlen_q=256, max_seqlen_q=128, seqlen_k=9000, mask=2,
+                    window_size_left=-1, window_size_right=0,
+                )
+                self.assertEqual((by_id[sel[0]].F_pipeline.tag, by_id[sel[0]].F_tile.F_bm0, by_id[sel[0]].F_tile.F_bn0), ("qr_tdm_sched", 64, 256))
+
+                # batch == 0 must NOT select D64 M64xN256 or N128; falls back to N64.
+                sel_b0 = dispatch.run(
+                    hdim_q=64, hdim_v=64, group=1, batch=0, nhead_q=8, nhead_k=2,
+                    seqlen_q=256, max_seqlen_q=128, seqlen_k=9000, mask=2,
+                    window_size_left=-1, window_size_right=0,
+                )
+                self.assertEqual(by_id[sel_b0[0]].F_tile.F_bn0, 64)
+
+                # Short-Q masked BHSD (layout=1) with M128 blocks >= num_cus rejects N256 and N128 -> N64.
+                sel_bhsd = dispatch.run(
+                    hdim_q=64, hdim_v=64, group=1, batch=4, nhead_q=8, nhead_k=2,
+                    seqlen_q=4096, max_seqlen_q=1024, seqlen_k=16384, mask=2,
+                    window_size_left=-1, window_size_right=0, layout=1,
+                )
+                self.assertEqual(by_id[sel_bhsd[0]].F_tile.F_bn0, 64)
+            else:
+                # Generic causal below 4096 query rows must reject M64xN256 -> N64.
+                sel_short = dispatch.run(
+                    hdim_q=64, hdim_v=64, group=1, batch=2, nhead_q=8, nhead_k=2,
+                    seqlen_q=256, max_seqlen_q=128, seqlen_k=9000, mask=2,
+                    window_size_left=-1, window_size_right=0,
+                )
+                self.assertEqual(by_id[sel_short[0]].F_tile.F_bn0, 64)
+
+                # Generic causal at >= 4096 query rows within 2*num_cus M64 blocks selects M64xN256.
+                sel_long = dispatch.run(
+                    hdim_q=64, hdim_v=64, group=1, batch=2, nhead_q=4, nhead_k=2,
+                    seqlen_q=8192, max_seqlen_q=4096, seqlen_k=25000, mask=2,
+                    window_size_left=-1, window_size_right=0,
+                )
+                self.assertEqual((by_id[sel_long[0]].F_tile.F_bm0, by_id[sel_long[0]].F_tile.F_bn0), (64, 256))
+
+    @unittest.skipUnless(_HOST_CXX, "a C++17 host compiler is required")
+    def test_no_mask_zero_window_left_and_d192_two_wave_causal_scope(self):
+        # Zero-initialized window_size_left=0 with no_mask at 1 M128 block/CU, Q=2048 selects M64xN128.
+        for hdim in (64, 128):
+            pool, kernels = get_fwd_blobs(
+                targets=["gfx1250"],
+                kernel_filter=f"fmha_fwd_d{hdim}_bf16_group_*_qr_tdm_sched_*_nlse_*",
+                receipt=0,
+                optdim_list=[hdim],
+                mask_impl="simplified",
+            )
+            dispatch = _CompiledDispatcher(self, pool, kernels)
+            by_id = {idx: k for k, idx in dispatch.kernel_ids}
+            # batch=1, nhead_q=16, max_seqlen_q=2048 -> get_num_blocks(128) = 256 == num_cus; K=4096 (< 3*2048 so not N256).
+            sel = dispatch.run(
+                hdim_q=hdim, hdim_v=hdim, group=1, batch=1, nhead_q=16, nhead_k=2,
+                seqlen_q=2048, max_seqlen_q=2048, seqlen_k=4096, mask=0,
+                window_size_left=0, window_size_right=0,
+            )
+            self.assertEqual((by_id[sel[0]].F_tile.F_bm0, by_id[sel[0]].F_tile.F_bn0), (64, 128))
+
+        # D192 2-wave (512 M128 blocks == 2 * num_cus) Q=K=4096 selects N128 only for non-ragged square causal.
+        pool192, kernels192 = get_fwd_blobs(
+            targets=["gfx1250"],
+            kernel_filter="fmha_fwd_d192_bf16_*_qr_tdm_sched_*_nlse_*",
+            receipt=0,
+            optdim_list=[192],
+            mask_impl="simplified",
+        )
+        disp192 = _CompiledDispatcher(self, pool192, kernels192)
+        by_id192 = {idx: k for k, idx in disp192.kernel_ids}
+
+        # Batch square causal 4096x4096 at 512 blocks -> b128x128.
+        sel_batch_causal = disp192.run(
+            hdim_q=192, hdim_v=128, group=0, batch=1, nhead_q=16, nhead_k=2,
+            seqlen_q=4096, max_seqlen_q=4096, seqlen_k=4096, mask=2,
+            window_size_left=-1, window_size_right=0,
+        )
+        self.assertEqual((by_id192[sel_batch_causal[0]].F_tile.F_bm0, by_id192[sel_batch_causal[0]].F_tile.F_bn0), (128, 128))
+
+        # Single-sequence group square causal 4096x4096 at 512 blocks -> b128x128.
+        sel_grp_b1 = disp192.run(
+            hdim_q=192, hdim_v=128, group=1, batch=1, nhead_q=16, nhead_k=2,
+            seqlen_q=4096, max_seqlen_q=4096, seqlen_k=4096, mask=2,
+            window_size_left=-1, window_size_right=0,
+        )
+        self.assertEqual((by_id192[sel_grp_b1[0]].F_tile.F_bm0, by_id192[sel_grp_b1[0]].F_tile.F_bn0), (128, 128))
+
+        # Per-sequence logical Q pointer (seqlen_q_ptr != nullptr) on group batch=1 could pad Q ->
+        # must reject 2-wave N128 and stay on b128x64, matching cu_seqlen_q_ptr != nullptr.
+        sel_grp_sqptr = disp192.run(
+            hdim_q=192, hdim_v=128, group=1, batch=1, nhead_q=16, nhead_k=2,
+            seqlen_q=4096, max_seqlen_q=4096, seqlen_k=4096, mask=2,
+            window_size_left=-1, window_size_right=0, has_sq_ptr=1,
+        )
+        self.assertEqual((by_id192[sel_grp_sqptr[0]].F_tile.F_bm0, by_id192[sel_grp_sqptr[0]].F_tile.F_bn0), (128, 64))
+
+        # 2-wave no_mask 4096x4096 must NOT select N128 -> stays on b128x64.
+        sel_nomask = disp192.run(
+            hdim_q=192, hdim_v=128, group=0, batch=1, nhead_q=16, nhead_k=2,
+            seqlen_q=4096, max_seqlen_q=4096, seqlen_k=4096, mask=0,
+        )
+        self.assertEqual((by_id192[sel_nomask[0]].F_tile.F_bm0, by_id192[sel_nomask[0]].F_tile.F_bn0), (128, 64))
+
+        # Multi-batch group (batch=2, nhead_q=8 -> 512 blocks) where K == max_q * B could be ragged -> stays on b128x64.
+        sel_ragged = disp192.run(
+            hdim_q=192, hdim_v=128, group=1, batch=2, nhead_q=8, nhead_k=2,
+            seqlen_q=6000, max_seqlen_q=4096, seqlen_k=8192, mask=2,
+            window_size_left=-1, window_size_right=0,
+        )
+        self.assertEqual((by_id192[sel_ragged[0]].F_tile.F_bm0, by_id192[sel_ragged[0]].F_tile.F_bn0), (128, 64))
+
+    @unittest.skipUnless(_HOST_CXX, "a C++17 host compiler is required")
+    def test_new_group_no_mask_tiles_and_d192_exact_one_block_per_cu(self):
+        pool, kernels = get_fwd_blobs(
+            targets=["gfx1250"],
+            kernel_filter="fmha_fwd_d*_bf16_group_*_qr_tdm_sched_*_nlse_*",
+            receipt=0,
+            optdim_list=[64, 128, 192],
+            mask_impl="simplified",
+        )
+        dispatch = _CompiledDispatcher(self, pool, kernels)
+        by_id = {idx: k for k, idx in dispatch.kernel_ids}
+
+        # Dense (mask=0) group-mode coverage across all four newly emitted nmask tiles.
+        for hdim, hdim_v, nhead_q, nhead_k, sk, expected_bm0, expected_bn0 in (
+            (64, 64, 2, 1, 8500, 64, 256),
+            (128, 128, 2, 1, 8500, 64, 256),
+            (192, 128, 2, 1, 8500, 64, 128),
+            (192, 128, 160, 16, 8592, 128, 96),
+        ):
+            sel = dispatch.run(
+                hdim_q=hdim,
+                hdim_v=hdim_v,
+                group=1,
+                batch=2,
+                nhead_q=nhead_q,
+                nhead_k=nhead_k,
+                seqlen_q=256,
+                max_seqlen_q=128,
+                seqlen_k=sk,
+                mask=0,
+            )
+            k = by_id[sel[0]]
+            self.assertEqual(
+                (k.F_pipeline.tag, k.F_tile.F_bm0, k.F_tile.F_bn0, k.F_pipeline.F_mask),
+                ("qr_tdm_sched", expected_bm0, expected_bn0, "s_no"),
+            )
+
+        # Isolate GFX125_D192_SCHED_M64_CONSTRAINT at exact equality get_num_blocks(128) == num_cus
+        # (batch=1, nhead_q=16, max_seqlen_q=2048 -> 256 M128 blocks == 256 CUs):
+        sel_eq_short = dispatch.run(
+            hdim_q=192, hdim_v=128, group=1, batch=1, nhead_q=16, nhead_k=2,
+            seqlen_q=2048, max_seqlen_q=2048, seqlen_k=4096, mask=2,
+            window_size_left=-1, window_size_right=0,
+        )
+        self.assertEqual(
+            (by_id[sel_eq_short[0]].F_tile.F_bm0, by_id[sel_eq_short[0]].F_tile.F_bn0),
+            (64, 64),
+        )
+        sel_eq_long_k = dispatch.run(
+            hdim_q=192, hdim_v=128, group=1, batch=1, nhead_q=16, nhead_k=2,
+            seqlen_q=2048, max_seqlen_q=2048, seqlen_k=4097, mask=2,
+            window_size_left=-1, window_size_right=0,
+        )
+        self.assertEqual(
+            (by_id[sel_eq_long_k[0]].F_tile.F_bm0, by_id[sel_eq_long_k[0]].F_tile.F_bn0),
+            (128, 128),
+        )
+        # At get_num_blocks(128) == num_cus with max_seqlen_q = 2176 > 2048, stays on 128x128.
+        sel_eq_long_q = dispatch.run(
+            num_cus=272, hdim_q=192, hdim_v=128, group=1, batch=1, nhead_q=16, nhead_k=2,
+            seqlen_q=2176, max_seqlen_q=2176, seqlen_k=4096, mask=2,
+            window_size_left=-1, window_size_right=0,
+        )
+        self.assertEqual(
+            (by_id[sel_eq_long_q[0]].F_tile.F_bm0, by_id[sel_eq_long_q[0]].F_tile.F_bn0),
+            (128, 128),
+        )
+
+    @unittest.skipUnless(_HOST_CXX, "a C++17 host compiler is required")
+    def test_generic_causal_finite_left_window_and_shifted_right_fallback(self):
+        pool, kernels = get_fwd_blobs(
+            targets=["gfx1250"],
+            kernel_filter="fmha_fwd_d*_bf16_*_nlogits_nbias_mc_nlse_ndropout_nskip_nqscale_*_nsink",
+            receipt=0,
+            optdim_list=[128, 192],
+            mask_impl="generic",
+        )
+        dispatch = _CompiledDispatcher(self, pool, kernels)
+        by_id = {idx: k for k, idx in dispatch.kernel_ids}
+
+        # Finite lower-left window (window_size_left >= 0, window_size_right == 0) lands on the
+        # matching causal trait, where FmhaFwdKernel::IsSupportedArgument rejects it across ALL
+        # forward pipelines (both qr_tdm_sched and qr_tdm/qr_tdm_pingpong fallbacks).
+        sel_sched = dispatch.run(
+            hdim_q=192, hdim_v=128, group=1, batch=1, nhead_q=2, nhead_k=2,
+            seqlen_q=512, max_seqlen_q=512, seqlen_k=512, mask=1,
+            window_size_left=128, window_size_right=0,
+        )
+        self.assertEqual(by_id[sel_sched[0]].F_pipeline.tag, "qr_tdm_sched")
+
+        # Valid shifted-right causal (window_size_left < 0, window_size_right != 0) skips
+        # qr_tdm_sched in codegen and dispatches cleanly to qr_tdm's CausalMask fallback.
+        for group in (0, 1):
+            sel_shifted = dispatch.run(
+                hdim_q=128, hdim_v=128, group=group, batch=1, nhead_q=2, nhead_k=2,
+                seqlen_q=256, max_seqlen_q=256, seqlen_k=256, mask=1,
+                window_size_left=-1, window_size_right=16,
+            )
+            self.assertEqual(by_id[sel_shifted[0]].F_pipeline.tag, "qr_tdm")
+
+    @unittest.skipUnless(_HOST_CXX, "a C++17 host compiler is required")
+    def test_d128_m256_n128_dispatch_boundaries_and_seqtune(self):
+        pool, kernels = get_fwd_blobs(
+            targets=["gfx1250"],
+            kernel_filter="fmha_fwd_d128_bf16_*_nlogits_nbias_*_ndropout_nskip_nqscale_*_nsink",
+            receipt=0,
+            optdim_list=[128],
+            mask_impl="simplified",
+        )
+        dispatch = _CompiledDispatcher(self, pool, kernels)
+        by_id = {idx: k for k, idx in dispatch.kernel_ids}
+
+        def selected_tile(**kwargs):
+            sel = dispatch.run(hdim_q=128, hdim_v=128, **kwargs)
+            k = by_id[sel[0]]
+            return (k.F_pipeline.tag, k.F_tile.F_bm0, k.F_tile.F_bn0)
+
+        # Exact seqlen_k threshold in batch mode (256 M256 blocks == 256 CUs): 16383 -> M128, 16384 -> M256.
+        self.assertEqual(
+            selected_tile(
+                num_cus=256, group=0, batch=32, nhead_q=8, nhead_k=8,
+                seqlen_q=256, max_seqlen_q=256, seqlen_k=16383, mask=0,
+            ),
+            ("qr_tdm_sched", 128, 128),
+        )
+        self.assertEqual(
+            selected_tile(
+                num_cus=256, group=0, batch=32, nhead_q=8, nhead_k=8,
+                seqlen_q=256, max_seqlen_q=256, seqlen_k=16384, mask=0,
+            ),
+            ("qr_tdm_sched", 256, 128),
+        )
+        # Grid threshold get_num_blocks(256) >= num_cus: 255 blocks -> M128, 256 blocks -> M256.
+        self.assertEqual(
+            selected_tile(
+                num_cus=256, group=0, batch=15, nhead_q=17, nhead_k=17,
+                seqlen_q=256, max_seqlen_q=256, seqlen_k=16384, mask=0,
+            ),
+            ("qr_tdm_sched", 128, 128),
+        )
+        # seqtune on bm0=128 stays unconstrained ("true") even with max_bm0=256:
+        # group-mode max_seqlen_q=255 (< 256) with >=256 M128 blocks still dispatches to M128xN128!
+        self.assertEqual(
+            selected_tile(
+                num_cus=256, group=1, batch=64, nhead_q=8, nhead_k=8,
+                seqlen_q=64 * 255, max_seqlen_q=255, seqlen_k=64 * 16384, mask=0,
+            ),
+            ("qr_tdm_sched", 128, 128),
+        )
+        # Group-mode average K thresholds:
+        # - 1-wave grid (256 M256 blocks == num_cus): 16384 * batch
+        # - >= 2-wave grid (>= 512 M256 blocks): 8192 * batch
+        self.assertEqual(
+            selected_tile(
+                num_cus=256, group=1, batch=8, nhead_q=8, nhead_k=8,
+                seqlen_q=8 * 1024, max_seqlen_q=1024, seqlen_k=8 * 16384 - 1, mask=0,
+            ),
+            ("qr_tdm_sched", 128, 128),
+        )
+        self.assertEqual(
+            selected_tile(
+                num_cus=256, group=1, batch=8, nhead_q=8, nhead_k=8,
+                seqlen_q=8 * 1024, max_seqlen_q=1024, seqlen_k=8 * 16384, mask=0,
+            ),
+            ("qr_tdm_sched", 256, 128),
+        )
+        self.assertEqual(
+            selected_tile(
+                num_cus=256, group=1, batch=4, nhead_q=8, nhead_k=8,
+                seqlen_q=4 * 8192, max_seqlen_q=8192, seqlen_k=4 * 8192 - 1, mask=0,
+            ),
+            ("qr_tdm_sched", 128, 128),
+        )
+        self.assertEqual(
+            selected_tile(
+                num_cus=256, group=1, batch=4, nhead_q=8, nhead_k=8,
+                seqlen_q=4 * 8192, max_seqlen_q=8192, seqlen_k=4 * 8192, mask=0,
+            ),
+            ("qr_tdm_sched", 256, 128),
+        )
+        self.assertEqual(
+            selected_tile(
+                num_cus=256, group=1, batch=4, nhead_q=8, nhead_k=8,
+                seqlen_q=4 * 16384, max_seqlen_q=16384, seqlen_k=4 * 16384, mask=0,
+                has_sk_ptr=1,
+            ),
+            ("qr_tdm_sched", 128, 128),
+        )
+        self.assertEqual(
+            selected_tile(
+                num_cus=256, group=1, batch=4, nhead_q=8, nhead_k=8,
+                seqlen_q=4 * 16384, max_seqlen_q=16384, seqlen_k=4 * 16384, mask=0,
+                has_cu_sk=1,
+            ),
+            ("qr_tdm_sched", 128, 128),
+        )
+        # Causal mask: < 20-wave 16k square Causal stays on 2-WG/CU M128xN128 on 256-CU (2048 < 5120),
+        # while >= 20-wave 16k Causal (e.g. 96-CU: 2048 >= 1920) and long-prefix chunked Causal
+        # (prefix >= 24576 outside 256-CU <= 512-block GroupWgpL2) dispatch to M256xN128.
+        self.assertEqual(
+            selected_tile(
+                num_cus=256, group=0, batch=4, nhead_q=8, nhead_k=8,
+                seqlen_q=16384, max_seqlen_q=16384, seqlen_k=16384, mask=2,
+                window_size_left=-1, window_size_right=0,
+            ),
+            ("qr_tdm_sched", 128, 128),
+        )
+        self.assertEqual(
+            selected_tile(
+                num_cus=96, group=0, batch=4, nhead_q=8, nhead_k=8,
+                seqlen_q=16384, max_seqlen_q=16384, seqlen_k=16384, mask=2,
+                window_size_left=-1, window_size_right=0,
+            ),
+            ("qr_tdm_sched", 256, 128),
+        )
+        self.assertEqual(
+            selected_tile(
+                num_cus=256, group=1, batch=1, nhead_q=16, nhead_k=2,
+                seqlen_q=8192, max_seqlen_q=8192, seqlen_k=73728, mask=2,
+                window_size_left=-1, window_size_right=0,
+            ),
+            ("qr_tdm_sched", 128, 128),
+        )
+        self.assertEqual(
+            selected_tile(
+                num_cus=96, group=1, batch=1, nhead_q=16, nhead_k=2,
+                seqlen_q=8192, max_seqlen_q=8192, seqlen_k=40960, mask=2,
+                window_size_left=-1, window_size_right=0,
+            ),
+            ("qr_tdm_sched", 256, 128),
+        )
+        self.assertEqual(
+            selected_tile(
+                num_cus=256, group=1, batch=4, nhead_q=16, nhead_k=2,
+                seqlen_q=4 * 16384, max_seqlen_q=16384, seqlen_k=4 * 65536, mask=2,
+                window_size_left=-1, window_size_right=0,
+            ),
+            ("qr_tdm_sched", 256, 128),
+        )
+        for mask_val in (1, 2):
+            self.assertEqual(
+                selected_tile(
+                    num_cus=256, group=0, batch=2, nhead_q=8, nhead_k=8,
+                    seqlen_q=32767, max_seqlen_q=32767, seqlen_k=32768, mask=mask_val,
+                    window_size_left=-1, window_size_right=0,
+                ),
+                ("qr_tdm_sched", 128, 128),
+            )
+            self.assertEqual(
+                selected_tile(
+                    num_cus=256, group=0, batch=2, nhead_q=8, nhead_k=8,
+                    seqlen_q=32768, max_seqlen_q=32768, seqlen_k=32767, mask=mask_val,
+                    window_size_left=-1, window_size_right=0,
+                ),
+                ("qr_tdm_sched", 128, 128),
+            )
+            self.assertEqual(
+                selected_tile(
+                    num_cus=256, group=0, batch=2, nhead_q=8, nhead_k=8,
+                    seqlen_q=32768, max_seqlen_q=32768, seqlen_k=32768, mask=mask_val,
+                    window_size_left=-1, window_size_right=0,
+                ),
+                ("qr_tdm_sched", 256, 128),
+            )
+        # Group-mode Causal average Q/K >= 32768 * batch.
+        self.assertEqual(
+            selected_tile(
+                num_cus=256, group=1, batch=2, nhead_q=8, nhead_k=8,
+                seqlen_q=2 * 32768 - 1, max_seqlen_q=32768, seqlen_k=2 * 32768, mask=2,
+                window_size_left=-1, window_size_right=0,
+            ),
+            ("qr_tdm_sched", 128, 128),
+        )
+        self.assertEqual(
+            selected_tile(
+                num_cus=256, group=1, batch=2, nhead_q=8, nhead_k=8,
+                seqlen_q=2 * 32768, max_seqlen_q=32768, seqlen_k=2 * 32768, mask=2,
+                window_size_left=-1, window_size_right=0,
+            ),
+            ("qr_tdm_sched", 256, 128),
+        )
+        # Sliding-window SWA boundary: window_size_left <= 16383 stays on M128, >= 16384 selects M256;
+        # at 16384 Q/K, wide SWA requires >= 20 waves (staying on M128 at 8 waves on 256-CU and
+        # selecting M256 at 21.3 waves on 96-CU);
+        # non-zero window_size_right or window_generic (mask=3) stays on M128.
+        self.assertEqual(
+            selected_tile(
+                num_cus=256, group=0, batch=4, nhead_q=8, nhead_k=8,
+                seqlen_q=16384, max_seqlen_q=16384, seqlen_k=16384, mask=2,
+                window_size_left=16384, window_size_right=0,
+            ),
+            ("qr_tdm_sched", 128, 128),
+        )
+        self.assertEqual(
+            selected_tile(
+                num_cus=96, group=0, batch=4, nhead_q=8, nhead_k=8,
+                seqlen_q=16384, max_seqlen_q=16384, seqlen_k=16384, mask=2,
+                window_size_left=16384, window_size_right=0,
+            ),
+            ("qr_tdm_sched", 256, 128),
+        )
+        self.assertEqual(
+            selected_tile(
+                num_cus=256, group=0, batch=2, nhead_q=8, nhead_k=8,
+                seqlen_q=32768, max_seqlen_q=32768, seqlen_k=32768, mask=2,
+                window_size_left=16383, window_size_right=0,
+            ),
+            ("qr_tdm_sched", 128, 128),
+        )
+        self.assertEqual(
+            selected_tile(
+                num_cus=256, group=0, batch=2, nhead_q=8, nhead_k=8,
+                seqlen_q=32768, max_seqlen_q=32768, seqlen_k=32768, mask=2,
+                window_size_left=16384, window_size_right=0,
+            ),
+            ("qr_tdm_sched", 256, 128),
+        )
+        self.assertEqual(
+            selected_tile(
+                num_cus=256, group=0, batch=2, nhead_q=8, nhead_k=8,
+                seqlen_q=32768, max_seqlen_q=32768, seqlen_k=32768, mask=2,
+                window_size_left=16384, window_size_right=1,
+            ),
+            ("qr_tdm_sched", 128, 128),
+        )
+        self.assertEqual(
+            selected_tile(
+                num_cus=256, group=0, batch=2, nhead_q=8, nhead_k=8,
+                seqlen_q=32768, max_seqlen_q=32768, seqlen_k=32768, mask=3,
+                window_size_left=24576, window_size_right=0,
+            ),
+            ("qr_tdm_sched", 128, 128),
+        )
+
+        # Under -m generic, M256xN128 emits no/mc only (no unreachable mg traits).
+        gen_pool, gen_kernels = get_fwd_blobs(
+            targets=["gfx1250"],
+            kernel_filter="fmha_fwd_d128_bf16_*_b256x128*_*",
+            receipt=0,
+            optdim_list=[128],
+            mask_impl="generic",
+        )
+        self.assertEqual(
+            sorted({k.F_pipeline.F_mask for k in gen_kernels}),
+            ["causal", "no"],
+        )
+        self.assertEqual(len(gen_kernels), 8)
+        self.assertTrue(gen_pool.pool)
+
+        # Multi-GPU peer-stream dispatch: when the calling thread sits on GPU 0 (256 CUs or gfx942)
+        # and s.stream_id_ targets GPU 1 (96 CUs on gfx1250), both GetFmhaFwdCuXccTopology and
+        # get_device_name resolve GPU 1's stream rather than the calling thread's current device.
+        # B=1, H=8, Sq=3072 -> 8 * 12 = 96 M256 blocks (< 256 on GPU 0 -> M128, >= 96 on GPU 1 -> M256).
+        self.assertEqual(
+            selected_tile(
+                num_cus=256,
+                group=0,
+                batch=1,
+                nhead_q=8,
+                nhead_k=8,
+                seqlen_q=3072,
+                max_seqlen_q=3072,
+                seqlen_k=16384,
+                mask=0,
+            ),
+            ("qr_tdm_sched", 128, 128),
+        )
+        for default_tok in ("legacy", "per_thread"):
+            tok_id = dispatch.run(
+                device="gfx1250",
+                num_cus=256,
+                default_stream=default_tok,
+                hdim_q=128,
+                hdim_v=128,
+                layout=0,
+                group=0,
+                batch=1,
+                nhead_q=8,
+                nhead_k=8,
+                seqlen_q=3072,
+                max_seqlen_q=3072,
+                seqlen_k=16384,
+                mask=0,
+            )[0]
+            tok_k = by_id[tok_id]
+            self.assertEqual(
+                (tok_k.F_pipeline.tag, tok_k.F_tile.F_bm0, tok_k.F_tile.F_bn0),
+                ("qr_tdm_sched", 128, 128),
+            )
+        peer_id_96 = dispatch.run(
+            device="gfx1250",
+            num_cus=256,
+            stream_num_cus=96,
+            hdim_q=128,
+            hdim_v=128,
+            layout=0,
+            group=0,
+            batch=1,
+            nhead_q=8,
+            nhead_k=8,
+            seqlen_q=3072,
+            max_seqlen_q=3072,
+            seqlen_k=16384,
+            mask=0,
+        )[0]
+        peer_k96 = by_id[peer_id_96]
+        self.assertEqual(
+            (peer_k96.F_pipeline.tag, peer_k96.F_tile.F_bm0, peer_k96.F_tile.F_bn0),
+            ("qr_tdm_sched", 256, 128),
+        )
+        # Heterogeneous peer stream: current thread on gfx942 (-1), peer stream on gfx1250 (dispatches).
+        self.assertEqual(
+            dispatch.run(
+                device="gfx942",
+                num_cus=256,
+                hdim_q=128,
+                hdim_v=128,
+                layout=0,
+                group=0,
+                batch=1,
+                nhead_q=8,
+                nhead_k=8,
+                seqlen_q=3072,
+                max_seqlen_q=3072,
+                seqlen_k=16384,
+                mask=0,
+            )[0],
+            -1,
+        )
+        self.assertEqual(
+            dispatch.run(
+                device="gfx942",
+                num_cus=256,
+                stream_device="gfx1250",
+                stream_num_cus=96,
+                hdim_q=128,
+                hdim_v=128,
+                layout=0,
+                group=0,
+                batch=1,
+                nhead_q=8,
+                nhead_k=8,
+                seqlen_q=3072,
+                max_seqlen_q=3072,
+                seqlen_k=16384,
+                mask=0,
+            )[0],
+            peer_id_96,
+        )
+
+        # End-to-end compile+run verification of generated kernel launcher forwarding `(a, s)` into
+        # `{F_kargs_creator}<k_>(a, s)` across both 01_fmha codegen and dispatcher/codegen/fmha.
+        sample_src = next(k for k in kernels if k.F_pipeline.tag == "qr_tdm_sched").render()
+        self.assertIn("fmha_fwd_create_kargs_and_grids<k_>(a, s);", sample_src)
+        dispatcher_codegen = (
+            _CK_ROOT / "dispatcher" / "codegen" / "fmha" / "codegen.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn('"fmha_fwd_create_kargs_and_grids"}<k_>(a, s);', dispatcher_codegen)
+        launcher_start = sample_src.index("template<>\nfloat fmha_fwd_<")
+        launcher_end = sample_src.index("#endif", launcher_start)
+        rendered_launcher = sample_src[launcher_start:launcher_end]
+        if _HOST_CXX:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                probe_cpp = Path(tmpdir) / "launcher_stream_probe.cpp"
+                probe_bin = Path(tmpdir) / "launcher_stream_probe"
+                probe_cpp.write_text(
+                    """#include <cassert>
+#include <cstdint>
+#include <iostream>
+#include <utility>
+using hipStream_t = void*;
+struct dim3 { int x = 1, y = 1, z = 1; };
+namespace ck_tile {
+using index_t = int;
+struct gfx125_t {};
+struct stream_config { hipStream_t stream_id_ = nullptr; int log_level_ = 0; };
+inline void CK_TILE_ERROR(const char*) {}
+template <int, typename, typename K, typename G, typename B, typename Kargs>
+auto make_kernel(K, G, B, int, Kargs kargs) { return kargs; }
+template <typename Kargs>
+float launch_kernel(const stream_config&, Kargs kargs) { return kargs.saw_peer ? 42.0f : 7.0f; }
+}
+struct fmha_fwd_args { const char** selected_kernel_name = nullptr; };
+struct fmha_pipeline_problem { static constexpr int kBlockPerCu = 1; };
+struct fmha_kernel {
+    struct Kargs { bool saw_peer = false; };
+    static constexpr int kBlockPerCu = 1;
+    static dim3 BlockSize() { return {}; }
+    static bool IsSupportedArgument(Kargs, dim3) { return true; }
+    static Kargs MakeKargsImpl(hipStream_t stream = nullptr) {
+        return Kargs{stream == reinterpret_cast<hipStream_t>(std::uintptr_t{0x200})};
+    }
+};
+struct trait {};
+template <typename, typename>
+float fmha_fwd_(const ck_tile::stream_config&, fmha_fwd_args);
+template <typename K>
+auto fmha_fwd_create_kargs_and_grids(fmha_fwd_args, const ck_tile::stream_config& s = {}) {
+    return std::pair<typename K::Kargs, dim3>{K::MakeKargsImpl(s.stream_id_), dim3{}};
+}
+"""
+                    + rendered_launcher
+                    + """
+int main() {
+    const char* kname = nullptr;
+    fmha_fwd_args a{&kname};
+    assert((fmha_fwd_<trait, ck_tile::gfx125_t>(ck_tile::stream_config{}, a) == 7.0f));
+    assert(kname != nullptr);
+    assert((fmha_fwd_<trait, ck_tile::gfx125_t>(
+                ck_tile::stream_config{reinterpret_cast<hipStream_t>(std::uintptr_t{0x200})}, a) ==
+            42.0f));
+    return 0;
+}
+""",
+                    encoding="utf-8",
+                )
+                subprocess.run(
+                    [_HOST_CXX, "-std=c++17", "-O2", str(probe_cpp), "-o", str(probe_bin)],
+                    check=True,
+                )
+                subprocess.run([str(probe_bin)], check=True)
 
 
 if __name__ == "__main__":

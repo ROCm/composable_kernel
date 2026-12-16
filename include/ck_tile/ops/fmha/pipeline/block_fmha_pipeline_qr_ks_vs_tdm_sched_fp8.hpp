@@ -89,6 +89,8 @@ struct BlockFmhaPipelineQRKSVSTdmSchedFp8
     static constexpr bool kHasSink           = Problem::kHasSink;
     static constexpr bool kEnableVirtualSink = EnableVirtualSink_;
     static constexpr auto QScaleEnum         = Problem::QScaleEnum;
+    static constexpr float kLog2e            = detail::kFmhaTdmLog2e;
+    static constexpr float kInvLog2e         = detail::kFmhaTdmInvLog2e;
     // Query rows fold the heads of one KV head: row = g * seqlen_q + s.
     static constexpr bool kMergeHeads = Problem::kMergeNumHeadGroupsSeqLenQ;
 
@@ -2023,30 +2025,37 @@ struct BlockFmhaPipelineQRKSVSTdmSchedFp8
             };
 
             auto load_next_k = [&]() {
-                // Fixed boundary: the next K TDM transfer follows softmax.
-                if constexpr(kMx) // raw async scale loads, as above
-                    __builtin_amdgcn_s_wait_asynccnt(0);
-                block_sync_lds<v_lds_insts>();
-                if constexpr(kMx)
-                {
-                    CompilerMemoryFence();
-                    ReadMxScalesFromLds(MxScaleLanePtr(mx_k_read), k_scales);
-                    PadMxKScales(k_scales);
-                    ReadMxScalesFromLds(MxScaleLanePtr(mx_v_read), v_scales);
-                }
-                // The K transfer here feeds iteration i+2, beyond the already prefetched K1.
-                if constexpr(kHasSink)
-                {
-                    if(i_total_loops == num_sink_loop - 2 && i_total_loops + 2 < num_total_loop)
-                        move_tile_window(k_dram_window, {logical_seqlen_k_start - sink_seq_end, 0});
-                }
-                move_tile_window(k_dram_window, {kN0, 0});
-                if constexpr(kLdsSegSplit)
-                    k_lds_write_window.set_bottom_tensor_view_data_ptr(
-                        k_seg(k_lds_cur_ptr, seg_write));
-                else
-                    k_lds_write_window.set_bottom_tensor_view_data_ptr(k_lds_cur_ptr);
-                LoadTileTdmInLoop(tdm_config_k, k_lds_write_window, k_dram_window);
+                Schedule::template RunNextK<Mode>(
+                    [&]() { s_wait_tensorcnt<Policy::kVPrefetchTensorCount>(); },
+                    [&]() {
+                        // Fixed boundary: the next K TDM transfer follows softmax.
+                        if constexpr(kMx) // raw async scale loads, as above
+                            __builtin_amdgcn_s_wait_asynccnt(0);
+                        block_sync_lds<v_lds_insts>();
+                        if constexpr(kMx)
+                        {
+                            CompilerMemoryFence();
+                            ReadMxScalesFromLds(MxScaleLanePtr(mx_k_read), k_scales);
+                            PadMxKScales(k_scales);
+                            ReadMxScalesFromLds(MxScaleLanePtr(mx_v_read), v_scales);
+                        }
+                        // The K transfer here feeds iteration i+2, beyond the already prefetched
+                        // K1.
+                        if constexpr(kHasSink)
+                        {
+                            if(i_total_loops == num_sink_loop - 2 &&
+                               i_total_loops + 2 < num_total_loop)
+                                move_tile_window(k_dram_window,
+                                                 {logical_seqlen_k_start - sink_seq_end, 0});
+                        }
+                        move_tile_window(k_dram_window, {kN0, 0});
+                        if constexpr(kLdsSegSplit)
+                            k_lds_write_window.set_bottom_tensor_view_data_ptr(
+                                k_seg(k_lds_cur_ptr, seg_write));
+                        else
+                            k_lds_write_window.set_bottom_tensor_view_data_ptr(k_lds_cur_ptr);
+                        LoadTileTdmInLoop(tdm_config_k, k_lds_write_window, k_dram_window);
+                    });
             };
 
             auto advance_iteration = [&]() {
@@ -2176,11 +2185,11 @@ struct BlockFmhaPipelineQRKSVSTdmSchedFp8
                     constexpr auto i_idx = make_tuple(idx0);
                     if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS)
                     {
-                        lse_acc(i_idx) = m_[i_idx] / C_LOG2E + log(l_[i_idx]);
+                        lse_acc(i_idx) = m_[i_idx] * kInvLog2e + log(l_[i_idx]);
                     }
                     else
                     {
-                        lse_acc(i_idx) = m_[i_idx] * scale_of(i_idx) / C_LOG2E + log(l_[i_idx]);
+                        lse_acc(i_idx) = m_[i_idx] * scale_of(i_idx) * kInvLog2e + log(l_[i_idx]);
                     }
                 });
 
@@ -2212,7 +2221,7 @@ struct BlockFmhaPipelineQRKSVSTdmSchedFp8
                 auto lse_acc =
                     make_static_distributed_tensor<LSEDataType>(m.get_tile_distribution());
                 const float sink_natural = sink_v * scale_s;
-                const float sink_log2    = sink_natural * C_LOG2E;
+                const float sink_log2    = sink_natural * kLog2e;
                 sweep_tile_span(o_spans[I0], [&](auto idx0) {
                     constexpr auto i_idx         = make_tuple(idx0);
                     const float row_sink_natural = [&] {
@@ -2222,8 +2231,7 @@ struct BlockFmhaPipelineQRKSVSTdmSchedFp8
                         else
                             return sink_natural;
                     }();
-                    const float row_sink_log2 =
-                        kMergeHeads ? row_sink_natural * C_LOG2E : sink_log2;
+                    const float row_sink_log2 = kMergeHeads ? row_sink_natural * kLog2e : sink_log2;
                     float output_scale;
                     float merged_lse;
                     if(__builtin_isnan(row_sink_natural))
@@ -2247,7 +2255,7 @@ struct BlockFmhaPipelineQRKSVSTdmSchedFp8
                         const float sink_weight = SplitSoftmax::Exp2(row_sink_log2 - merged_max);
                         const float merged_sum = __builtin_fmaf(l[i_idx], real_weight, sink_weight);
                         output_scale           = real_weight / merged_sum;
-                        merged_lse             = merged_max / C_LOG2E + log(merged_sum);
+                        merged_lse             = merged_max * kInvLog2e + log(merged_sum);
                     }
                     if constexpr(kStoreLSE)
                         lse_acc(i_idx) = merged_lse;

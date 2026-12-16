@@ -14,6 +14,9 @@ namespace ck_tile {
 
 namespace detail {
 
+inline constexpr float kFmhaTdmLog2e    = log2e_v<float>;
+inline constexpr float kFmhaTdmInvLog2e = static_cast<float>(1.0 / C_LOG2E);
+
 template <typename Geometry, typename Tails, index_t... Stages>
 CK_TILE_HOST_DEVICE constexpr bool fmha_tdm_sched_valid_qk_tails(sequence<Stages...>)
 {
@@ -249,14 +252,22 @@ struct FmhaTdmSchedSupportedGeometry
                      (Geometry::kN == 64 || Geometry::kN == 128)) ||
                     (Geometry::kHeadDimQK == 128 && Geometry::kDv == 128 && Geometry::kN == 128) ||
                     (Geometry::kHeadDimQK == 192 && Geometry::kDv == 128 &&
-                     (Geometry::kN == 64 || Geometry::kN == 128)))) ||
-                      (Geometry::kM == 64 && Geometry::kN == 128 &&
-                       ((Geometry::kHeadDimQK == 64 && Geometry::kDv == 64) ||
-                        (Geometry::kHeadDimQK == 128 && Geometry::kDv == 128))),
+                     (Geometry::kN == 64 || Geometry::kN == 96 || Geometry::kN == 128)))) ||
+                      (Geometry::kM == 64 &&
+                       (((Geometry::kN == 128 || Geometry::kN == 256) &&
+                         Geometry::kHeadDimQK == 64 && Geometry::kDv == 64) ||
+                        ((Geometry::kN == 128 || Geometry::kN == 256) &&
+                         Geometry::kHeadDimQK == 128 && Geometry::kDv == 128) ||
+                        (Geometry::kHeadDimQK == 192 && Geometry::kDv == 128 &&
+                         (Geometry::kN == 64 || Geometry::kN == 128)))) ||
+                      (Geometry::kM == 256 && Geometry::kHeadDimQK == 128 && Geometry::kDv == 128 &&
+                       Geometry::kN == 128),
                   "qr_tdm_sched supports M128 D64/V64 N64/N128, D128/V128 N128, D192/V128 "
-                  "N64/N128, or M64 D64/V64 N128, D128/V128 N128");
-    static_assert(Geometry::kWaves == 4 && Geometry::kWaveSize == 32,
-                  "qr_tdm_sched requires four wave32 waves");
+                  "N64/N96/N128, M64 D64/V64 N128/N256, D128/V128 N128/N256, D192/V128 N64/N128, "
+                  "or M256 D128/V128 N128");
+    static_assert(Geometry::kWaveSize == 32 && ((Geometry::kM <= 128 && Geometry::kWaves == 4) ||
+                                                (Geometry::kM == 256 && Geometry::kWaves == 8)),
+                  "qr_tdm_sched requires four wave32 waves (or eight wave32 waves on M256)");
     static_assert(Geometry::kQkWmmaK == 32 && Geometry::kPvWmmaK == 32,
                   "qr_tdm_sched supports only native K32 WMMA geometry");
     static_assert(Geometry::kQkStages == Geometry::kN / 32 &&

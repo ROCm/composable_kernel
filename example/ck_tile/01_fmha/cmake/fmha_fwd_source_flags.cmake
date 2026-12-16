@@ -24,8 +24,12 @@ function(ck_tile_fmha_fwd_get_source_compile_options fwd_blob_name out_var)
      OR fwd_blob_name MATCHES "^fmha_fwd_d64_[a-z0-9]+_.*_qr_tdm_fp8_sched_.*_(nqscale|pertensor|perhead)_ntrload_.*_gfx125\\.cpp$")
     list(APPEND compile_options -mllvm -amdgpu-codegenprepare-force-break-large-phis)
   endif()
-  # D128/D256 MX instances keep the scale copy's uniform branches free of StructurizeCFG flow flags.
-  if(fwd_blob_name MATCHES "^fmha_fwd_d(128|256)_mxfp8[a-z0-9]*_.*_qr_tdm_fp8_sched_.*_gfx125\\.cpp$")
+  # D128/D256 MX instances and D128 {256,128}x128 qr_tdm_sched instances keep wave-uniform
+  # branches (scale copy / LO-vs-HI wave specialization / 256-CU WGP-L2 dispatch) free of
+  # StructurizeCFG flow blocks so older clang 24 builds (ROCm 10.1/10.2) stay within the
+  # 512-VGPR 2-waves/SIMD budget with zero scratch spills.
+  if(fwd_blob_name MATCHES "^fmha_fwd_d(128|256)_mxfp8[a-z0-9]*_.*_qr_tdm_fp8_sched_.*_gfx125\\.cpp$"
+     OR fwd_blob_name MATCHES "^fmha_fwd_d128_(fp16|bf16)_.*_b(256|128)x128.*_qr_tdm_sched_.*_gfx125\\.cpp$")
     list(APPEND compile_options -mllvm -structurizecfg-skip-uniform-regions)
   endif()
   # D256 non-MX instances allocate better with the dummy register allocation priority advisor.

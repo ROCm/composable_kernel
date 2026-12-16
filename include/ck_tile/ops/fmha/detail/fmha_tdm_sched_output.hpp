@@ -111,8 +111,12 @@ CK_TILE_DEVICE void fmha_tdm_sched_store_o_tile_async_from_lds(void* o_lds,
     constexpr index_t kVec            = AsyncStoreBytes / sizeof(ODataType);
     constexpr index_t kLdsRowElems    = kN + kVec;
     constexpr index_t kStoresPerBurst = 8;
-    static_assert(kM * kLdsRowElems * sizeof(ODataType) <= FmhaPipeline::Policy::kKFootprintBytes,
-                  "O staging must fit in the K0 slot");
+    static_assert(FmhaPipeline::Policy::kLdsOffsetK1 ==
+                      FmhaPipeline::Policy::kLdsOffsetK0 + FmhaPipeline::Policy::kKFootprintBytes,
+                  "K1 must immediately follow K0 in LDS for contiguous O staging");
+    static_assert(kM * kLdsRowElems * sizeof(ODataType) <=
+                      2 * FmhaPipeline::Policy::kKFootprintBytes,
+                  "O staging must fit in the dead K0+K1 LDS slots");
     static_assert(kLdsRowElems * sizeof(ODataType) % AsyncStoreBytes == 0);
     static_assert(FmhaPipeline::Policy::GetLdsOffsetK0() % AsyncStoreBytes == 0);
 
@@ -132,7 +136,7 @@ CK_TILE_DEVICE void fmha_tdm_sched_store_o_tile_async_from_lds(void* o_lds,
     static_assert(kMIter * kMWarp * kWarpM == kM && kMWarp * kLanes == FmhaPipeline::kBlockSize);
     static_assert(kLanes % kChunks == 0 && kWarpM % kRowsPerStore == 0);
 
-    // K0 is reused: wait for every wave's TDM writes and LDS reads of it.
+    // K0 and K1 are reused: wait for every wave's TDM writes and LDS reads of them.
     s_wait_tensorcnt<0>();
     block_sync_lds<0>();
 
@@ -148,6 +152,7 @@ CK_TILE_DEVICE void fmha_tdm_sched_store_o_tile_async_from_lds(void* o_lds,
                                          o_acc_tile.get_tile_distribution());
     store_tile(o_lds_window, cast_tile<ODataType>(o_acc_tile));
     s_wait_dscnt<0>();
+    lds_flush(o_lds);
 
     const index_t i_wave = get_warp_id();
     const index_t i_lane = get_lane_id();

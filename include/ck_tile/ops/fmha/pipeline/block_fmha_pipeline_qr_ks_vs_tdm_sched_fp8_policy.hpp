@@ -68,6 +68,7 @@ struct BlockFmhaPipelineQRKSVSTdmSchedFp8Policy : BlockFmhaPipelineQRKSVSTdmDefa
     static constexpr index_t kVFootprintBytes =
         kVFootprintElements * sizeof(typename Geometry::VDataType);
     // The output rescale is fused into softmax part 2; taking the early slot skips the post pass.
+    static constexpr bool kStreamOutputRescale     = false;
     static constexpr bool kEarlyOutputRescale      = true;
     static constexpr bool kLeadFirstLoad           = false;
     static constexpr index_t kKPrefetchTensorCount = Tuning::kKWait;
@@ -488,6 +489,12 @@ struct BlockFmhaPipelineQRKSVSTdmSchedFp8Policy : BlockFmhaPipelineQRKSVSTdmDefa
     {
         return !Problem::kHasSink && Problem::BiasEnum == BlockAttentionBiasEnum::NO_BIAS &&
                Problem::BlockFmhaShape::Gemm0BlockWarps::at(number<1>{}) == 1;
+    }
+
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr bool FuseNextKBarrier()
+    {
+        return false;
     }
 
     // Max of N values by max3 levels; a two-value remainder carries to the next level.
