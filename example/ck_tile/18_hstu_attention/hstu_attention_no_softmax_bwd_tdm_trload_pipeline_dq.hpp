@@ -404,12 +404,17 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ
                             move_tile_window(v_dram_window, {kN0Sub, 0});
                         }
 
+                        // dsilu(S) only depends on S, not on dP, so it is computed here, in the
+                        // prologue hook of the last Gemm2, rather than after Gemm2. The sched
+                        // barriers around the hook let VALU/TRANS cross, so the scale/tanh/fma
+                        // work can be interleaved with the Gemm2 WMMAs. pcomp_tile is overwritten
+                        // in place with dsilu(S) (S itself is not needed afterwards).
                         if constexpr(kHasBias)
                         {
                             const auto bias_tile = load_tile(bias_dram_window);
                             tile_elementwise_inout(
-                                [&scale_s](auto& x, const auto& y) {
-                                    x = x * scale_s + type_convert<CompDataType>(y);
+                                [&scale_s, &f_dsilu](auto& x, const auto& y) {
+                                    x = f_dsilu(x * scale_s + type_convert<CompDataType>(y));
                                 },
                                 pcomp_tile,
                                 bias_tile);
@@ -417,8 +422,9 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ
                         }
                         else
                         {
-                            tile_elementwise_inout([&scale_s](auto& x) { x = x * scale_s; },
-                                                   pcomp_tile);
+                            tile_elementwise_inout(
+                                [&scale_s, &f_dsilu](auto& x) { x = f_dsilu(x * scale_s); },
+                                pcomp_tile);
                         }
                     };
 
@@ -446,8 +452,8 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ
                 //   O = dropout(P) @ V,   P = silu(S) * scale_p
                 // so  dS = (drop_scale . dP) * scale_p * dsilu(S),  drop_scale = rp_undrop (kept)
                 // / 0 (dropped). BlockDropout::Run applies exactly that mask (kept -> *rp_undrop,
-                // dropped -> 0) to dpcomp_tile (= dP), leaving pcomp_tile (= S) intact for the
-                // dsilu(S) in Stage 4. Matches reference_hstu_attention_bwd.hpp:
+                // dropped -> 0) to dpcomp_tile (= dP), leaving pcomp_tile (= dsilu(S), computed
+                // in the last Gemm2 hook) intact for Stage 4. Matches reference_hstu_attention_bwd.hpp:
                 //   locals_dS = drop_scale * dP * scale_p * dsilu(S).
                 dropout.template Run<Gemm0Combined, CompDataType, uint8_t>(
                     randval_lds_ptr, seqlen_k_curr, dpcomp_tile, null_randval_window);
@@ -471,10 +477,11 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ
             sweep_tile_span(ds_spans[number<0>{}], [&](auto idx0) {
                 sweep_tile_span(ds_spans[number<1>{}], [&](auto idx1) {
                     constexpr auto ij     = make_tuple(idx0, idx1);
-                    const CompDataType s  = pcomp_tile[ij];
-                    const CompDataType dp = dpcomp_tile[ij];
+                    // pcomp_tile already holds dsilu(S), computed in the last Gemm2 hook
+                    const CompDataType dsilu_s = pcomp_tile[ij];
+                    const CompDataType dp      = dpcomp_tile[ij];
 
-                    dpcomp_tile(ij) = dp * f_dsilu(s);
+                    dpcomp_tile(ij) = dp * dsilu_s;
                 });
             });
 
