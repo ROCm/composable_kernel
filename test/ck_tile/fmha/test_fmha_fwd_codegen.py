@@ -3595,10 +3595,18 @@ int main() {
         dispatch = _CompiledDispatcher(
             self, pool, kernels, filter_fn=lambda trait: True
         )
-        pertensor, blockscale = 1, 2
+        pertensor, blockscale, perhead = 1, 2, 5
+        qscale_names = {
+            pertensor: "pertensor",
+            blockscale: "blockscale",
+            perhead: "perhead",
+        }
         for hdim_q, hdim_v, qscale, block_scale_size, pipeline, padded, bm0 in (
             (32, 32, pertensor, 0, "qr_tdm", True, 128),
             (48, 48, pertensor, 0, "qr_tdm", True, 128),
+            # Non-blockscale qscales never take the bm0=64 tile, even with a q64 block size.
+            (48, 48, pertensor, 64, "qr_tdm", True, 128),
+            (48, 48, perhead, 64, "qr_tdm", True, 128),
             (64, 32, pertensor, 0, "qr_tdm", True, 128),
             (64, 64, pertensor, 0, "qr_tdm_fp8_sched", False, None),
             # Q scale blocks that split a M128 tile take the bm0=64 qr_tdm tile.
@@ -3616,7 +3624,7 @@ int main() {
                     hdim=64,
                     mode="batch",
                     pipeline=pipeline,
-                    qscale="pertensor" if qscale == pertensor else "blockscale",
+                    qscale=qscale_names[qscale],
                     dpad="t" if padded else "f",
                     dvpad="t" if padded else "f",
                     spad="f" if pipeline == "qr_tdm" and qscale == blockscale else "t",
@@ -4445,17 +4453,30 @@ class TestGfx125QrReplacement(unittest.TestCase):
                             seen.add(condition)
 
     def test_instance_budget(self):
-        # Padding-pruned inventory: gfx1250, receipt 0, --optdim=-1, no filter. Current totals are
-        # 12,500 / 12,500 (simplified, exact cap with zero headroom after +16 D128 256x128 tiles)
-        # and 17,140 / 17,300 (generic, +16 D128 256x128 tiles and fp8 bm0=64 blockscale tiles).
-        for mask, total in (
-            ("simplified", 12500),
-            ("generic", 17300),
+        # Padding-pruned inventory: gfx1250, receipt 0, --optdim=-1, no filter. The bounds are the
+        # counts (12180 / 16756, with the fp8 bm0=64 blockscale tiles) plus under 4% headroom; the
+        # default optdim build is much smaller. They allow further pruning while catching growth.
+        for mask, total, q64_count in (
+            ("simplified", 12500, 160),
+            ("generic", 17300, 192),
         ):
             with self.subTest(mask=mask):
                 _, kernels = get_fwd_blobs(["gfx1250"], None, 0, [-1], mask)
                 self.assertTrue(kernels)
                 self.assertLessEqual(len(kernels), total)
+                q64 = [
+                    k
+                    for k in kernels
+                    if k.F_dtype in ("fp8", "fp8bf16")
+                    and k.F_pipeline.tag == "qr_tdm"
+                    and k.F_hdim in (64, 128)
+                    and k.F_tile.F_bm0 == 64
+                ]
+                self.assertEqual(len(q64), q64_count)
+                for kernel in q64:
+                    self.assertEqual(
+                        kernel.F_pipeline.F_qscale, "blockscale", kernel.name
+                    )
                 for kernel in kernels:
                     p = kernel.F_pipeline
                     if mask == "simplified" and p.F_mask == "causal" and p.F_lse == "t":

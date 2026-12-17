@@ -2442,6 +2442,9 @@ class KernelComponentFactoryGfx125(CompatibilityRuleFactory):
             for candidate in cls._QR_TDM_SCHED_TILES.get((hdim, tile.F_bn1), ())
         )
 
+    # bm0=64 tile for BLOCKSCALE only: no other qscale's kernel reads block_scale_size_q.
+    _QR_TDM_FP8_Q64_EXPR = "a.block_scale_size_q > 0 && a.block_scale_size_q % 128 != 0"
+
     @classmethod
     def _qr_tdm_fp8_tiles(cls) -> dict:
         # bk0max is the head dim each tile holds, rounded up to a whole gemm0 K step: fp8
@@ -2612,6 +2615,16 @@ class KernelComponentFactoryGfx125(CompatibilityRuleFactory):
                     kernel_ctx.pipeline.F_mask,
                     kernel_ctx.pipeline.F_sink,
                 )
+            )
+
+        def check_qr_tdm_fp8_q64_blockscale_only(
+            problem_ctx: ProblemContext, kernel_ctx: KernelContext
+        ) -> bool:
+            # Keep the bm0=64 tile on BLOCKSCALE, the only qscale whose kernel reads
+            # block_scale_size_q.
+            return (
+                kernel_ctx.tile.F_constraint.bool_expr != cls._QR_TDM_FP8_Q64_EXPR
+                or kernel_ctx.pipeline.F_qscale == "blockscale"
             )
 
         def check_qr_tdm_sched_codegen_compatibility(
@@ -2788,6 +2801,7 @@ class KernelComponentFactoryGfx125(CompatibilityRuleFactory):
                 check_tile_owner,
                 check_causal_lse_tile,
                 check_qr_tdm_fp8_sched_codegen_compatibility,
+                check_qr_tdm_fp8_q64_blockscale_only,
                 check_qr_tdm_sched_codegen_compatibility,
             ]
         )
@@ -2862,9 +2876,7 @@ class KernelComponentFactoryGfx125(CompatibilityRuleFactory):
         elif dtype in cls._DT_FP8_FP8BF16:
             # bm0=64 tiles for block_scale_size_q not a multiple of 128 (sched needs %128, the
             # bm0=128 qr_tdm tile rejects 64 % kM0); MX keeps the plain tiles.
-            q64 = CppConstraint(
-                "a.block_scale_size_q > 0 && a.block_scale_size_q % 128 != 0"
-            )
+            q64 = CppConstraint(cls._QR_TDM_FP8_Q64_EXPR)
             result = cls._qr_tdm_fp8_tiles()
             result[(64, 64)].insert(0, FmhaFwdTileSize(64, 128, 64, 64, 128, 64, 4, 1, 1, 4, 1, 1, 16, 16, 64, 16, 16, 128, -1, q64))  # fmt: skip
             result[(128, 128)].insert(0, FmhaFwdTileSize(64, 128, 128, 128, 128, 128, 4, 1, 1, 4, 1, 1, 16, 16, 128, 16, 16, 128, -1, q64))  # fmt: skip
