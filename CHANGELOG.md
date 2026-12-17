@@ -42,6 +42,7 @@ Documentation for Composable Kernel available at [https://rocm.docs.amd.com/proj
 ### Resolved issues
 
 * Fixed the gfx1250 FMHA forward qr_tdm_sched kernels with head dimension 128 ending a wave before its asynchronous output stores from LDS completed, when built with newer compilers that do not wait for unmarked asynchronous stores.
+* Fixed wrong results of the gfx1250 microscaling (MX) GEMM and MX MoE GEMM kernels (`DeviceGemmMX_Xdl_CShuffleV3` and the MX MoE device operations) when built with compilers that provide the asyncmark builtins: `block_sync_lds_async_load()` read LDS before the asynchronous global-to-LDS loads issued with inline assembly had completed.
 * Fixed the CK and CK Tile build for gfx1250-strict with compilers that reject the FP8/BF8 16x16x128 WMMA builtins on that target (`needs target feature wmma-16x16x128fp8-insts`). On gfx1250-strict the FP8/BF8 16x16x128 WMMA wrappers now use the scaled F8F6F4 16x16x128 WMMA instruction with an explicit scale of 1.0; the f16-output forms accumulate in f32 and round once. gfx1250 and gfx1251 keep the native instructions.
 
 ### Known issues

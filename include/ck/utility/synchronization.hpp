@@ -94,7 +94,9 @@ __device__ void block_sync_lds()
     // the release fences (which should have equivalent semantics, but, unlike a wait_dscnt,
     // actually are visible to the LLVM memory model) didn't always work correctly if they were the
     // first memory operation in a loop. This wait call prevents the removal of unneeded LDS waits
-    // and should be removed once possible (see the pre-gfx12 case below).
+    // and should be removed once possible (see the pre-gfx12 case below). It also drains the
+    // inline-asm ds_store of amd_async_load_global_to_lds_assembly on gfx125, which the compiler
+    // does not track and the release fence alone may not wait for.
     llvm_amdgcn_s_wait_dscnt(0);
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
     __builtin_amdgcn_s_barrier_signal(-1);
@@ -120,16 +122,29 @@ __device__ void block_sync_lds()
 #endif
 }
 
+namespace detail {
+// gfx125 issues async global->LDS loads with inline asm (see
+// CK_USE_AMD_LDS_DIRECT_LOAD_INLINE_ASM and amd_async_load_global_to_lds_assembly). The compiler's
+// asyncmark tracking cannot see inline asm, so wait_asyncmark() emits no wait for those loads and
+// LDS could be read before they land. Wait on the hardware counter as well. The zero-filling
+// ds_store of amd_async_load_global_to_lds_assembly is inline asm too: the s_wait_dscnt that
+// block_sync_lds() issues after this wait drains it.
+// TODO: Delete this once no async load on gfx125 is inline asm.
+__device__ void wait_inline_asm_async_loads()
+{
+#if defined(__gfx125__)
+    __builtin_amdgcn_s_wait_asynccnt(0);
+#endif
+}
+} // namespace detail
+
 __device__ void block_sync_lds_direct_load()
 {
 #if CK_HAS_ASYNCMARK
     // Wait on async traffic to conclude, then sync the workgroup so that everyone sees the values
     // in LDS.
     wait_asyncmark();
-    // Inline assembly is used so wait asyncnct needs to be called explicitly on gfx1250
-#if defined(__gfx125__)
-    __builtin_amdgcn_s_wait_asynccnt(0);
-#endif
+    detail::wait_inline_asm_async_loads();
     block_sync_lds();
 #else
 #if defined(__gfx125__)
@@ -158,14 +173,16 @@ __device__ void block_sync_lds_direct_load()
 }
 
 // Completes the outstanding asynchronous global->LDS DMA loads and publishes the LDS to the
-// workgroup with a barrier. On the asyncmark path this is arch-agnostic -- wait_asyncmark(0) drains
-// the async loads and is visible to the LLVM memory model (no manual fence/waitcnt needed other
-// than what you get from block_sync_lds), then block_sync_lds() barriers. The #else fallbacks
-// reproduce the pre-asyncmark behavior per arch.
+// workgroup with a barrier. On the asyncmark path, wait_asyncmark() drains the async loads the
+// compiler issued and is visible to the LLVM memory model (no manual fence/waitcnt needed other
+// than what you get from block_sync_lds). detail::wait_inline_asm_async_loads() drains the ones
+// issued with inline asm, then block_sync_lds() barriers. The #else fallbacks reproduce the
+// pre-asyncmark behavior per arch.
 __device__ void block_sync_lds_async_load()
 {
 #if CK_HAS_ASYNCMARK
     wait_asyncmark();
+    detail::wait_inline_asm_async_loads();
     block_sync_lds();
 #elif defined(__gfx125__)
     // Fallback: async-engine completion wait + "local" fences + manual barrier (avoids the
