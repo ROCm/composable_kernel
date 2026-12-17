@@ -440,6 +440,20 @@ struct HstuAttentionBwdKernel2PipelinePolicy
         }
     }
 #else
+    // Steps per group for the tr-load Tdm group-prefetch gemms (Gemm1: dV += P^T @ dO^T and
+    // Gemm3: dK += dS^T @ Q^T). ATT traces on gfx1250 show a ~30-cycle gap whenever a ds_load is
+    // issued right after a WMMA; grouping 2 steps halves those WMMA -> DS switches at the cost of
+    // one more B warp tile in flight. Only enabled for the no-softmax path: the softmax Kernel 2
+    // pipeline already spills VGPRs.
+    template <typename Problem>
+    CK_TILE_HOST_DEVICE static constexpr index_t GetTrLoadTdmGemmStepsPerGroup(index_t kSteps)
+    {
+        if constexpr(!Problem::kUseSoftmax)
+            return (kSteps % 2 == 0) ? 2 : 1;
+        else
+            return 1;
+    }
+
     // Size of one LDS partition. With Lds partitioning, q_lds is placed in the first partition
     // [0, kLdsPartitionBytes) and do_lds starts at kLdsPartitionBytes, so that the Lds reads of
     // gemm_0 (Q) and gemm_2 (dO) issued concurrently by different warps hit different partitions
@@ -1567,7 +1581,8 @@ struct HstuAttentionBwdKernel2PipelinePolicy
             constexpr index_t KIterPerWarp =
                 Problem::HstuAttentionTileSetting::kK1 / decltype(warp_gemm)::kK;
             constexpr index_t kTdmGemmPrefetchDepth = NIterPerWarp * KIterPerWarp / 2;
-            constexpr index_t kTdmGemmStepsPerGroup = 1;
+            constexpr index_t kTdmGemmStepsPerGroup =
+                GetTrLoadTdmGemmStepsPerGroup<Problem>(NIterPerWarp * KIterPerWarp);
 
             return BlockGemmARegBSmemTrLoadCRegTdmGroupPrefetchSliceGemmKFullGemmN<
                 GemmProblem,
@@ -1688,7 +1703,8 @@ struct HstuAttentionBwdKernel2PipelinePolicy
             constexpr index_t KIterPerWarp =
                 Problem::HstuAttentionTileSetting::kK1 / decltype(warp_gemm)::kK;
             constexpr index_t kTdmGemmPrefetchDepth = NIterPerWarp * KIterPerWarp / 2;
-            constexpr index_t kTdmGemmStepsPerGroup = 1;
+            constexpr index_t kTdmGemmStepsPerGroup =
+                GetTrLoadTdmGemmStepsPerGroup<Problem>(NIterPerWarp * KIterPerWarp);
 
             return BlockGemmARegBSmemTrLoadCRegTdmGroupPrefetchSliceGemmKFullGemmN<
                 GemmProblem,
