@@ -364,26 +364,38 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
         clear_tile(dk_acc);
         clear_tile(dv_acc);
 
-        const auto f_sigmoid = [](CompDataType x) -> CompDataType {
-            const auto one = type_convert<CompDataType>(1.0f);
-            CompDataType sig;
+        // SiLU and its derivative, written in terms of h = x / 2 (x = scaled S) and t = tanh(h):
+        //   sigmoid(x) = 0.5 * (1 + t)
+        //   silu(x)    = x * sigmoid(x)                 = h * (1 + t)
+        //   dsilu(x)   = sig + sig * (1 - sig) * x      = 0.5 * (1 + w),  w = t + h * (1 - t * t)
+        // pcomp_tile holds h (the 0.5 is folded into the scale_s multiply), and dS is kept as
+        // 2 * dS = dP * (1 + w); the 0.5 is folded into the final dK scaling. This saves the
+        // separate 0.5 / sigmoid multiplies (3 v_pk ops per element pair).
+        const auto f_tanh = [](CompDataType h) -> CompDataType {
             if constexpr(std::is_same_v<CompDataType, float>)
-                sig = 0.5f * __builtin_amdgcn_tanhf(0.5f * x) + 0.5f;
+                return __builtin_amdgcn_tanhf(h);
             else
-                sig = one / (one + exp(-x));
-
-            return sig;
+            {
+                const auto one = type_convert<CompDataType>(1.0f);
+                const auto two = type_convert<CompDataType>(2.0f);
+                return two / (one + exp(-two * h)) - one;
+            }
         };
 
-        // SiLU activation
-        const auto f_dsilu = [](CompDataType x, CompDataType sig) -> CompDataType {
+        // silu(x) = h * (1 + t)
+        const auto f_silu_h = [](CompDataType h, CompDataType t) -> CompDataType {
+            return h * t + h;
+        };
+
+        // 2 * dsilu(x) - 1 = t + h * (1 - t * t)
+        const auto f_dsilu2m1_h = [](CompDataType h, CompDataType t) -> CompDataType {
             const auto one = type_convert<CompDataType>(1.0f);
-
-            return sig + sig * (one - sig) * x;
+            return h * (one - t * t) + t;
         };
 
-        const auto f_silu = [](CompDataType x, CompDataType sig) -> CompDataType {
-            return x * sig;
+        // 2 * dS = dP * 2 * dsilu(x) = dP * (1 + w) = dP * w + dP
+        const auto f_ds2 = [](CompDataType dp, CompDataType w) -> CompDataType {
+            return dp * w + dp;
         };
 
         auto seqlen_q_curr = seqlen_q_start;
@@ -397,9 +409,10 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
         auto main_loop_func = [&](auto i_buf, auto is_even_warp) {
             bool need_mask;
 
-            // mask_and_calc_func() runs after both Gemm0 and Gemm2, so pcomp_tile holds S and
-            // dscomp_tile holds dP on entry. P and dS = dP * dsilu(S) are computed in a single
-            // sweep and written back in place (pcomp_tile <- P, dscomp_tile <- dS), so dsilu(S)
+            // mask_and_calc_func() runs after both Gemm0 and Gemm2, so pcomp_tile holds
+            // h = 0.5 * scale_s * S and dscomp_tile holds dP on entry. P and 2 * dS = 2 * dP *
+            // dsilu(S) are computed in a single sweep and written back in place (pcomp_tile <- P,
+            // dscomp_tile <- 2 * dS, the 0.5 is applied to dK at the end), so dsilu(S)
             // is never materialized as a separate tile (saves a full fp32 [kM0, kN0] tile of
             // VGPRs). Corrections folded in:
             //  - masked-out pairs: P is 0 and dS must be forced to 0 as well (dsilu(0) = 0.5 != 0;
@@ -451,12 +464,12 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
 
                     sweep_tile_span(spans[number<0>{}], [&](auto idx0) {
                         sweep_tile_span(spans[number<1>{}], [&](auto idx1) {
-                            constexpr auto ij      = make_tuple(idx0, idx1);
-                            const CompDataType s   = pcomp_tile[ij];
-                            const CompDataType dp  = dscomp_tile[ij];
-                            const CompDataType sig = f_sigmoid(s);
-                            CompDataType p         = f_silu(s, sig);
-                            CompDataType ds        = dp * f_dsilu(s, sig);
+                            constexpr auto ij     = make_tuple(idx0, idx1);
+                            const CompDataType h  = pcomp_tile[ij];
+                            const CompDataType dp = dscomp_tile[ij];
+                            const CompDataType t  = f_tanh(h);
+                            CompDataType p        = f_silu_h(h, t);
+                            CompDataType ds       = f_ds2(dp, f_dsilu2m1_h(h, t));
 
                             // drop_mask > 0 means kept
                             if(combined_mask[ij] > 0)
@@ -482,15 +495,15 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
 
                     sweep_tile_span(spans[number<0>{}], [&](auto idx0) {
                         sweep_tile_span(spans[number<1>{}], [&](auto idx1) {
-                            constexpr auto ij      = make_tuple(idx0, idx1);
-                            const CompDataType s   = pcomp_tile[ij];
-                            const CompDataType dp  = dscomp_tile[ij];
-                            const CompDataType sig = f_sigmoid(s);
+                            constexpr auto ij     = make_tuple(idx0, idx1);
+                            const CompDataType h  = pcomp_tile[ij];
+                            const CompDataType dp = dscomp_tile[ij];
+                            const CompDataType t  = f_tanh(h);
 
                             // P stored back into pcomp_tile for dV (Gemm1)
-                            pcomp_tile(ij) = f_silu(s, sig);
-                            // dS stored into dscomp_tile for dK (Gemm3)
-                            dscomp_tile(ij) = dp * f_dsilu(s, sig);
+                            pcomp_tile(ij) = f_silu_h(h, t);
+                            // 2 * dS stored into dscomp_tile for dK (Gemm3)
+                            dscomp_tile(ij) = f_ds2(dp, f_dsilu2m1_h(h, t));
                         });
                     });
 
@@ -612,7 +625,7 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
                 const auto bias_tile = load_tile(bias_dram_window);
                 tile_elementwise_inout(
                     [&scale_s](auto& x, const auto& y) {
-                        x = x * scale_s + type_convert<CompDataType>(y);
+                        x = (x * scale_s + type_convert<CompDataType>(y)) * 0.5f;
                     },
                     pcomp_tile,
                     bias_tile);
@@ -620,7 +633,10 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
             }
             else
             {
-                tile_elementwise_inout([&scale_s](auto& x) { x = x * scale_s; }, pcomp_tile);
+                // pcomp_tile <- h = 0.5 * scale_s * S (see f_tanh / f_silu_h / f_dsilu2m1_h)
+                const CompDataType half_scale_s = 0.5f * scale_s;
+                tile_elementwise_inout([&half_scale_s](auto& x) { x = x * half_scale_s; },
+                                       pcomp_tile);
             }
 
             mask_and_calc_func();
@@ -710,9 +726,10 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineKRVRQS_dK_dV
                 main_loop_func(number<0>{}, bool_constant<false>{} /* is odd warp */);
         }
 
-        // Apply alpha scaling to accumulated dK
-        tile_elementwise_inout([&scale_s, &scale_p](auto& x) { x = x * (scale_s * scale_p); },
-                               dk_acc);
+        // Apply alpha scaling to accumulated dK; the extra 0.5 undoes the 2 * dS kept in
+        // dscomp_tile (see f_ds2)
+        tile_elementwise_inout(
+            [&scale_s, &scale_p](auto& x) { x = x * (0.5f * scale_s * scale_p); }, dk_acc);
         tile_elementwise_inout([&scale_p](auto& x) { x = x * scale_p; }, dv_acc);
 
         return make_tuple(dk_acc, dv_acc);
