@@ -116,6 +116,13 @@ struct GemmPipelineAgBgCrCompTDMV3Policy : public GemmPipelineAgBgCrCompTDMDefau
     static constexpr bool kReadAheadPackScales   = false;
     static constexpr bool kReadAheadClusterEarly = false;
 
+    /// MX, MxGemmKernel only: cluster-fused split-K. The k_batch splits of a C tile run in the
+    /// z dimension of the workgroup cluster (MxGemmKernel::ClusterSize(k_batch)) and are summed
+    /// in the kernel through a workspace (see MxGemmKernel's kClusterSplitK). The TDM multicast
+    /// masks are shifted to the workgroup's own z plane of the cluster, so that only the
+    /// workgroups of the same split share a load.
+    static constexpr bool kClusterSplitK = false;
+
     /// Workgroups per CU the register budget assumes (the launch's kBlockPerCu).
     static constexpr index_t kBlockPerCu = 1;
 

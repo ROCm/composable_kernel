@@ -1366,6 +1366,17 @@ CK_TILE_DEVICE uint32_t get_cluster_workgroup_id_z()
 #endif
 }
 
+/// The largest workgroup id z in the cluster: the cluster's z size minus 1 (0 without a cluster
+/// launch).
+CK_TILE_DEVICE uint32_t get_cluster_workgroup_max_id_z()
+{
+#if CK_TILE_ENABLE_CLUSTER_LAUNCH
+    return static_cast<uint32_t>(__builtin_amdgcn_cluster_workgroup_max_id_z());
+#else
+    return 0;
+#endif
+}
+
 // Workgroup masks of a cluster_x by cluster_y cluster, as TDM's workgroup_mask takes them: bit i
 // is the workgroup whose cluster flat id, x + y * cluster_x, is i.
 

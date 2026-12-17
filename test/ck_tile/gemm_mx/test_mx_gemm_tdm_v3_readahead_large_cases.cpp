@@ -13,6 +13,7 @@
  *          - The default K loop with wide scale reads over whole and partial last K tiles, each
  *            over two M and two N tiles.
  *          - The staged TDM epilogue on many N tiles and over several K tiles.
+ *          - Cluster-fused split-K over larger problems, k_batch 1 to 16.
  */
 
 #include "test_mx_gemm_tdm_v3_readahead_util.hpp"
@@ -107,6 +108,55 @@ TYPED_TEST(TestMxGemmTdmV3ReadAheadStagedLarge, StagedEpilogue)
     this->Run(512, 2048, 384);
     this->Run(512, 512, 1536);
     this->Run(640, 320, 768);
+}
+
+// --- cluster-fused split-K (TDM epilogue) --------------------------------------------------------
+
+template <typename Cfg>
+class TestMxGemmTdmV3ClusterSplitKLarge : public TestMxGemmTdmV3ReadAhead<Cfg>
+{
+};
+// Example 55's -policy=readahead_splitk instance: 256x224x256 on 4x1 waves (14 N iterations) in
+// 2x2 clusters; the same with kReadAheadAnyK; and 256x256x256 on 2x2 waves without a cluster in
+// the block shape (clusters of 1 x 1 x k_batch, up to 16 splits).
+using ClusterSplitKConfigs =
+    ::testing::Types<Config<ClusterSplitKPolicy, true, 2, 2, 256, 224, 256, 0, 2, 0, 4, 1>,
+                     Config<ClusterSplitKAnyKPolicy, true, 2, 2, 256, 224, 256, 0, 2, 0, 4, 1>,
+                     Config<ClusterSplitKAnyKPolicy, true, 1, 1>>;
+TYPED_TEST_SUITE(TestMxGemmTdmV3ClusterSplitKLarge, ClusterSplitKConfigs);
+
+// k_batch 2 and 4 (and 1, the plain GEMM), whole tiles; then partial M and N tiles (640 x 480:
+// 2.5 M and 2.1 N tiles) whose tile counts the 2x2 cluster rounds up (padding workgroups), and
+// one M tile on a 2x2 cluster (a padding row of workgroups).
+TYPED_TEST(TestMxGemmTdmV3ClusterSplitKLarge, SplitK)
+{
+    constexpr ck_tile::index_t kN = TypeParam::kTileN;
+    this->Run(512, 2 * kN, 2048, 4);
+    this->Run(512, 2 * kN, 2048, 2);
+    this->Run(512, 2 * kN, 1024, 1);
+    this->Run(640, 480, 4096, 4);
+    this->Run(640, 480, 1024, 2);
+    this->Run(256, 3 * kN, 2048, 2);
+}
+
+// kReadAheadAnyK: an odd K tile count per split (one and three), and one K tile per split for
+// 8 and 16 splits where the cluster allows them.
+TYPED_TEST(TestMxGemmTdmV3ClusterSplitKLarge, OddKTilesPerSplit)
+{
+    if constexpr(!TypeParam::Policy::kReadAheadAnyK)
+    {
+        GTEST_SKIP() << "an even K tile count per split without kReadAheadAnyK";
+    }
+    else
+    {
+        this->Run(512, 480, 1536, 2);
+        this->Run(640, 480, 1024, 4);
+        if constexpr(!TypeParam::kCluster)
+        {
+            this->Run(512, 264, 2048, 8);
+            this->Run(300, 264, 4096, 16);
+        }
+    }
 }
 
 } // namespace

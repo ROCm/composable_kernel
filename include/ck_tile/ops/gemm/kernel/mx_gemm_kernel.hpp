@@ -61,6 +61,16 @@ struct MxGemmKernelArgs : public UniversalGemmKernelArgs<NumATensor, NumBTensor,
     const std::array<const void*, NumBTensor> bs_scale_ptr;
 };
 
+/// Kernel arguments of an MxGemmKernel with cluster-fused split-K (MxGemmKernel::kClusterSplitK):
+/// MxGemmKernelArgs plus the workspace the splits exchange their partial C tiles through. The
+/// workspace starts out null (MxGemmKernel::MakeKernelArgs); set it with
+/// MxGemmKernel::SetWorkSpacePointer to MxGemmKernel::GetWorkSpaceSize bytes of device memory.
+template <index_t NumATensor = 1, index_t NumBTensor = 1, index_t NumDTensor = 0>
+struct MxGemmClusterSplitKKernelArgs : public MxGemmKernelArgs<NumATensor, NumBTensor, NumDTensor>
+{
+    void* workspace_ptr;
+};
+
 namespace detail {
 // The operand types MxGemmKernel takes K tails for on the TDM pipelines in any pair.
 template <typename T>
@@ -310,6 +320,32 @@ struct MxGemmKernel
     /// the generic MX TDM checks.
     static constexpr bool kPipelineChecks = is_detected<has_unsupported_reason, MxGemmPipeline>{};
 
+    template <typename T>
+    using has_cluster_split_k = decltype(T::kClusterSplitK);
+    /**
+     * Cluster-fused split-K, selected by the pipeline (comp_tdm_v3 with Policy::kClusterSplitK).
+     * With k_batch > 1, the k_batch splits of a C tile run in the z dimension of the workgroup
+     * cluster: launch GridSize(M, N, k_batch) in clusters of ClusterSize(k_batch), the
+     * kclusterM x kclusterN cluster of the block shape times k_batch, at most 16 workgroups.
+     * Each split stages its partial C tile in LDS and, with TDM stores, writes the rows the other
+     * splits reduce into its own M x N slice of the workspace (GetWorkSpaceSize,
+     * SetWorkSpacePointer). One cluster barrier, between a cluster-scope release and acquire,
+     * orders the exchange; then split z loads row band z of the tile from the other splits'
+     * slices, adds its own partial (still in LDS), and stores the band into C. No counter, no
+     * zeroed C and no residency condition: the cluster's workgroups are co-scheduled. Needs the
+     * TDM epilogue (whose LDS staging it reuses) with a PassThrough AccElementwise, a row-major C,
+     * and the checks of IsSupportedArgument. The partial tiles are exchanged in C's type: each is
+     * rounded once before the fp32 sum (k_batch roundings, as with the atomic split-K). Launch
+     * with ClusterSize(k_batch); the kernel traps on a cluster without the k_batch z planes. With
+     * k_batch == 1 the kernel runs as without it.
+     */
+    static constexpr bool kClusterSplitK = []() {
+        if constexpr(is_detected<has_cluster_split_k, MxGemmPipeline>{})
+            return static_cast<bool>(MxGemmPipeline::kClusterSplitK);
+        else
+            return false;
+    }();
+
     // The MX TDM pipelines' partitioner and LDS budget.
     static constexpr bool CheckPipelineConfig()
     {
@@ -422,6 +458,25 @@ struct MxGemmKernel
             return false; // Unmarked or overwriting epilogues cannot reduce split-K outputs.
     }();
 
+    static_assert(!kClusterSplitK ||
+                      (is_tdm_epilogue_v<EpiloguePipeline> && BaseKernel::kIsTdmPipeline &&
+                       kPipelineSupportsTdmSplitK && NumDTensor == 0 &&
+                       std::is_same_v<CLayout, tensor_layout::gemm::RowMajor>),
+                  "MX GEMM cluster-fused split-K: a TDM pipeline with TDM split-K, the TDM "
+                  "epilogue, a row-major C and no D tensors");
+    // The splits stage their partial tiles through the epilogue's cast, which applies
+    // AccElementwise: a map other than the identity would be applied to every partial, not once
+    // to their sum.
+    static_assert(
+        []() {
+            if constexpr(kClusterSplitK)
+                return std::is_same_v<typename EpiloguePipeline::AccElementwise,
+                                      element_wise::PassThrough>;
+            else
+                return true;
+        }(),
+        "MX GEMM cluster-fused split-K: the epilogue's AccElementwise must be PassThrough");
+
     static constexpr index_t MXdlPackEff = MxGemmPipeline::MXdlPackEff;
     static constexpr index_t NXdlPackEff = MxGemmPipeline::NXdlPackEff;
     static constexpr index_t KXdlPackEff = MxGemmPipeline::KXdlPackEff;
@@ -441,9 +496,10 @@ struct MxGemmKernel
 
     // Large tensor support (when M is large, N and K are relatively small): RunGemm shifts the
     // A / E / A-scale base pointers by the M tile and clamps kargs.M, so those descriptors span
-    // at most one M tile however large M is.
+    // at most one M tile however large M is. Not with cluster-fused split-K, whose reduction
+    // addresses C and the workspace by the tile's origin in all of M.
     static constexpr bool kOffsetPtrsByTileCoords =
-        !kKMajorScales &&
+        !kKMajorScales && !kClusterSplitK &&
         std::is_same_v<tensor_layout::gemm::RowMajor,
                        remove_cvref_t<std::tuple_element_t<0, AsLayout>>> &&
         std::is_same_v<tensor_layout::gemm::RowMajor, CLayout> && !BaseKernel::ClusterLaunch;
@@ -550,27 +606,76 @@ struct MxGemmKernel
         }
     }
 
-    using KernelArgs = MxGemmKernelArgs<NumATensor, NumBTensor, NumDTensor>;
+    using KernelArgs =
+        std::conditional_t<kClusterSplitK,
+                           MxGemmClusterSplitKKernelArgs<NumATensor, NumBTensor, NumDTensor>,
+                           MxGemmKernelArgs<NumATensor, NumBTensor, NumDTensor>>;
 
     CK_TILE_HOST static constexpr KernelArgs
     MakeKernelArgs(const MxGemmHostArgs<NumATensor, NumBTensor, NumDTensor>& hostArgs)
     {
-        return KernelArgs{{hostArgs.as_ptr,
-                           hostArgs.bs_ptr,
-                           hostArgs.ds_ptr,
-                           hostArgs.e_ptr,
-                           hostArgs.M,
-                           hostArgs.N,
-                           hostArgs.K,
-                           hostArgs.stride_As,
-                           hostArgs.stride_Bs,
-                           hostArgs.stride_Ds,
-                           hostArgs.stride_E,
-                           hostArgs.k_batch,
-                           hostArgs.async_input_scheduler},
-                          hostArgs.as_scale_ptr,
-                          hostArgs.bs_scale_ptr};
+        const MxGemmKernelArgs<NumATensor, NumBTensor, NumDTensor> mx_kargs{
+            {hostArgs.as_ptr,
+             hostArgs.bs_ptr,
+             hostArgs.ds_ptr,
+             hostArgs.e_ptr,
+             hostArgs.M,
+             hostArgs.N,
+             hostArgs.K,
+             hostArgs.stride_As,
+             hostArgs.stride_Bs,
+             hostArgs.stride_Ds,
+             hostArgs.stride_E,
+             hostArgs.k_batch,
+             hostArgs.async_input_scheduler},
+            hostArgs.as_scale_ptr,
+            hostArgs.bs_scale_ptr};
+        if constexpr(kClusterSplitK)
+            return KernelArgs{mx_kargs, nullptr}; // the workspace: SetWorkSpacePointer
+        else
+            return mx_kargs;
     }
+
+    /// Cluster-fused split-K (kClusterSplitK): the bytes of device workspace a launch with these
+    /// arguments needs, k_batch slices of M x N elements of C's type (none for k_batch == 1).
+    /// 0 for every other kernel.
+    CK_TILE_HOST static std::size_t GetWorkSpaceSize(const KernelArgs& kargs)
+    {
+        if constexpr(kClusterSplitK)
+        {
+            if(kargs.k_batch <= 1 || kargs.M <= 0 || kargs.N <= 0)
+                return 0;
+            return static_cast<std::size_t>(kargs.k_batch) * static_cast<std::size_t>(kargs.M) *
+                   static_cast<std::size_t>(kargs.N) * sizeof(EDataType);
+        }
+        else
+        {
+            ignore = kargs;
+            return 0;
+        }
+    }
+
+    /// Cluster-fused split-K (kClusterSplitK): sets the workspace, GetWorkSpaceSize(kargs) bytes
+    /// of device memory aligned to 16 bytes. It needs no initialisation and may be reused by the
+    /// next launch on the same stream.
+    CK_TILE_HOST static void SetWorkSpacePointer(KernelArgs& kargs, void* workspace_ptr)
+    {
+        static_assert(kClusterSplitK, "MX GEMM: only cluster-fused split-K takes a workspace");
+        kargs.workspace_ptr = workspace_ptr;
+    }
+
+    /// The workgroup cluster to launch with: ClusterSize() of the block shape, with its z set to
+    /// k_batch for cluster-fused split-K (kClusterSplitK).
+    CK_TILE_HOST static dim3 ClusterSize(index_t k_batch)
+    {
+        dim3 cluster = BaseKernel::ClusterSize();
+        if constexpr(kClusterSplitK)
+            cluster.z = static_cast<unsigned int>(max(k_batch, index_t{1}));
+        else
+            ignore = k_batch;
+        return cluster;
+    }
+    using BaseKernel::ClusterSize;
 
     /// For a pipeline that checks problems itself (kPipelineChecks): nullptr if this instance runs
     /// `kargs`, else why not. Its operands and E are packed and it runs at k_batch == 1.
@@ -597,7 +702,13 @@ struct MxGemmKernel
             return false;
         }
 
-        if(kargs.k_batch > 1 && !kSplitKAtomicAddSupported)
+        // Cluster-fused split-K reduces in the kernel and stores C with plain stores.
+        if constexpr(kClusterSplitK)
+        {
+            if(kargs.k_batch > 1 && !IsClusterSplitKSupported(kargs))
+                return false;
+        }
+        else if(kargs.k_batch > 1 && !kSplitKAtomicAddSupported)
         {
             if(log)
                 CK_TILE_ERROR(
@@ -655,10 +766,12 @@ struct MxGemmKernel
             // pipelines whose loads are not clipped to a split's K range. A pipeline that
             // declares kSupportsTdmSplitK (comp_tdm_v3) with a split-K-capable epilogue
             // (CShuffle, checked above as kSplitKAtomicAddSupported) adds each split into C
-            // atomically, so k_batch > 1 is not rejected here for it.
-            const index_t tdm_k_batch =
-                (is_tdm_epilogue_v<EpiloguePipeline> || !kPipelineSupportsTdmSplitK) ? kargs.k_batch
-                                                                                     : 1;
+            // atomically, so k_batch > 1 is not rejected here for it. Cluster-fused split-K
+            // (kClusterSplitK) stores C once per tile, checked above.
+            const index_t tdm_k_batch = !kClusterSplitK && (is_tdm_epilogue_v<EpiloguePipeline> ||
+                                                            !kPipelineSupportsTdmSplitK)
+                                            ? kargs.k_batch
+                                            : 1;
             if(!BaseKernel::IsTdmArgumentSupported("MX GEMM",
                                                    tdm_k_batch,
                                                    kargs.K,
@@ -674,8 +787,19 @@ struct MxGemmKernel
                 return true;
         }
 
-        // Delegate the remaining shape/vector-size checks to the universal kernel.
-        return BaseKernel::IsSupportedArgument(kargs);
+        // Delegate the remaining shape/vector-size checks to the universal kernel. Its split-K
+        // checks are those of a split-K that adds into C; cluster-fused split-K writes C once
+        // and has its own (IsClusterSplitKSupported), so it is checked as k_batch == 1.
+        if constexpr(kClusterSplitK)
+        {
+            KernelArgs kargs_c = kargs;
+            kargs_c.k_batch    = 1;
+            return BaseKernel::IsSupportedArgument(kargs_c);
+        }
+        else
+        {
+            return BaseKernel::IsSupportedArgument(kargs);
+        }
     }
 
     /**
@@ -781,6 +905,83 @@ struct MxGemmKernel
         if(b_bytes >= kSizeLimit)
         {
             return reject("B", b_bytes);
+        }
+        return true;
+    }
+
+    /**
+     * @brief The checks of cluster-fused split-K (kClusterSplitK) at k_batch > 1, on top of the
+     *        split-K checks IsSupportedArgument applies to every MX split-K (a row-major A, K a
+     *        multiple of WarpTile K * k_batch).
+     * @details Rejects:
+     *          - every k_batch > 1 in a build without cluster launch
+     * (CK_TILE_ENABLE_CLUSTER_LAUNCH);
+     *          - a k_batch the reduction does not take (IsClusterSplitKPieceCount): 2, 4, 8 or 16
+     *            splits, with kclusterM * kclusterN * k_batch <= 16 (the splits of a tile are the
+     *            z planes of its cluster, ClusterSize(k_batch)) and MPerBlock a multiple of
+     *            k_batch times the waves;
+     *          - splits that do not start on K tile boundaries: K must be a multiple of
+     *            k_batch * KPerBlock (and pass the pipeline's K-split check, e.g. an even K tile
+     *            count per split for the read-ahead K loop without kReadAheadAnyK);
+     *          - a null workspace or one not aligned to 16 bytes; an M x N workspace slice of 2^31
+     *            bytes or more;
+     *          - an N or E stride that is not a whole number of 16-byte groups of C, or an E
+     *            pointer not aligned to 16 bytes: the reduction stores C in 16-byte groups.
+     */
+    CK_TILE_HOST static bool IsClusterSplitKSupported(const KernelArgs& kargs)
+    {
+        static_assert(kClusterSplitK);
+        const auto reject = [](const auto&... reason) {
+            if(ck_tile::EnvIsEnabled(CK_TILE_ENV(CK_TILE_LOGGING)))
+            {
+                CK_TILE_ERROR("MX GEMM cluster-fused split-K ", reason..., "!");
+            }
+            return false;
+        };
+        const auto aligned16 = [](const void* p) {
+            return reinterpret_cast<std::uintptr_t>(p) % 16 == 0;
+        };
+        if constexpr(!CK_TILE_ENABLE_CLUSTER_LAUNCH)
+        {
+            // (the splits are the z planes of a cluster launch)
+            return reject("requires cluster launch (CK_TILE_ENABLE_CLUSTER_LAUNCH)");
+        }
+        if(!IsClusterSplitKPieceCount(kargs.k_batch))
+        {
+            return reject(
+                "requires k_batch 2, 4, 8 or 16, with kclusterM * kclusterN * k_batch <= ",
+                kMaxClusterSize,
+                " (the splits are the cluster's z) and MPerBlock a multiple of k_batch "
+                "times the waves");
+        }
+        if(kargs.K % kargs.k_batch != 0 || (kargs.K / kargs.k_batch) % TilePartitioner::KPerBlock)
+        {
+            return reject("requires every split to start on a K tile boundary (K a multiple of "
+                          "k_batch * KPerBlock = ",
+                          kargs.k_batch * TilePartitioner::KPerBlock,
+                          ")");
+        }
+        constexpr index_t kKStep = BlockGemmShape::WarpTile::at(number<2>{});
+        if(!MxGemmPipeline::IsSupportedKSplit(kargs.K, kargs.k_batch, kKStep))
+        {
+            return reject("requires a K range per split the pipeline runs (read-ahead K loop "
+                          "without kReadAheadAnyK: an even K tile count)");
+        }
+        if(kargs.workspace_ptr == nullptr || !aligned16(kargs.workspace_ptr))
+        {
+            return reject("requires a workspace (SetWorkSpacePointer) aligned to 16 bytes");
+        }
+        if(static_cast<long_index_t>(kargs.M) * kargs.N * sizeof(EDataType) >=
+           (long_index_t{1} << 31))
+        {
+            return reject("requires M * N * sizeof(EDataType) < 2^31 bytes (a workspace slice)");
+        }
+        if(kargs.N % kClusterSplitKVec != 0 || kargs.stride_E % kClusterSplitKVec != 0 ||
+           !aligned16(kargs.e_ptr))
+        {
+            return reject("requires N and the E stride to be multiples of ",
+                          kClusterSplitKVec,
+                          " elements and E aligned to 16 bytes");
         }
         return true;
     }
@@ -968,6 +1169,204 @@ struct MxGemmKernel
             number<static_cast<index_t>(NumTensor)>{});
     }
 
+    // ---- cluster-fused split-K (kClusterSplitK) -------------------------------------------------
+
+    /// The most workgroups in a cluster.
+    static constexpr index_t kMaxClusterSize = 16;
+    /// Elements of C per 16-byte group, the reduction's unit of loads and stores.
+    static constexpr index_t kClusterSplitKVec = 16 / static_cast<index_t>(sizeof(EDataType));
+
+    /// Whether cluster-fused split-K takes `pieces` = k_batch splits: 2, 4, 8 or 16, each
+    /// reducing MPerBlock / pieces rows of the tile (a whole number of rows per wave for the TDM
+    /// boxes), with kclusterM * kclusterN * pieces workgroups per cluster, at most
+    /// kMaxClusterSize. (That the staged tile and pieces - 1 row bands fit the LDS is checked at
+    /// compile time, in the device pass.)
+    CK_TILE_HOST_DEVICE static constexpr bool IsClusterSplitKPieceCount(index_t pieces)
+    {
+        constexpr index_t kPlane = BlockGemmShape::kclusterM * BlockGemmShape::kclusterN;
+        if(pieces != 2 && pieces != 4 && pieces != 8 && pieces != 16)
+            return false;
+        return TilePartitioner::MPerBlock % (pieces * BlockGemmShape::NumWarps) == 0 &&
+               pieces * kPlane <= kMaxClusterSize;
+    }
+
+    private:
+    /**
+     * @brief Cluster-fused split-K with kPieces = k_batch splits: sums this split's partial tile
+     *        with the other splits' into rows [i_m + z * kR, i_m + (z + 1) * kR) of C, where
+     *        z = blockIdx.z is the split and kR = MPerBlock / kPieces.
+     * @details 1. The partial tile goes to LDS, dense row-major (as the TDM epilogue stages C),
+     *             and TDM stores its row bands q != z into this split's workspace slice, an M x N
+     *             row-major C at workspace + z * M * N.
+     *          2. A cluster barrier, between a cluster-scope release and acquire, orders those
+     *             stores before every split's loads: a tile's splits are one cluster's z planes.
+     *          3. TDM loads band z of the tile from the other kPieces - 1 slices into LDS after
+     *             the staged tile; every thread sums 16-byte groups of the band, its own partial
+     *             from LDS, in fp32, and stores them into C. A tile inside M x N stores without
+     *             bounds checks; the TDM loads and stores clip a partial tile to M x N.
+     */
+    template <index_t kPieces, typename CBlockTile>
+    CK_TILE_DEVICE static void ClusterSplitKReduce(const CBlockTile& c_block_tile,
+                                                   void* smem_ptr,
+                                                   const KernelArgs& kargs,
+                                                   EDataType* e_ptr,
+                                                   const index_t i_m,
+                                                   const index_t i_n)
+    {
+        constexpr index_t kM     = TilePartitioner::MPerBlock;
+        constexpr index_t kN     = TilePartitioner::NPerBlock;
+        constexpr index_t kBlock = BlockGemmShape::NumWarps * get_warp_size();
+        constexpr index_t kR     = kM / kPieces;      // rows of C this split reduces
+        constexpr index_t kV     = kClusterSplitKVec; // elements per 16-byte group
+        constexpr index_t kQ     = kN / kV;           // 16-byte groups per row
+        constexpr index_t kIters = integer_divide_ceil(kR * kQ, kBlock);
+        static_assert(IsClusterSplitKPieceCount(kPieces), "cluster split-K: unsupported pieces");
+#if defined(__gfx125__) // (the host pass cannot size the pipeline's LDS)
+        static_assert((kM * kN + (kPieces - 1) * kR * kN) * sizeof(EDataType) <= GetSmemSize(),
+                      "cluster split-K: the staged tile and the other splits' row bands must fit "
+                      "the kernel's LDS");
+#endif
+        static_assert(kN % kV == 0, "cluster split-K: whole 16-byte groups per tile row");
+        using VecE = array<EDataType, kV>;
+        static_assert(sizeof(VecE) == sizeof(int32x4_t), "cluster split-K: 16-byte groups of C");
+
+        const index_t M          = kargs.M;
+        const index_t N          = kargs.N;
+        const index_t piece      = amd_wave_read_first_lane(static_cast<index_t>(blockIdx.z));
+        EDataType* const ws      = static_cast<EDataType*>(kargs.workspace_ptr);
+        const long_index_t slice = static_cast<long_index_t>(M) * N;
+        const auto slice_view    = [&](index_t s) {
+            return make_naive_tensor_view<address_space_enum::global>(
+                ws + s * slice, make_tuple(M, N), make_tuple(N, 1), number<1>{}, number<1>{});
+        };
+        constexpr auto band_distr = impl::tdm_wave_linear_distr<kBlock, kR, kN>();
+        const TDMConfig tdm_config{};
+
+        // 1. The partial tile to LDS; the other splits' bands of it to this split's slice.
+        EDataType* const own = static_cast<EDataType*>(smem_ptr);
+        auto own_view        = impl::tdm_row_major_lds_view<EDataType, kM, kN>(smem_ptr);
+        auto own_in          = make_tile_window(own_view,
+                                       make_tuple(number<kM>{}, number<kN>{}),
+                                                {0, 0},
+                                       c_block_tile.get_tile_distribution());
+        s_wait_tensorcnt_barrier<0, 0>(); // the pipeline is done with the LDS
+        {
+            auto acc = c_block_tile;
+            EpiloguePipeline{}.cast_lds_tile(acc, own_in);
+        }
+        block_sync_lds();
+        {
+            const auto own_slice = slice_view(piece);
+            static_for<0, kPieces, 1>{}([&](auto q) {
+                if(q.value == piece)
+                    return;
+                auto src = make_tile_window(own_view,
+                                            make_tuple(number<kR>{}, number<kN>{}),
+                                            {q.value * kR, 0},
+                                            band_distr);
+                auto dst = make_tile_window(
+                    own_slice, make_tuple(number<kR>{}, number<kN>{}), {i_m + q.value * kR, i_n});
+                store_tile_tdm(tdm_config, dst, src);
+            });
+        }
+        s_wait_tensorcnt<0>();
+
+        // 2. Every split of the tile is in this cluster.
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "cluster");
+        cluster_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "cluster");
+
+        // 3. Band `piece` of the other splits' partials into LDS slots after the staged tile.
+        EDataType* const slots   = own + kM * kN;
+        const index_t r0         = piece * kR;
+        constexpr auto slot_desc = make_naive_tensor_descriptor(
+            make_tuple(number<kR>{}, number<kN>{}), make_tuple(number<kN>{}, number<1>{}));
+        static_for<0, kPieces - 1, 1>{}([&](auto o) {
+            const index_t s = o.value < piece ? o.value : o.value + 1; // the o-th other split
+            auto dst        = make_tile_window(
+                make_tensor_view<address_space_enum::lds>(slots + o.value * kR * kN, slot_desc),
+                make_tuple(number<kR>{}, number<kN>{}),
+                {0, 0});
+            auto src = make_tile_window(
+                slice_view(s), make_tuple(number<kR>{}, number<kN>{}), {i_m + r0, i_n}, band_distr);
+            load_tile_tdm(tdm_config, dst, src);
+        });
+        s_wait_tensorcnt_barrier<0>();
+
+        const auto lds16 = [](const EDataType* p) {
+            return bit_cast<VecE>(*static_cast<const int32x4_t*>(__builtin_assume_aligned(p, 16)));
+        };
+        const index_t tid      = static_cast<index_t>(get_thread_id());
+        const index_t stride_e = kargs.stride_E;
+        // Every LDS read of a group is issued before its sums; kChecked stores only inside M x N.
+        const auto reduce = [&](auto checked) {
+            constexpr bool kChecked = decltype(checked)::value;
+            static_for<0, kIters, 1>{}([&](auto it) {
+                const index_t i = tid + it.value * kBlock;
+                if constexpr((kR * kQ) % kBlock != 0)
+                {
+                    if(i >= kR * kQ)
+                        return;
+                }
+                const index_t rr = i / kQ;
+                const index_t q  = i % kQ;
+                VecE v[kPieces];
+                v[0] = lds16(own + (r0 + rr) * kN + q * kV);
+                static_for<1, kPieces, 1>{}([&](auto sl) {
+                    v[sl.value] = lds16(slots + ((sl.value - 1) * kR + rr) * kN + q * kV);
+                });
+                VecE out;
+                static_for<0, kV, 1>{}([&](auto j) {
+                    float sum = type_convert<float>(v[0][j]);
+                    static_for<1, kPieces, 1>{}(
+                        [&](auto sl) { sum += type_convert<float>(v[sl.value][j]); });
+                    out[j] = type_convert<EDataType>(sum);
+                });
+                const index_t m = i_m + r0 + rr;
+                const index_t n = i_n + q * kV;
+                if constexpr(kChecked)
+                {
+                    if(m >= M || n >= N)
+                        return;
+                }
+                *static_cast<int32x4_t*>(__builtin_assume_aligned(
+                    e_ptr + static_cast<long_index_t>(m) * stride_e + n, 16)) =
+                    bit_cast<int32x4_t>(out);
+            });
+        };
+        if(i_m + kM <= M && i_n + kN <= N)
+            reduce(bool_constant<false>{});
+        else
+            reduce(bool_constant<true>{});
+    }
+
+    /// Cluster-fused split-K: the reduction for kargs.k_batch splits (one of the piece counts
+    /// IsSupportedArgument accepts for this cluster).
+    template <typename CBlockTile>
+    CK_TILE_DEVICE static void RunClusterSplitKReduce(const CBlockTile& c_block_tile,
+                                                      void* smem_ptr,
+                                                      const KernelArgs& kargs,
+                                                      EDataType* e_ptr,
+                                                      const index_t i_m,
+                                                      const index_t i_n)
+    {
+        bool done = false;
+        static_for<1, 5, 1>{}([&](auto lg) {
+            constexpr index_t kPieces = index_t{1} << lg.value;
+            if constexpr(IsClusterSplitKPieceCount(kPieces))
+            {
+                if(!done && kargs.k_batch == kPieces)
+                {
+                    ClusterSplitKReduce<kPieces>(c_block_tile, smem_ptr, kargs, e_ptr, i_m, i_n);
+                    done = true;
+                }
+            }
+        });
+        if(!done)
+            __builtin_trap(); // rejected on the host (IsClusterSplitKSupported)
+    }
+
+    public:
     template <memory_operation_enum DstInMemOp>
     CK_TILE_DEVICE static void RunGemm(const std::array<const ADataType*, NumATensor>& as_ptr,
                                        const std::array<const BDataType*, NumBTensor>& bs_ptr,
@@ -1107,6 +1506,17 @@ struct MxGemmKernel
                                                                         num_loop,
                                                                         smem_ptr);
 
+        // Cluster-fused split-K: the splits sum their partial tiles into C themselves.
+        if constexpr(kClusterSplitK)
+        {
+            if(kargs.k_batch > 1)
+            {
+                RunClusterSplitKReduce(
+                    c_block_tile, smem_ptr, kargs, e_ptr, block_idx_m_, block_idx_n);
+                return;
+            }
+        }
+
         // Dispatch epilogue: when k_batch > 1 each split accumulates a partial result into
         // the same C tile, so we need atomic add (universal_gemm_kernel pattern). The
         // fp16/bf16 even-vector-size precondition is captured once in kSplitKAtomicAddSupported
@@ -1138,6 +1548,25 @@ struct MxGemmKernel
                                                 splitk_batch_offset,
                                                 block_idx_m,
                                                 block_idx_n);
+        }
+        else if constexpr(kClusterSplitK)
+        {
+            // The splits must be the cluster's z planes (ClusterSize(k_batch)): any other launch
+            // would leave the exchange unordered and the multicast masks pointing elsewhere.
+            if(static_cast<index_t>(get_cluster_workgroup_max_id_z()) + 1 != kargs.k_batch)
+                __builtin_trap();
+            const index_t k_elem_offset =
+                amd_wave_read_first_lane(splitk_batch_offset.as_k_split_offset[number<0>{}]);
+            RunGemm<memory_operation_enum::set>(as_ptr,
+                                                bs_ptr,
+                                                ds_ptr,
+                                                e_ptr,
+                                                smem_ptr,
+                                                kargs,
+                                                splitk_batch_offset,
+                                                block_idx_m,
+                                                block_idx_n,
+                                                k_elem_offset);
         }
         else if constexpr(kSplitKAtomicAddSupported)
         {

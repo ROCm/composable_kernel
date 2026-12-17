@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 // Correctness check and timed benchmark for MX FP8 GEMM on GemmPipelineAgBgCrCompTDMV3 (gfx1250),
-// for any M x N x K with K a multiple of 128 (any K with -policy).
+// for any M x N x K with K a multiple of 128 (any K with most -policy configurations).
 //
 // fp8 (e4m3) A row-major and B column-major, one E8M0 scale per 32 K elements of every A row and
 // every B column, fp32 accumulate, C row-major in fp16 (-c_dtype=fp16) or bf16 (-c_dtype=bf16).
@@ -18,7 +18,8 @@
 //   -epilogue tdm | cshuffle   TdmEpilogue writes C with one TDM store clipped to M x N.
 //                              CShuffle is padded (kPadM, kPadN) and also runs split-K.
 //   -k_batch  N                split K into N ranges added into C atomically (CShuffle only; C is
-//                              zeroed before every launch, inside the timed loop).
+//                              zeroed before every launch, inside the timed loop), or with
+//                              -policy=readahead_splitk(_anyk) reduced in the kernel.
 //   -read_ahead 1              instead of the above: comp_tdm_v3's read-ahead K loop
 //                              (Policy::kReadAhead), 256x256x256 with warps 2x2x1 and a 16x16x128
 //                              warp tile, 4x4 workgroup clusters, bf16 C and the TDM epilogue, with
@@ -27,11 +28,12 @@
 //                              host by ck_tile::mx_scale_swizzle_comp_tdm_v3. K must span an even
 //                              number of 256-deep K tiles.
 //   -policy   instead of the above: the configurations tuned for MX FP8 GEMMs of tall, deep and
-//             wide shapes (bf16 C, TDM epilogue, k_batch 1, 2x2 waves, 16x16x128 warp tile). All
-//             use 16-byte per-lane WMMA K chunks, the A-row L2 prefetch and the swizzled scale
-//             layout (ck_tile::mx_scale_swizzle_comp_tdm_v3), and take any K: a partial last K
-//             tile, and K not a multiple of 32 (the scale rows hold ceil(K / 32) blocks, padded
-//             with 1.0 to whole 4-block packs).
+//             wide shapes (bf16 C, TDM epilogue, 16x16x128 warp tile; k_batch 1 and 2x2 waves
+//             except readahead_splitk(_anyk)). All use 16-byte per-lane WMMA K chunks, the A-row
+//             L2 prefetch and the swizzled scale layout (ck_tile::mx_scale_swizzle_comp_tdm_v3),
+//             and all but readahead_splitk(_anyk) take any K: a partial last K tile, and K not a
+//             multiple of 32 (the scale rows hold ceil(K / 32) blocks, padded with 1.0 to whole
+//             4-block packs).
 //               wide              the default K loop with 128-bit scale loads (Policy::
 //                                 kMxScaleWide). -tile / -cluster: 256x256x256 1x1 | 2x2,
 //                                 128x64x256 2x4 | 4x4, 64x64x256 2x4, 64x32x512 2x4.
@@ -45,6 +47,19 @@
 //                                 prefetch, C stored in slabs of 2 M iterations through 4 LDS
 //                                 buffers, rows padded by 8 elements (TdmEpilogueStaged), for
 //                                 short, wide GEMMs. -tile / -cluster: 256x256x256 1x1 | 2x4.
+//               readahead_splitk  cluster-fused split-K for deep K with few output tiles: the
+//                                 read-ahead K loop with cluster barriers (early signal), without
+//                                 the K-tile L2 prefetch of readahead_anyk, 4x1 waves; -k_batch
+//                                 2 | 4 splits of each tile run in the z dimension of the
+//                                 cluster (2 x 2 x k_batch workgroups),
+//                                 store their partial tiles into a workspace and sum them into C
+//                                 in the kernel (MxGemmKernel::kClusterSplitK; the example
+//                                 allocates the kernel's workspace and launches 2 x 2 x k_batch
+//                                 clusters). K must be a multiple of 2 * k_batch * 256 (whole
+//                                 K tiles per split, an even count). -tile / -cluster:
+//                                 256x224x256 2x2.
+//               readahead_splitk_anyk  the same with any K tile count per split
+//                                 (Policy::kReadAheadAnyK): K a multiple of k_batch * 256.
 //             -cluster MxN launches M x N workgroup clusters (TDM multicast).
 //
 // Modes (-mode=):
@@ -64,9 +79,10 @@
 //   peak           -rounds samples; before each, -gap_ms of idle, -warmup untimed launches, then
 //                  -repeat launches between two hipEvents. A sample is the mean time per launch.
 //   sustained      the same loop with 50 warmup, 100 repeat, no idle gap and one round.
-// The verify modes launch -verify_launches times; with k_batch 1 every output must be
-// byte-identical to the first. The reference covers every output when M*N*K <= 2^33 (-check=auto)
-// or -check=full, else -check_per_tile points in every 256x256 output tile plus its corners.
+// The verify modes launch -verify_launches times; with k_batch 1 or cluster-fused split-K every
+// output must be byte-identical to the first. The reference covers every output when M*N*K <= 2^33
+// (-check=auto) or -check=full, else -check_per_tile points in every 256x256 output tile plus its
+// corners.
 //
 // Output: JSON lines ("type":"info", "verify", "sample", "summary"). Exit code: 0 pass, 1 wrong
 // result, 2 rejected or bad arguments, 3 error.
@@ -158,6 +174,19 @@ struct ReadAheadAnyKNoPrefetchPolicy : ReadAheadStagedPolicy
 struct ReadAheadAnyKPolicy : ReadAheadAnyKNoPrefetchPolicy
 {
     [[maybe_unused]] static constexpr ck_tile::index_t kReadAheadGl2Dist = 4;
+};
+// -policy=readahead_splitk: the read-ahead K loop with cluster barriers (early signal), without
+// the K-tile L2 prefetch (kReadAheadGl2Dist 0), an even K tile count per split, and cluster-fused
+// split-K (the K splits of a tile in the cluster's z, reduced in the kernel through a workspace).
+struct ReadAheadSplitKPolicy : ReadAheadAnyKNoPrefetchPolicy
+{
+    [[maybe_unused]] static constexpr bool kReadAheadAnyK = false;
+    [[maybe_unused]] static constexpr bool kClusterSplitK = true;
+};
+// -policy=readahead_splitk_anyk: the same with any K tile count per split.
+struct ReadAheadSplitKAnyKPolicy : ReadAheadSplitKPolicy
+{
+    [[maybe_unused]] static constexpr bool kReadAheadAnyK = true;
 };
 
 // One compiled kernel per (tile, epilogue, C type, cluster). The configuration follows the
@@ -341,9 +370,10 @@ struct DeviceBuffers
     void* sa = nullptr;
     void* sb = nullptr;
     void* c  = nullptr;
+    void* ws = nullptr; // cluster-fused split-K workspace
     ~DeviceBuffers()
     {
-        for(void* p : {a, b, sa, sb, c})
+        for(void* p : {a, b, sa, sb, c, ws})
             if(p != nullptr)
                 (void)hipFree(p);
     }
@@ -541,7 +571,16 @@ int run(const ck_tile::ArgParser& arg, const std::string& bench_name)
                                                 {p.K},
                                                 {},
                                                 p.N);
-    const auto kargs = Kernel::MakeKernelArgs(args);
+    auto kargs = Kernel::MakeKernelArgs(args);
+    // Cluster-fused split-K: the workspace the splits exchange their partial tiles through
+    // (none needed at k_batch 1). It needs no initialisation.
+    if constexpr(Kernel::kClusterSplitK)
+    {
+        const size_t ws_bytes = Kernel::GetWorkSpaceSize(kargs);
+        if(ws_bytes > 0)
+            BENCH_HIP_CHECK(hipMalloc(&d.ws, ws_bytes));
+        Kernel::SetWorkSpacePointer(kargs, d.ws);
+    }
     if(!Kernel::IsSupportedArgument(kargs))
     {
         std::printf("{\"type\":\"reject\",\"bench\":\"%s\",\"M\":%d,\"N\":%d,\"K\":%d,"
@@ -557,13 +596,16 @@ int run(const ck_tile::ArgParser& arg, const std::string& bench_name)
     hipStream_t stream = nullptr;
     const dim3 grids   = Kernel::GridSize(p.M, p.N, k_batch);
     const dim3 blocks  = Kernel::BlockSize();
+    // (cluster-fused split-K: the K splits in the cluster's z, ClusterSize(k_batch))
+    const dim3 cluster = Kernel::ClusterSize(k_batch);
     auto launch        = [&] {
-        if(k_batch > 1)
+        // split-K into C atomically: C starts at zero (cluster-fused split-K stores C once)
+        if(k_batch > 1 && !Kernel::kClusterSplitK)
             BENCH_HIP_CHECK(hipMemsetAsync(d.c, 0, c_elems * sizeof(CDataType), stream));
-        if constexpr(Inst::kCluster)
+        if constexpr(Inst::kCluster || Kernel::kClusterSplitK)
             ck_tile::launch_kernel(
                 ck_tile::stream_config{stream, false},
-                ck_tile::make_kernel<1>(Kernel{}, Kernel::ClusterSize(), grids, blocks, 0, kargs));
+                ck_tile::make_kernel<1>(Kernel{}, cluster, grids, blocks, 0, kargs));
         else
             ck_tile::launch_kernel(ck_tile::stream_config{stream, false},
                                    ck_tile::make_kernel<1>(Kernel{}, grids, blocks, 0, kargs));
@@ -673,7 +715,9 @@ int run(const ck_tile::ArgParser& arg, const std::string& bench_name)
                             gotf,
                             sabs[i]);
         }
-        const bool pass = bad == 0 && (nondeterministic == 0 || k_batch > 1);
+        // (only the atomic split-K may differ between launches)
+        const bool pass =
+            bad == 0 && (nondeterministic == 0 || (k_batch > 1 && !Kernel::kClusterSplitK));
         std::printf("{\"type\":\"verify\",\"bench\":\"%s\",\"mode\":\"%s\",\"M\":%d,\"N\":%d,"
                     "\"K\":%d,\"k_batch\":%d,\"seed\":%llu,\"check\":\"%s\",\"checked\":%zu,"
                     "\"exact_checked\":%zu,\"bad\":%zu,\"launches\":%d,"
@@ -825,10 +869,34 @@ int dispatch_policy(const ck_tile::ArgParser& arg)
     const std::string policy  = arg.get_str("policy");
     const std::string tile    = arg.get_str("tile");
     const std::string cluster = arg.get_str("cluster");
-    if(arg.get_str("c_dtype") != "bf16" || arg.get_str("epilogue") != "tdm" ||
-       arg.get_int("k_batch") != 1)
+    if(arg.get_str("c_dtype") != "bf16" || arg.get_str("epilogue") != "tdm")
     {
-        std::printf("-policy=%s needs -c_dtype=bf16 -epilogue=tdm -k_batch=1\n", policy.c_str());
+        std::printf("-policy=%s needs -c_dtype=bf16 -epilogue=tdm\n", policy.c_str());
+        return 2;
+    }
+    if(policy == "readahead_splitk" || policy == "readahead_splitk_anyk")
+    {
+        const std::string name = "ck_comp_tdm_v3_mxfp8_e8m0x32_rcr_cbf16_" + tile +
+                                 "_w4x1x1_wt16x16x128_tdm_cl" + cluster + "_" + policy + "_kb" +
+                                 arg.get_str("k_batch");
+        // 4x1 waves (all along M): 224-wide tiles of 14 N iterations
+        if(tile == "256x224x256" && cluster == "2x2")
+        {
+            if(policy == "readahead_splitk")
+                return run<Instance<256, 224, 256, 4, 1, true, C, 16, 2, ReadAheadSplitKPolicy, 2>>(
+                    arg, name);
+            return run<Instance<256, 224, 256, 4, 1, true, C, 16, 2, ReadAheadSplitKAnyKPolicy, 2>>(
+                arg, name);
+        }
+        std::printf("unsupported -policy=%s -tile=%s -cluster=%s (see the header)\n",
+                    policy.c_str(),
+                    tile.c_str(),
+                    cluster.c_str());
+        return 2;
+    }
+    if(arg.get_int("k_batch") != 1)
+    {
+        std::printf("-policy=%s needs -k_batch=1\n", policy.c_str());
         return 2;
     }
     const std::string name = "ck_comp_tdm_v3_mxfp8_e8m0x32_rcr_cbf16_" + tile +
@@ -923,13 +991,15 @@ int main(int argc, char* argv[])
             "cluster",
             "1x1",
             "1x1 | 2x2 (256x256x256 only; with -policy, MxN): workgroup cluster with TDM multicast")
-        .insert("k_batch", "1", "split K into this many atomically added ranges (CShuffle only)")
+        .insert("k_batch",
+                "1",
+                "split K into this many ranges, added into C atomically (CShuffle only) or, with "
+                "-policy=readahead_splitk, in the kernel")
         .insert("read_ahead", "0", "1: the read-ahead K loop demo instance (see the header)")
         .insert("policy",
                 "default",
-                "default | wide | readahead_anyk | readahead_anyk_nopf | readahead_staged (tuned; "
-                "see the "
-                "header)")
+                "default | wide | readahead_anyk | readahead_anyk_nopf | readahead_staged | "
+                "readahead_splitk | readahead_splitk_anyk (tuned; see the header)")
         .insert("mode", "verify-sparse", "verify-sparse | verify-rand | peak | sustained")
         .insert("data", "rand", "input data for peak/sustained: rand | sparse")
         .insert("seed", "12345", "RNG seed for the inputs")

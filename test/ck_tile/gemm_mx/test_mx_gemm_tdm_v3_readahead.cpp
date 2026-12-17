@@ -19,6 +19,9 @@
  *          - With kReadAheadAnyK, odd counts and a single K tile run, on every cluster shape.
  *          - Split-K: every split must start on a K tile boundary of the swizzled layout, and
  *            without kReadAheadAnyK hold an even K tile count.
+ *          - Cluster-fused split-K (MxGemmKernel::kClusterSplitK, example 55's
+ *            -policy=readahead_splitk): k_batch 2 and 4, partial and cluster-padding tiles, odd K
+ *            tile counts per split with kReadAheadAnyK, and the host checks.
  *          - Host only: the per-M-tile scale row stride (GetScalePacksKRowStride) rounds up to
  *            whole K tiles in every swizzled configuration.
  *          - The default K loop with wide scale reads takes K tails: a partial last K tile and K
@@ -228,6 +231,84 @@ TYPED_TEST(TestMxGemmTdmV3ReadAheadSplitK, SplitK)
     this->Run(512, 512, 2048, 4);
     if constexpr(kAnyK)
         this->Run(512, 512, 1536, 2);
+}
+
+// --- cluster-fused split-K (TDM epilogue) --------------------------------------------------------
+
+template <typename Cfg>
+class TestMxGemmTdmV3ClusterSplitK : public TestMxGemmTdmV3ReadAhead<Cfg>
+{
+};
+// Example 55's -policy=readahead_splitk instance: 256x224x256 on 4x1 waves (14 N iterations) in
+// 2x2 clusters; the same with kReadAheadAnyK; and 256x256x256 on 2x2 waves without a cluster in
+// the block shape (clusters of 1 x 1 x k_batch, up to 16 splits).
+using ClusterSplitKConfigs =
+    ::testing::Types<Config<ClusterSplitKPolicy, true, 2, 2, 256, 224, 256, 0, 2, 0, 4, 1>,
+                     Config<ClusterSplitKAnyKPolicy, true, 2, 2, 256, 224, 256, 0, 2, 0, 4, 1>,
+                     Config<ClusterSplitKAnyKPolicy, true, 1, 1>>;
+TYPED_TEST_SUITE(TestMxGemmTdmV3ClusterSplitK, ClusterSplitKConfigs);
+
+// k_batch 2 on whole tiles; k_batch 4 on partial M and N tiles (300 x 200), whose tile counts the
+// 2x2 cluster rounds up (padding workgroups); with kReadAheadAnyK, three K tiles per split.
+TYPED_TEST(TestMxGemmTdmV3ClusterSplitK, SplitK)
+{
+    constexpr ck_tile::index_t kN = TypeParam::kTileN;
+    this->Run(256, kN, 1024, 2);
+    this->Run(300, 200, 2048, 4);
+    if constexpr(TypeParam::Policy::kReadAheadAnyK)
+        this->Run(300, 200, 1536, 2);
+}
+
+TYPED_TEST(TestMxGemmTdmV3ClusterSplitK, HostChecks)
+{
+    using Kernel = typename TypeParam::Kernel;
+    static_assert(Kernel::kClusterSplitK);
+    constexpr bool kAnyK            = TypeParam::Policy::kReadAheadAnyK;
+    constexpr ck_tile::index_t kCMN = TypeParam::kCluster ? 4 : 1; // workgroups per z plane
+
+    // The workspace: k_batch slices of M x N bf16, none at k_batch 1.
+    const ck_tile::MxGemmHostArgs<1, 1, 0> args({nullptr},
+                                                {nullptr},
+                                                {nullptr},
+                                                {nullptr},
+                                                {},
+                                                nullptr,
+                                                4,
+                                                512,
+                                                448,
+                                                2048,
+                                                {2048},
+                                                {2048},
+                                                {},
+                                                448);
+    const auto kargs = Kernel::MakeKernelArgs(args);
+    EXPECT_EQ(kargs.workspace_ptr, nullptr);
+    EXPECT_EQ(Kernel::GetWorkSpaceSize(kargs), 4u * 512u * 448u * sizeof(CDataType));
+    const dim3 cluster = Kernel::ClusterSize(4);
+    EXPECT_EQ(cluster.x * cluster.y, static_cast<unsigned>(kCMN));
+    EXPECT_EQ(cluster.z, 4u);
+
+    EXPECT_TRUE(HostSupported<TypeParam>(512, 448, 2048, 1, nullptr)); // no workspace at k_batch 1
+    EXPECT_TRUE(HostSupported<TypeParam>(512, 448, 2048, 2));
+    EXPECT_TRUE(HostSupported<TypeParam>(512, 448, 2048, 4));
+    // a workspace is needed, aligned to 16 bytes
+    EXPECT_FALSE(HostSupported<TypeParam>(512, 448, 2048, 2, nullptr));
+    EXPECT_FALSE(
+        HostSupported<TypeParam>(512, 448, 2048, 2, static_cast<char*>(kHostWorkspace) + 8));
+    // the reduction takes 2, 4, 8 or 16 splits
+    EXPECT_FALSE(HostSupported<TypeParam>(512, 448, 3 * 512, 3));
+    // at most 16 workgroups per cluster
+    EXPECT_EQ(HostSupported<TypeParam>(512, 448, 8 * 256, 8), kCMN * 8 <= 16);
+    EXPECT_EQ(HostSupported<TypeParam>(512, 448, 16 * 256, 16), kCMN * 16 <= 16);
+    EXPECT_FALSE(HostSupported<TypeParam>(512, 448, 32 * 256, 32));
+    // splits must start on K tile boundaries: 4.5 and 1.5 K tiles per split
+    EXPECT_FALSE(HostSupported<TypeParam>(512, 448, 2304, 2));
+    EXPECT_FALSE(HostSupported<TypeParam>(512, 448, 1536, 4));
+    // three K tiles per split: kReadAheadAnyK only
+    EXPECT_EQ(HostSupported<TypeParam>(512, 448, 1536, 2), kAnyK);
+    // C stored in 16-byte groups: N a multiple of 8 bf16
+    EXPECT_FALSE(HostSupported<TypeParam>(512, 452, 2048, 2));
+    EXPECT_TRUE(HostSupported<TypeParam>(512, 456, 2048, 2));
 }
 
 } // namespace

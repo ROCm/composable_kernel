@@ -194,6 +194,11 @@ struct GemmPipelineAgBgCrCompTDMV3 : public GemmPipelineAgBgCrCompTDMV1<Problem,
     /// IsCTensorSupported still applies.
     static constexpr bool kSupportsTdmSplitK = true;
 
+    /// Policy::kClusterSplitK: the kernel runs the k_batch splits of a tile in the cluster's z
+    /// dimension (MxGemmKernel's cluster-fused split-K); TDM multicasts within the workgroup's z
+    /// plane.
+    static constexpr bool kClusterSplitK = Policy::kClusterSplitK;
+
     template <GemmPipelineScheduler Scheduler>
     struct PipelineImpl : public PipelineImplBase
     {
@@ -430,12 +435,10 @@ struct GemmPipelineAgBgCrCompTDMV3 : public GemmPipelineAgBgCrCompTDMV1<Problem,
             {
                 constexpr index_t kWave   = get_warp_size();
                 constexpr index_t kChunks = kWords / 4;
-                static_assert(kWords % 4 == 0 && kChunks % kWave == 0,
-                              "kMxScaleLds: a stage's scale words must split into 16-byte chunks "
-                              "evenly over the issuer wave");
+                static_assert(kWords % 4 == 0,
+                              "kMxScaleLds: a stage's scale words must split into 16-byte chunks");
                 const index_t c0 = 4 * static_cast<index_t>(get_lane_id());
-                static_for<0, kChunks / kWave, 1>{}([&](auto i) {
-                    const index_t c = c0 + 4 * kWave * i.value;
+                const auto copy  = [&](index_t c) {
 #if defined(__gfx125__)
                     using v4i_t = __attribute__((vector_size(16))) int;
                     __builtin_amdgcn_global_load_async_to_lds_b128(
@@ -448,7 +451,16 @@ struct GemmPipelineAgBgCrCompTDMV3 : public GemmPipelineAgBgCrCompTDMV1<Problem,
                     ignore = dst;
                     ignore = c;
 #endif
-                });
+                };
+                static_for<0, kChunks / kWave, 1>{}(
+                    [&](auto i) { copy(c0 + 4 * kWave * i.value); });
+                // A last partial pass when the chunks do not fill whole passes of the wave (e.g.
+                // the 224-row B scales of a 224-wide tile): the lanes past the end copy nothing.
+                if constexpr(kChunks % kWave != 0)
+                {
+                    if(static_cast<index_t>(get_lane_id()) < kChunks % kWave)
+                        copy(c0 + 4 * kWave * (kChunks / kWave));
+                }
             }
             template <index_t S>
             CK_TILE_DEVICE void issue_a()
@@ -725,6 +737,21 @@ struct GemmPipelineAgBgCrCompTDMV3 : public GemmPipelineAgBgCrCompTDMV1<Problem,
                 tdm_config_b[1].workgroup_mask =
                     Policy::template GetTDMWorkgroupMask<MultiCastDirection::kN, Problem>(
                         block_id_in_cluster);
+                if constexpr(OuterClass::kClusterSplitK)
+                {
+                    // The cluster's z planes run different K splits: a plane's workgroups share
+                    // their loads only among themselves (the masks above cover plane 0; a
+                    // workgroup's cluster flat id is x + y * kclusterM + z * kPlane).
+                    constexpr index_t kPlane =
+                        Problem::BlockGemmShape::kclusterM * Problem::BlockGemmShape::kclusterN;
+                    const index_t shift = static_cast<index_t>(block_id_in_cluster.z) * kPlane;
+                    static_for<0, 2, 1>{}([&](auto i) {
+                        tdm_config_a[i].workgroup_mask =
+                            static_cast<uint16_t>(tdm_config_a[i].workgroup_mask << shift);
+                        tdm_config_b[i].workgroup_mask =
+                            static_cast<uint16_t>(tdm_config_b[i].workgroup_mask << shift);
+                    });
+                }
             }
 
             static_assert(1 == std::tuple_size_v<AsDramBlockWindowTmp>);
