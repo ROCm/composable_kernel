@@ -5,11 +5,12 @@
 
 """The comp_tdm_ring validation cases both rule sets must agree on.
 
-tile_engine's mx_tdm_ring.py (validate_instance, MxTdmRingSpec.validate) and the C++ policy and
-pipeline (Policy::GetReason, the pipeline's GetUnsupportedReason) implement the same rules. Each
-row here is checked by both: dispatcher/tests/test_mx_gemm_tdm_ring.py runs the Python spec, and
-test_mx_gemm_tdm_ring_host.cpp includes the rows as parity_cases.inc, which CMake generates in
-the build tree with this script (--output).
+tile_engine's mx_tdm_ring.py (validate_instance, MxTdmRingSpec.validate) and the C++ policy,
+pipeline and kernel (Policy::GetReason, the pipeline's GetUnsupportedReason, then the kernel's
+check of E) implement the same rules. Each row here is checked by both:
+dispatcher/tests/test_mx_gemm_tdm_ring.py runs the Python spec, and test_mx_gemm_tdm_ring_host.cpp
+includes the rows as parity_cases.inc, which CMake generates in the build tree with this script
+(--output).
 """
 
 import argparse
@@ -152,23 +153,24 @@ PARITY_CASES = [
         mnk=(256, 11008, 2048 * 128),
     ),
     # E's offsets are in elements: 32768 x 33024 bf16 (past 2^31 bytes) runs, 46592 x 46592 (past
-    # 2^31 elements) needs WideD in any E type, exactly 2^31 elements runs.
+    # 2^31 elements) needs an epilogue that rebases E (wide_e) in any E type, exactly 2^31
+    # elements runs.
     _row("e_bf16", T256X256, "ok", tuning=NO_CLUSTER, mnk=(32768, 33024, 2048)),
     _row("e_2e31", T256X256, "ok", tuning=NO_CLUSTER, mnk=(32768, 65536, 2048)),
-    _row("e_46592", T256X256, "wide_d", tuning=NO_CLUSTER, mnk=(46592, 46592, 2048)),
+    _row("e_46592", T256X256, "wide_e", tuning=NO_CLUSTER, mnk=(46592, 46592, 2048)),
     _row(
         "e_46592_fp8",
         T256X256,
-        "wide_d",
+        "wide_e",
         out="fp8e4m3",
         tuning=NO_CLUSTER,
         mnk=(46592, 46592, 2048),
     ),
     _row(
-        "e_46592_wide_d",
+        "e_46592_wide_e",
         T256X256,
         "ok",
-        tuning={**NO_CLUSTER, "wide_d": True},
+        tuning={**NO_CLUSTER, "wide_e": True},
         mnk=(46592, 46592, 2048),
     ),
     # 52.5 GiB of A on a WideA instance: its scales pass 2^31 bytes. At 262144 rows they are
@@ -244,7 +246,7 @@ def _cpp_traits(row):
     if spec.tail_steps in (0, 1):
         return ring.cpp_kernel_traits(spec, row["tuning"])
     flags = ", ".join(
-        "true" if flag else "false" for flag in (spec.wide_a, spec.wide_b, spec.wide_d)
+        "true" if flag else "false" for flag in (spec.wide_a, spec.wide_b)
     )
     return f"ck_tile::MxTdmGemmTraits<false, false, {flags}, {spec.tail_steps}>"
 
@@ -269,7 +271,11 @@ def _cpp_row(row):
         check = f'check_instance<P, RowPolicy>("{row["name"]}", "{row["reason"]}");'
     else:
         m, n, k = row["mnk"]
-        check = f'check_problem<P, RowPolicy>("{row["name"]}", {m}, {n}, {k}, "{row["reason"]}");'
+        rebase_e = "true" if row_spec(row).wide_e else "false"
+        check = (
+            f'check_problem<P, RowPolicy, {rebase_e}>("{row["name"]}", {m}, {n}, {k}, '
+            f'"{row["reason"]}");'
+        )
     return [
         "{",
         f"    using P = {problem};",

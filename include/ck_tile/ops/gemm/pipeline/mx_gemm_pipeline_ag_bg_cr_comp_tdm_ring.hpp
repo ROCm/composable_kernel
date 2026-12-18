@@ -101,6 +101,10 @@ struct MxGemmPipelineAgBgCrCompTDMRing
     }
 
     static constexpr auto Scheduler = Problem::Scheduler;
+    static_assert(!Problem::LargeTensors,
+                  "comp_tdm_ring does not take LargeTensors: WideA / WideB and "
+                  "MxTdmStoreEpilogue's RebaseE do its job, rebasing each tile at a "
+                  "64-bit row offset past 2^31");
 
     static constexpr index_t kBlockSize     = Problem::kBlockSize;
     static constexpr index_t BlockSize      = Problem::kBlockSize;
@@ -108,7 +112,6 @@ struct MxGemmPipelineAgBgCrCompTDMRing
     static constexpr bool kPadN             = Problem::kPadN;
     static constexpr bool kPadK             = Problem::kPadK;
     static constexpr bool Preshuffle        = false;
-    static constexpr bool LargeTensors      = Problem::LargeTensors;
     static constexpr index_t ScaleBlockSize = Problem::ScaleBlockSize;
     static constexpr index_t MXdlPackEff    = 1;
     static constexpr index_t NXdlPackEff    = 1;
@@ -214,7 +217,7 @@ struct MxGemmPipelineAgBgCrCompTDMRing
                            Policy::template GetTuningName<Problem>();
         if(!std::is_same_v<ODataType, fp8_t>)
             name += std::is_same_v<ODataType, half_t> ? "_fp16" : "_bf16";
-        if(Traits::kWideA || Traits::kWideB || Traits::kWideD)
+        if(Traits::kWideA || Traits::kWideB)
             name += "_wide";
         if(Traits::kHasTail)
             name += "_tail";
@@ -222,10 +225,10 @@ struct MxGemmPipelineAgBgCrCompTDMRing
     }
 
     /// Ok if this instance runs an M x N x K problem, else the first rule of the problem's shape
-    /// it breaks (the others hold at compile time). The byte offsets of A and B and the element
-    /// offsets of E are 32-bit unless Traits widen them (WideA, WideB, WideD); the scales' byte
-    /// offsets always are. The ScaleSpan rule also bounds K: with tiles of at least 128 rows it
-    /// takes only K up to 2^29, so the K loop's 32-bit K arithmetic does not overflow.
+    /// it breaks (the others hold at compile time). The byte offsets of A and B are 32-bit unless
+    /// Traits widen them (WideA, WideB); E's are the epilogue's, which the kernel checks; the
+    /// scales' byte offsets always are. The ScaleSpan rule also bounds K: with tiles of at least
+    /// 128 rows it takes only K up to 2^29, so the K loop's 32-bit K arithmetic does not overflow.
     CK_TILE_HOST static MxTdmRingReason GetUnsupportedReasonCode(index_t M, index_t N, index_t K)
     {
         using R         = MxTdmRingReason;
@@ -247,8 +250,6 @@ struct MxGemmPipelineAgBgCrCompTDMRing
             reason = R::WideA;
         else if(!Traits::kWideB && need.wide_b)
             reason = R::WideB;
-        else if(!Traits::kWideD && need.wide_d)
-            reason = R::WideD;
         else if(MxTdmSpans<Problem>(M, N, K).scale_span())
             reason = R::ScaleSpan;
         return reason;

@@ -28,6 +28,13 @@ std::string why(index_t M, index_t N, index_t K)
     const char* reason = P::GetUnsupportedReason(M, N, K);
     return reason ? reason : "";
 }
+/// The reason of the kernel of pipeline P, whose epilogue rebases E with RebaseE: the pipeline's,
+/// then E's.
+template <typename P, bool RebaseE = false>
+std::string kernel_why(index_t M, index_t N, index_t K)
+{
+    return why<KernelOf<P, RebaseE>>(M, N, K);
+}
 std::string message(R r) { return ck_tile::mx_tdm_ring_reason_message(r); }
 
 template <typename P, typename InstancePolicy>
@@ -37,18 +44,20 @@ void check_instance(const char* name, const char* want)
         << name;
 }
 
-template <typename P, typename InstancePolicy>
+template <typename P, typename InstancePolicy, bool RebaseE>
 void check_problem(const char* name, index_t M, index_t N, index_t K, const char* want)
 {
     using Pipeline = ck_tile::MxGemmPipelineAgBgCrCompTDMRing<P, InstancePolicy>;
-    const R reason = Pipeline::GetUnsupportedReasonCode(M, N, K);
-    EXPECT_STREQ(ck_tile::mx_tdm_ring_reason_code(reason), want) << name;
-    // The message is the code's.
-    const char* why = Pipeline::GetUnsupportedReason(M, N, K);
-    if(reason == R::Ok)
-        EXPECT_EQ(why, nullptr) << name;
-    else
+    // The kernel's reason: the pipeline's, then E's (kMxTdmWideEReasonCode), each with its message.
+    const R reason   = Pipeline::GetUnsupportedReasonCode(M, N, K);
+    const char* why  = KernelOf<Pipeline, RebaseE>::GetUnsupportedReason(M, N, K);
+    const char* code = reason != R::Ok ? ck_tile::mx_tdm_ring_reason_code(reason)
+                                       : (why ? ck_tile::kMxTdmWideEReasonCode : "ok");
+    EXPECT_STREQ(code, want) << name;
+    if(reason != R::Ok)
         EXPECT_STREQ(why, ck_tile::mx_tdm_ring_reason_message(reason)) << name;
+    else if(why)
+        EXPECT_STREQ(why, ck_tile::kMxTdmWideEReasonMessage) << name;
 }
 
 // The rows of parity_cases.py, which dispatcher/tests/test_mx_gemm_tdm_ring.py checks against
@@ -92,13 +101,15 @@ TEST(MxGemmTdmRingHost, Rejects)
     EXPECT_EQ((why<P>(11008, 256, 2048 * 127)), "");
     EXPECT_EQ((why<P>(11008, 256, 2048 * 128)), message(R::WideA));
     EXPECT_EQ((why<P>(256, 11008, 2048 * 128)), message(R::WideB));
-    // E's offsets are in elements: 32768 x 33024 bf16, past 2^31 bytes, runs; 46592 x 46592 is
-    // past 2^31 elements, in any E type; exactly 2^31 elements runs (the last one's offset,
-    // 2^31 - 1, is 32-bit).
-    EXPECT_EQ((why<P>(32768, 33024, 2048)), "");
-    EXPECT_EQ((why<P>(46592, 46592, 2048)), message(R::WideD));
-    EXPECT_EQ((why<RingPipeline<fp8_t, 1, 1>>(46592, 46592, 2048)), message(R::WideD));
-    EXPECT_EQ((why<P>(32768, 65536, 2048)), "");
+    // E's offsets are in elements, and the kernel checks them: 32768 x 33024 bf16, past 2^31
+    // bytes, runs; 46592 x 46592 is past 2^31 elements, in any E type; exactly 2^31 elements runs
+    // (the last one's offset, 2^31 - 1, is 32-bit).
+    const std::string wide_e = ck_tile::kMxTdmWideEReasonMessage;
+    EXPECT_EQ((kernel_why<P>(32768, 33024, 2048)), "");
+    EXPECT_EQ((why<P>(46592, 46592, 2048)), "");
+    EXPECT_EQ((kernel_why<P>(46592, 46592, 2048)), wide_e);
+    EXPECT_EQ((kernel_why<RingPipeline<fp8_t, 1, 1>>(46592, 46592, 2048)), wide_e);
+    EXPECT_EQ((kernel_why<P>(32768, 65536, 2048)), "");
 }
 
 template <typename A,
@@ -180,10 +191,10 @@ TEST(MxGemmTdmRingHost, PolicyRules)
               R::WaveGroup);
     EXPECT_EQ((Policy::GetReason<Problem<Fp6, Fp6, bf16_t, 256, 256, 256, 2, 2, 32, 16>>()),
               R::Mma);
-    using Edge  = ck_tile::MxTdmGemmTraits<true, false, false, false, false, 0>;
-    using Tail  = ck_tile::MxTdmGemmTraits<false, false, false, false, false, 1>;
-    using Tail2 = ck_tile::MxTdmGemmTraits<false, false, false, false, false, 2>;
-    using Wide  = ck_tile::MxTdmGemmTraits<false, false, true, true, true, 0>;
+    using Edge  = ck_tile::MxTdmGemmTraits<true, false, false, false, 0>;
+    using Tail  = ck_tile::MxTdmGemmTraits<false, false, false, false, 1>;
+    using Tail2 = ck_tile::MxTdmGemmTraits<false, false, false, false, 2>;
+    using Wide  = ck_tile::MxTdmGemmTraits<false, false, true, true, 0>;
     EXPECT_EQ((Policy::GetReason<Problem<Fp6, Fp6, bf16_t, 256, 256, 256, 2, 2, 16, 16, Edge>>()),
               R::Traits);
     EXPECT_EQ((Policy::GetReason<Problem<Fp6, Fp6, bf16_t, 256, 256, 256, 2, 2, 16, 16, Tail2>>()),
@@ -195,10 +206,11 @@ TEST(MxGemmTdmRingHost, PolicyRules)
 }
 
 // The traits lift rules: a K tail instance takes any K that is a multiple of 16, wide instances
-// A and B past 2^31 bytes and E past 2^31 elements (the scales' offsets stay 32-bit).
+// A and B past 2^31 bytes (the scales' offsets stay 32-bit), and a kernel whose epilogue rebases
+// E takes E past 2^31 elements.
 TEST(MxGemmTdmRingHost, TraitsRun)
 {
-    using Tail = RingPipeline<bf16_t, 1, 1, 4, MxTdmRingGemmTraits<false, false, false, true>>;
+    using Tail = RingPipeline<bf16_t, 1, 1, 4, MxTdmRingGemmTraits<false, false, true>>;
     EXPECT_EQ((why<Tail>(256, 256, 16)), "");
     EXPECT_EQ((why<Tail>(256, 256, 2048 + 16)), "");
     EXPECT_EQ((why<Tail>(256, 256, 4096)), "");
@@ -206,8 +218,7 @@ TEST(MxGemmTdmRingHost, TraitsRun)
     using WideA = RingPipeline<bf16_t, 1, 1, 4, MxTdmRingGemmTraits<true>>;
     EXPECT_EQ((why<WideA>(11008, 256, 2048 * 128)), "");
     EXPECT_EQ((why<WideA>(256, 11008, 2048 * 128)), message(R::WideB));
-    using WideD = RingPipeline<bf16_t, 1, 1, 4, MxTdmRingGemmTraits<false, false, true>>;
-    EXPECT_EQ((why<WideD>(46592, 46592, 2048)), "");
+    EXPECT_EQ((kernel_why<RingPipeline<bf16_t, 1, 1>, true>(46592, 46592, 2048)), "");
     // 12 GiB of A (scales 512 MiB) runs; past 48 GiB of A its scales pass 2^31 bytes.
     EXPECT_EQ((why<WideA>(65536, 256, 2048 * 64 * 2)), "");
     EXPECT_EQ((why<WideA>(262144, 256, 2048 * 140)), message(R::ScaleSpan));
@@ -217,12 +228,12 @@ TEST(MxGemmTdmRingHost, TraitsRun)
 // M x N x K problem needs.
 TEST(MxGemmTdmRingHost, SelectTraits)
 {
-    EXPECT_TRUE((std::is_same_v<MxTdmRingGemmTraits<true, false, true, true>,
-                                ck_tile::MxTdmGemmTraits<false, false, true, false, true, 1>>));
+    EXPECT_TRUE((std::is_same_v<MxTdmRingGemmTraits<true, false, true>,
+                                ck_tile::MxTdmGemmTraits<false, false, true, false, 1>>));
     using P        = typename RingPipeline<bf16_t, 1, 1>::Problem;
     const auto get = [](index_t M, index_t N, index_t K) {
         const auto t = ck_tile::MxTdmRingSelectTraits<P>(M, N, K);
-        return std::to_string(t.wide_a) + std::to_string(t.wide_b) + std::to_string(t.wide_d) +
+        return std::to_string(t.wide_a) + std::to_string(t.wide_b) + std::to_string(t.wide_e) +
                std::to_string(t.k_tail);
     };
     EXPECT_EQ(get(256, 256, 2048 * 3), "0000");
@@ -241,10 +252,9 @@ TEST(MxGemmTdmRingHost, KernelNames)
               "mx_gemm_tdm_ring_mxfp6_t256x256x256_c2x4_bf16");
     EXPECT_EQ((RingPipeline<half_t, 2, 2, 0>::GetKernelName()),
               "mx_gemm_tdm_ring_mxfp6_t256x256x256_c2x2_pf0_fp16");
-    EXPECT_EQ(
-        (RingPipeline<fp8_t, 1, 1, 4, MxTdmRingGemmTraits<true, false, false, true>, 128, 128>::
-             GetKernelName()),
-        "mx_gemm_tdm_ring_mxfp6_t128x128x256_c1x1_wide_tail");
+    EXPECT_EQ((RingPipeline<fp8_t, 1, 1, 4, MxTdmRingGemmTraits<true, false, true>, 128, 128>::
+                   GetKernelName()),
+              "mx_gemm_tdm_ring_mxfp6_t128x128x256_c1x1_wide_tail");
 }
 
 TEST(MxGemmTdmRingHost, Layout)

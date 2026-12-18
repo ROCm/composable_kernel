@@ -98,18 +98,19 @@ TEST(MxGemmTdmRingLargeCases, WideB)
 }
 
 // E past 2^31 bytes, under 2^31 elements: 32768 x 33280 bf16 (2.03 GiB), with a K tail, on a 2x2
-// cluster, without WideD.
+// cluster, on an epilogue that does not rebase E.
 TEST(MxGemmTdmRingLargeCases, EPast2e31BytesKTail)
 {
-    check_sampled<Ring<bf16_t, 2, 2, 4, MxTdmRingGemmTraits<false, false, false, true>>>(
+    check_sampled<Ring<bf16_t, 2, 2, 4, MxTdmRingGemmTraits<false, false, true>>>(
         32768, 33280, 2048 + 48);
 }
 
-// E past 2^31 elements: 46592 x 46592 bf16 (4.04 GiB), with a K tail, on a 2x2 cluster.
-TEST(MxGemmTdmRingLargeCases, WideDKTail)
+// E past 2^31 elements: 46592 x 46592 bf16 (4.04 GiB), with a K tail, on a 2x2 cluster, on an
+// epilogue that rebases E.
+TEST(MxGemmTdmRingLargeCases, WideEKTail)
 {
-    check_sampled<Ring<bf16_t, 2, 2, 4, MxTdmRingGemmTraits<false, false, true, true>>>(
-        46592, 46592, 2048 + 48);
+    check_sampled<KernelOf<RingPipeline<bf16_t, 2, 2, 4, MxTdmRingGemmTraits<false, false, true>>,
+                           /*RebaseE=*/true>>(46592, 46592, 2048 + 48);
 }
 
 } // namespace

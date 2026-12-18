@@ -28,7 +28,7 @@ using ck_tile::long_index_t;
 namespace sched = ck_tile::mx_tdm_scheduled;
 
 /// A comp_tdm_scheduled pipeline: A, B and E types, tile, wave group, WMMA atom (32 or 16 rows),
-/// tuning (a Tu) and the shape traits (edge M/N, wide A/B/E, tail steps).
+/// tuning (a Tu) and the shape traits (edge M/N, wide A/B, tail steps).
 template <typename A,
           typename B,
           typename O,
@@ -53,12 +53,12 @@ using Pipeline = ck_tile::MxGemmPipelineAgBgCrCompTDMScheduled<
     typename Tuning::Policy>;
 
 /// The kernel of a comp_tdm_scheduled pipeline: its N-major partitioner and TdmEpilogue (E
-/// through LDS).
-template <typename P>
+/// through LDS), which rebases E per tile with RebaseE (E past 2^31 elements).
+template <typename P, bool RebaseE = false>
 using KernelOf =
     ck_tile::MxGemmKernel<ck_tile::GemmTile2DNMajorPartitioner<typename P::BlockGemmShape>,
                           P,
-                          ck_tile::MxTdmStoreEpilogue<P>>;
+                          ck_tile::MxTdmStoreEpilogue<P, RebaseE>>;
 
 /// Kernel with its pipeline's Problem::TailNum T. TdmEpilogue does not depend on the pipeline's
 /// TailNum.
@@ -127,7 +127,7 @@ using DirectReads =
     ck_tile::MxTdmScheduledDirectReadsPolicy<Gl2, Interleave, LdsBuffers, RegisterScales>;
 
 template <bool EdgeM, bool EdgeN, index_t TailSteps>
-using Shape = ck_tile::MxTdmScheduledGemmTraits<EdgeM, EdgeN, false, false, false, TailSteps>;
+using Shape = ck_tile::MxTdmScheduledGemmTraits<EdgeM, EdgeN, false, false, TailSteps>;
 
 /// FP6 on the small tuning's tile, bf16 out: 64x128x512, 2x2 waves, the 16x16 atom.
 template <typename Tuning, typename Traits>

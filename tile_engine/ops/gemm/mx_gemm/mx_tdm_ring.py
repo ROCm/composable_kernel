@@ -81,19 +81,19 @@ TUNING_DEFAULTS: Dict[str, object] = {
 }
 
 #: Shape-dependent code paths of an instance (the Problem's MxTdmRingGemmTraits, one key per
-#: trait the ring takes): tail_steps 1 runs any K that is a multiple of 16, 0 only K a multiple of
-#: 2048; wide_a and wide_b take 64-bit offsets for A and B past 2^31 bytes, wide_d for E past
-#: 2^31 elements.
+#: trait the ring takes, and the epilogue's RebaseE): tail_steps 1 runs any K that is a multiple
+#: of 16, 0 only K a multiple of 2048; wide_a and wide_b take 64-bit offsets for A and B past 2^31
+#: bytes, wide_e (MxTdmStoreEpilogue<P, RebaseE>) for E past 2^31 elements.
 SHAPE_DEFAULTS: Dict[str, object] = {
     "tail_steps": 0,
     "wide_a": False,
     "wide_b": False,
-    "wide_d": False,
+    "wide_e": False,
 }
 
 #: Keys that set several shape traits at once; an alias next to one of its traits is an error.
 SHAPE_ALIASES: Dict[str, Tuple[str, ...]] = {
-    "wide": ("wide_a", "wide_b", "wide_d"),
+    "wide": ("wide_a", "wide_b", "wide_e"),
 }
 
 #: The keys fitting a tuning to a problem sets (shape_tuning): the wide traits and their alias. A
@@ -122,9 +122,12 @@ REASONS = (
     "cluster_grid",
     "wide_a",
     "wide_b",
-    "wide_d",
     "scale_span",
 )
+
+#: The kernel's reason codes (MxGemmKernel::GetUnsupportedReason), after the pipeline's: wide_e,
+#: E past 2^31 elements on an epilogue that does not rebase E (kMxTdmWideEReasonCode).
+KERNEL_REASONS = ("wide_e",)
 
 
 @dataclass(frozen=True)
@@ -193,7 +196,7 @@ class MxTdmRingSpec:
     tail_steps: int = 0
     wide_a: bool = False
     wide_b: bool = False
-    wide_d: bool = False
+    wide_e: bool = False
     scheduler: str = "intrawave"
     a_dtype: str = "fp6"
     b_dtype: str = "fp6"
@@ -241,9 +244,9 @@ class MxTdmRingSpec:
 
     def shape_reason(self) -> str:
         """ "ok" if the instance runs the M x N x K problem, else the code of the first rule of
-        the pipeline's GetUnsupportedReason it breaks: the byte offsets of A and B and the
-        element offsets of E are 32-bit unless the traits widen them; the scales' byte offsets
-        always are."""
+        the pipeline's GetUnsupportedReason it breaks, then of the kernel's (wide_e): the byte
+        offsets of A and B are 32-bit unless the traits widen them, and E's element offsets
+        unless the epilogue rebases E; the scales' byte offsets always are."""
         M, N, K = self.M, self.N, self.K
         if M <= 0 or N <= 0 or K <= 0:
             return "shape"
@@ -264,10 +267,10 @@ class MxTdmRingSpec:
             return "wide_a"
         if not self.wide_b and need.wide_b():
             return "wide_b"
-        if not self.wide_d and need.wide_d():
-            return "wide_d"
         if need.scale_span():
             return "scale_span"
+        if not self.wide_e and need.wide_e():
+            return "wide_e"
         return "ok"
 
     def validate(self, check_shape: bool = True) -> str:
@@ -371,7 +374,7 @@ def spec_from_tile(
         tail_steps=t["tail_steps"],
         wide_a=t["wide_a"],
         wide_b=t["wide_b"],
-        wide_d=t["wide_d"],
+        wide_e=t["wide_e"],
         scheduler=scheduler,
         a_dtype=a_dtype,
         b_dtype=b_dtype or a_dtype,
@@ -386,10 +389,10 @@ def instance_name_suffix(spec: MxTdmRingSpec, tuning: Optional[Dict] = None) -> 
     suffix = spec.tuning_name()
     if spec.has_tail:
         suffix += "_tail"
-    flags = {"wide_a": spec.wide_a, "wide_b": spec.wide_b, "wide_d": spec.wide_d}
+    flags = {"wide_a": spec.wide_a, "wide_b": spec.wide_b, "wide_e": spec.wide_e}
     wide = "".join(name[-1] for name in SHAPE_ALIASES["wide"] if flags[name])
     if wide:
-        suffix += "_wide" if wide == "abd" else f"_wide{wide}"
+        suffix += "_wide" if len(wide) == len(SHAPE_ALIASES["wide"]) else f"_wide{wide}"
     return suffix
 
 
@@ -422,20 +425,32 @@ def cpp_policy_type(tuning: Optional[Dict]) -> str:
 
 
 def cpp_kernel_traits(spec: MxTdmRingSpec, tuning: Optional[Dict] = None) -> str:
-    """The MxTdmRingGemmTraits<WideA, WideB, WideD, KTail> spelling of a spec's shape traits."""
+    """The MxTdmRingGemmTraits<WideA, WideB, KTail> spelling of a spec's shape traits (wide_e is
+    the epilogue's, cpp_epilogue_type)."""
     if spec.tail_steps not in (0, 1):
         raise ValueError(
             f"comp_tdm_ring tail_steps is 0 or 1 (a K tail flag), got {spec.tail_steps}"
         )
     flags = ", ".join(
         "true" if flag else "false"
-        for flag in (spec.wide_a, spec.wide_b, spec.wide_d, spec.has_tail)
+        for flag in (spec.wide_a, spec.wide_b, spec.has_tail)
     )
     return f"ck_tile::MxTdmRingGemmTraits<{flags}>"
 
 
+def cpp_epilogue_type(
+    spec: MxTdmRingSpec, tuning: Optional[Dict] = None, pipeline: str = "P"
+) -> str:
+    """The MxTdmStoreEpilogue<...> spelling of a spec on pipeline type `pipeline`: with wide_e its
+    RebaseE is on. tuning is taken for the call shape of mx_tdm_scheduled.cpp_epilogue_type."""
+    if spec.wide_e:
+        return f"ck_tile::MxTdmStoreEpilogue<{pipeline}, true>"
+    return f"ck_tile::MxTdmStoreEpilogue<{pipeline}>"
+
+
 __all__ = [
     "FITTED_KEYS",
+    "KERNEL_REASONS",
     "MxTdmRingSpec",
     "REASONS",
     "RingLayout",
@@ -443,6 +458,7 @@ __all__ = [
     "SHAPE_DEFAULTS",
     "TUNING_DEFAULTS",
     "cpp_cluster_sequence",
+    "cpp_epilogue_type",
     "cpp_kernel_traits",
     "cpp_policy_type",
     "expand_tuning_config",

@@ -408,7 +408,7 @@ void check_gl2_scale_rows(index_t M, index_t N, index_t K, index_t want_past_k)
     }
 }
 
-// Accepted problems with B's scales near 2^31 B (M = 1: EdgeM, WideB and WideD) on GL2 distance 4
+// Accepted problems with B's scales near 2^31 B (M = 1: EdgeM and WideB) on GL2 distance 4
 // with 2 LDS buffers, whose prologue prefetches tiles 2 and 3. With a one-step K tail: FP6 K = 16,
 // whose K tail is tile 0 (the prologue's tiles are past K, and ClampK takes them to tile 0), one
 // scale row of 2^30 B, rows 1 to 3 past K (row 2 would be at 2^31); FP8 K = 640, whose K tail is
@@ -423,8 +423,8 @@ TEST(MxGemmTdmScheduledHost, Gl2ScaleRowsOfPartialTiles)
     using ck_tile::fp8_t;
     using ck_tile::half_t;
     using ck_tile::pk_fp6x16_t;
-    using Tail1     = ck_tile::MxTdmScheduledGemmTraits<true, false, false, true, true, 1>;
-    using NoTail    = ck_tile::MxTdmScheduledGemmTraits<true, false, false, true, true, 0>;
+    using Tail1     = ck_tile::MxTdmScheduledGemmTraits<true, false, false, true, 1>;
+    using NoTail    = ck_tile::MxTdmScheduledGemmTraits<true, false, false, true, 0>;
     using Policy    = ck_tile::MxGemmPipelineAgBgCrCompTDMScheduledPolicy<4, true, false, false>;
     using Fp6       = ProblemOf<pk_fp6x16_t, bf16_t, 64, 128, 512, 2, 2, 16, 1, 1, Tail1>;
     using Fp8       = ProblemOf<fp8_t, half_t, 128, 128, 256, 2, 2, 16, 1, 1, Tail1>;
@@ -460,7 +460,7 @@ TEST(MxGemmTdmScheduledHost, Fp6MabWideA)
     const auto t = ck_tile::MxTdmScheduledSelectTraits<typename Wide::Problem>(65536, 16, 65536);
     EXPECT_TRUE(t.wide_a);
     EXPECT_FALSE(t.wide_b);
-    EXPECT_FALSE(t.wide_d);
+    EXPECT_FALSE(t.wide_e);
     const char* why = Wide::GetUnsupportedReason(65536, 16, 65536);
     EXPECT_EQ(why, nullptr) << why;
     EXPECT_STREQ(Narrow::GetUnsupportedReason(65536, 16, 65536),
@@ -497,19 +497,19 @@ TEST(MxGemmTdmScheduledHost, Fp6ShortK)
     EXPECT_EQ(Tile512::GetTailNumber(48), TailNumber::Two);
     EXPECT_EQ(Tile512Lb3::GetTailNumber(48), TailNumber::Three);
     EXPECT_EQ(Tile512::GetTailNumber(400), TailNumber::One);
-    using Tail1 = PipelineOf<
-        ProblemOf<ck_tile::pk_fp6x16_t,
-                  ck_tile::bf16_t,
-                  64,
-                  128,
-                  512,
-                  2,
-                  2,
-                  16,
-                  4,
-                  4,
-                  ck_tile::MxTdmScheduledGemmTraits<false, false, false, false, false, 1>>,
-        Lb2>;
+    using Tail1 =
+        PipelineOf<ProblemOf<ck_tile::pk_fp6x16_t,
+                             ck_tile::bf16_t,
+                             64,
+                             128,
+                             512,
+                             2,
+                             2,
+                             16,
+                             4,
+                             4,
+                             ck_tile::MxTdmScheduledGemmTraits<false, false, false, false, 1>>,
+                   Lb2>;
     for(const index_t K : {16, 48, 112})
         EXPECT_EQ(Tail1::GetUnsupportedReason(256, 2048, K), nullptr) << K;
     EXPECT_EQ(Tile512::GetUnsupportedReason(256, 2048, 400), nullptr);

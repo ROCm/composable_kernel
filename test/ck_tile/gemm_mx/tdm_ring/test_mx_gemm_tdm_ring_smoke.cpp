@@ -37,7 +37,7 @@ TEST(MxGemmTdmRingSmoke, Tile128)
 // (K a multiple of 16, not of 128).
 TEST(MxGemmTdmRingSmoke, KTail256x128)
 {
-    check_ring<Ring<fp8_t, 2, 2, 2, MxTdmRingGemmTraits<false, false, false, true>, 256, 128>>(
+    check_ring<Ring<fp8_t, 2, 2, 2, MxTdmRingGemmTraits<false, false, true>, 256, 128>>(
         512, 512, 2048 + 8 * 128 + 48);
 }
 

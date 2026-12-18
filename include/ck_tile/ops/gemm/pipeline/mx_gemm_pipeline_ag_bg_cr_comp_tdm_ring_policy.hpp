@@ -36,7 +36,6 @@ enum class MxTdmRingReason : int
     ClusterGrid,
     WideA,
     WideB,
-    WideD,
     ScaleSpan,
 };
 
@@ -65,7 +64,6 @@ CK_TILE_HOST_DEVICE constexpr const char* mx_tdm_ring_reason_code(MxTdmRingReaso
     case MxTdmRingReason::ClusterGrid: return "cluster_grid";
     case MxTdmRingReason::WideA: return "wide_a";
     case MxTdmRingReason::WideB: return "wide_b";
-    case MxTdmRingReason::WideD: return "wide_d";
     case MxTdmRingReason::ScaleSpan: return "scale_span";
     }
     return "unknown";
@@ -101,7 +99,6 @@ CK_TILE_HOST_DEVICE constexpr const char* mx_tdm_ring_reason_message(MxTdmRingRe
     case MxTdmRingReason::ClusterGrid: return "the cluster must divide the grid of M and N tiles";
     case MxTdmRingReason::WideA: return "A's offsets pass 2^31: needs a WideA instance";
     case MxTdmRingReason::WideB: return "B's offsets pass 2^31: needs a WideB instance";
-    case MxTdmRingReason::WideD: return "E's offsets pass 2^31: needs a WideD instance";
     case MxTdmRingReason::ScaleSpan: return "the K-major scales of A or B pass 2^31 bytes";
     }
     return "unknown reason";
@@ -132,8 +129,8 @@ CK_TILE_HOST_DEVICE constexpr const char* mx_tdm_ring_reason_message(MxTdmRingRe
  * same permutation of K on A and B, so only the scales' 32-value groups 1 and 2 swap
  * (GetScaleSwapSelector).
  *
- * The Problem's traits: WideA and WideB take 64-bit offsets for A and B past 2^31 bytes, WideD for
- * E past 2^31 elements (MxTdmStoreEpilogue stores E at 32-bit element offsets).
+ * The Problem's traits: WideA and WideB take 64-bit offsets for A and B past 2^31 bytes (E past
+ * 2^31 elements takes MxTdmStoreEpilogue's RebaseE, which the kernel checks).
  * TailSteps is a flag here (comp_tdm_scheduled counts a tail's K steps): 1 runs any K that is a
  * multiple of 16, the last period zero-filled past K (the TDM fills the bytes and scale steps past
  * the end with zeros), 0 only whole periods. EdgeM and EdgeN are not supported.
@@ -486,15 +483,16 @@ struct MxGemmPipelineAgBgCrCompTDMRingPolicy : MxGemmPipelineAgBgCrTDMBasePolicy
  *        the edge paths, KTail its TailSteps flag (true: any K that is a multiple of 16, the last
  *        period zero-filled past K; false: whole periods of K only).
  */
-template <bool WideA = false, bool WideB = false, bool WideD = false, bool KTail = false>
-using MxTdmRingGemmTraits = MxTdmGemmTraits<false, false, WideA, WideB, WideD, KTail ? 1 : 0>;
+template <bool WideA = false, bool WideB = false, bool KTail = false>
+using MxTdmRingGemmTraits = MxTdmGemmTraits<false, false, WideA, WideB, KTail ? 1 : 0>;
 
-/// The MxTdmRingGemmTraits values of one M x N x K problem, as host values.
+/// The MxTdmRingGemmTraits values of one M x N x K problem, as host values, and wide_e: whether
+/// its E needs an epilogue that rebases E (MxTdmStoreEpilogue's RebaseE).
 struct MxTdmRingShapeTraits
 {
     bool wide_a;
     bool wide_b;
-    bool wide_d;
+    bool wide_e;
     bool k_tail;
 };
 
@@ -510,7 +508,7 @@ MxTdmRingSelectTraits(long_index_t M, long_index_t N, long_index_t K)
     const auto need = MxTdmSelectTraits<Problem>(M, N, K);
     return {need.wide_a,
             need.wide_b,
-            need.wide_d,
+            need.wide_e,
             K % MxGemmPipelineAgBgCrCompTDMRingPolicy<>::kPeriodK != 0};
 }
 

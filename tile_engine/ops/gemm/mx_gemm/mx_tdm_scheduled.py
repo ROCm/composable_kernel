@@ -98,27 +98,28 @@ TUNING_DEFAULTS: Dict[str, object] = {
 }
 
 #: Shape-dependent code paths of an instance (the Problem's MxTdmGemmTraits<EdgeM, EdgeN, WideA,
-#: WideB, WideD, TailSteps>): an instance fixes them and runs every problem they cover. The
-#: defaults run any M and N (edge on), narrow offsets and no K tail; they are not
-#: MxTdmGemmTraits<>'s, whose edge is off. shape_tuning sets them from a problem. Every instance
-#: runs any tile count (the pipeline's TailNumber picks the variant).
+#: WideB, TailSteps>, and wide_e the epilogue's RebaseE, MxTdmStoreEpilogue<P, RebaseE>): an
+#: instance fixes them and runs every problem they cover. The defaults run any M and N (edge on),
+#: narrow offsets and no K tail; they are not MxTdmGemmTraits<>'s, whose edge is off.
+#: shape_tuning sets them from a problem. Every instance runs any tile count (the pipeline's
+#: TailNumber picks the variant).
 SHAPE_DEFAULTS: Dict[str, object] = {
     "edge_m": True,
     "edge_n": True,
     "wide_a": False,
     "wide_b": False,
-    "wide_d": False,
+    "wide_e": False,
     "tail_steps": 0,
 }
 
 _EDGE_KEYS = ("edge_m", "edge_n")
-_WIDE_KEYS = ("wide_a", "wide_b", "wide_d")
+_WIDE_KEYS = ("wide_a", "wide_b", "wide_e")
 #: The earlier single traits, still accepted: each sets all the traits it stands for.
 SHAPE_ALIASES: Dict[str, Tuple[str, ...]] = {"edge": _EDGE_KEYS, "wide": _WIDE_KEYS}
 
 # The short reason codes (MxTdmScheduledReason): validate()'s, in its order, then
-# validate_instance()'s tail_steps, then trait_reason()'s, then tail_num, which no Python check
-# returns (the TailNumber variant, which a tuning does not choose).
+# validate_instance()'s tail_steps, then trait_reason()'s pipeline traits, then tail_num, which no
+# Python check returns (the TailNumber variant, which a tuning does not choose).
 REASONS = (
     "ok",
     "shape_positive",
@@ -155,10 +156,13 @@ REASONS = (
     "edge_n",
     "wide_a",
     "wide_b",
-    "wide_d",
     "k_tail",
     "tail_num",
 )
+
+#: The kernel's reason codes (MxGemmKernel::GetUnsupportedReason), after the pipeline's: wide_e,
+#: E past 2^31 elements on an epilogue that does not rebase E (kMxTdmWideEReasonCode).
+KERNEL_REASONS = ("wide_e",)
 
 
 _round_up = _common.round_up
@@ -402,8 +406,8 @@ class MxTdmScheduledSpec:
         return self.spans.wide_b()
 
     @property
-    def wide_d(self) -> bool:
-        return self.spans.wide_d()
+    def wide_e(self) -> bool:
+        return self.spans.wide_e()
 
     @property
     def has_cluster(self) -> bool:
@@ -933,7 +937,7 @@ def instance_name_suffix(spec: MxTdmScheduledSpec, tuning: Optional[Dict]) -> st
     """What a comp_tdm_scheduled instance adds to the tile_engine kernel name: the tuning suffix without the
     parts the name already carries, then the shape traits that are not the defaults, in the
     earlier single traits' names where they apply: _noedge (edge_m and edge_n off), else
-    _edgem or _edgen (only that one on); _tail<n>; _wide (wide_a, wide_b and wide_d on),
+    _edgem or _edgen (only that one on); _tail<n>; _wide (wide_a, wide_b and wide_e on),
     else _wide with the wide operands (_widea, _wideab, ...)."""
     t = normalize_tuning(tuning)
     suffix = spec.tuning_name(with_shape_parts=False)
@@ -978,14 +982,17 @@ def validate_instance(spec: MxTdmScheduledSpec, tuning: Optional[Dict]) -> str:
 def trait_reason(spec: MxTdmScheduledSpec, tuning: Optional[Dict]) -> str:
     """ "ok" if the instance of a tuning has the shape traits spec's M x N x K problem needs, else
     the first it lacks, in the order of the pipeline's GetUnsupportedReasonCode (its last check,
-    tail_num, is the TailNumber variant, which a tuning does not choose). The pipeline checks the
-    traits only on a problem its shape rules take: call it when spec.validate() is "ok"."""
+    tail_num, is the TailNumber variant, which a tuning does not choose), then the kernel's
+    wide_e (MxGemmKernel::GetUnsupportedReason). The pipeline checks the traits only on a problem
+    its shape rules take: call it when spec.validate() is "ok"."""
     t = normalize_tuning(tuning)
-    for trait in (*_EDGE_KEYS, *_WIDE_KEYS):
+    for trait in (*_EDGE_KEYS, "wide_a", "wide_b"):
         if getattr(spec, trait) and not t[trait]:
             return trait
     if spec.tail_steps != t["tail_steps"]:
         return "k_tail"
+    if spec.wide_e and not t["wide_e"]:
+        return "wide_e"
     return "ok"
 
 
@@ -1016,13 +1023,26 @@ def cpp_policy_type(tuning: Optional[Dict]) -> str:
 
 
 def cpp_kernel_traits(spec: MxTdmScheduledSpec, tuning: Optional[Dict]) -> str:
-    """The MxTdmGemmTraits<...> spelling of a tuning's shape traits."""
+    """The MxTdmGemmTraits<...> spelling of a tuning's shape traits (wide_e is the epilogue's,
+    cpp_epilogue_type)."""
     t = normalize_tuning(tuning)
-    flags = ", ".join("true" if t[k] else "false" for k in (*_EDGE_KEYS, *_WIDE_KEYS))
+    keys = (*_EDGE_KEYS, "wide_a", "wide_b")
+    flags = ", ".join("true" if t[k] else "false" for k in keys)
     return f"ck_tile::MxTdmGemmTraits<{flags}, {t['tail_steps']}>"
 
 
+def cpp_epilogue_type(
+    spec: MxTdmScheduledSpec, tuning: Optional[Dict], pipeline: str = "P"
+) -> str:
+    """The MxTdmStoreEpilogue<...> spelling of a tuning on pipeline type `pipeline`: with wide_e
+    its RebaseE is on."""
+    if normalize_tuning(tuning)["wide_e"]:
+        return f"ck_tile::MxTdmStoreEpilogue<{pipeline}, true>"
+    return f"ck_tile::MxTdmStoreEpilogue<{pipeline}>"
+
+
 __all__ = [
+    "KERNEL_REASONS",
     "MxTdmScheduledSpec",
     "LdsLayout",
     "Operand",
@@ -1032,6 +1052,7 @@ __all__ = [
     "SHAPE_DEFAULTS",
     "TUNING_DEFAULTS",
     "cpp_cluster_sequence",
+    "cpp_epilogue_type",
     "cpp_kernel_traits",
     "cpp_policy_type",
     "expand_tuning_config",

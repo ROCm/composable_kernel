@@ -120,11 +120,11 @@ def _tdm_instance_code(
     cluster: str,
     policy: str,
     traits: str,
-    is_supported: str,
+    epilogue: str,
 ) -> str:
     """The C++ instance header of a K-major-scale TDM pipeline (comp_tdm_scheduled, comp_tdm_ring)
-    on MxGemmTdmProblem and the TDM epilogue, its SelectedKernel launching the pipeline's
-    TailHandler variant; is_supported is IsSupported's expression of m, n and k."""
+    on MxGemmTdmProblem and the TDM epilogue `epilogue` (of pipeline P), its SelectedKernel
+    launching the pipeline's TailHandler variant."""
     t = tile_config
     return f"""// Generated kernel instance for {kernel_name}
 #pragma once
@@ -179,12 +179,14 @@ struct SelectedKernel {{
     using KernelOf = ck_tile::MxGemmKernel<
         ck_tile::GemmTile2DNMajorPartitioner<typename P::BlockGemmShape>,
         P,
-        ck_tile::MxTdmStoreEpilogue<P>>;
+        {epilogue}>;
 
-    // Whether the kernel runs an M x N x K problem: the pipeline's checks of the problem.
+    // Whether the kernel runs an M x N x K problem: the pipeline's checks of the problem's shape
+    // and of the instance's traits (every tile count: the TailHandler picks the variant), then
+    // the kernel's of E.
     static bool IsSupported(ck_tile::index_t m, ck_tile::index_t n, ck_tile::index_t k)
     {{
-        return {is_supported};
+        return KernelOf<Pipeline>::GetUnsupportedReason(m, n, k) == nullptr;
     }}
 
     // The pipeline's TailHandler picks the kernel of the loop's tile count on the host.
@@ -266,8 +268,9 @@ class _TdmExtension(MxPipelineExtension):
 class TdmScheduledExtension(_TdmExtension):
     """comp_tdm_scheduled (MxGemmPipelineAgBgCrCompTDMScheduled): K-major scales, the TDM
     epilogue (MxTdmStoreEpilogue: TdmEpilogue, E through LDS), the cluster and policy knobs as
-    a tuning, and shape traits (MxTdmGemmTraits) fixed at compile time. The rules are
-    mx_tdm_scheduled.py's, which mirrors the C++ GetUnsupportedReasonCode."""
+    a tuning, and shape traits (MxTdmGemmTraits and the epilogue's RebaseE) fixed at compile
+    time. The rules are mx_tdm_scheduled.py's, which mirrors the C++ GetUnsupportedReasonCode
+    and the kernel's check of E."""
 
     pipeline = "comp_tdm_scheduled"
     datatypes = ("fp4", "fp6", "fp8")
@@ -360,19 +363,17 @@ class TdmScheduledExtension(_TdmExtension):
             cluster=mx_tdm_scheduled.cpp_cluster_sequence(tuning),
             policy=mx_tdm_scheduled.cpp_policy_type(tuning),
             traits=mx_tdm_scheduled.cpp_kernel_traits(spec, tuning),
-            # The pipeline's checks of the problem's shape and of the instance's traits (every
-            # tile count: the TailHandler picks the variant).
-            is_supported="Pipeline::GetUnsupportedReasonCode(m, n, k) == "
-            "ck_tile::MxTdmScheduledReason::Ok",
+            epilogue=mx_tdm_scheduled.cpp_epilogue_type(spec, tuning),
         )
 
 
 class TdmRingExtension(_TdmExtension):
     """comp_tdm_ring (MxGemmPipelineAgBgCrCompTDMRing): the FP6 ring on the shared
     MxGemmTdmProblem, MxGemmKernel and TDM epilogue, the cluster, the GL2 prefetch distance and the
-    K tail as a tuning, and the wide traits (MxTdmRingGemmTraits) fitted to each problem. A K tail
-    kernel also runs K a multiple of the ring's period, so tail_steps stays a tuning choice. The
-    rules are mx_tdm_ring.py's, which mirrors the C++ GetReason and GetUnsupportedReasonCode."""
+    K tail as a tuning, and the wide traits (MxTdmRingGemmTraits and the epilogue's RebaseE)
+    fitted to each problem. A K tail kernel also runs K a multiple of the ring's period, so
+    tail_steps stays a tuning choice. The rules are mx_tdm_ring.py's, which mirrors the C++
+    GetReason, GetUnsupportedReasonCode and the kernel's check of E."""
 
     pipeline = "comp_tdm_ring"
     datatypes = tuple(mx_tdm_ring.MX_DTYPES)
@@ -451,9 +452,7 @@ class TdmRingExtension(_TdmExtension):
             cluster=mx_tdm_ring.cpp_cluster_sequence(tuning),
             policy=mx_tdm_ring.cpp_policy_type(tuning),
             traits=mx_tdm_ring.cpp_kernel_traits(spec, tuning),
-            # The pipeline's checks of the problem's shape and of the instance's traits.
-            is_supported="Pipeline::GetUnsupportedReasonCode(m, n, k) == "
-            "ck_tile::MxTdmRingReason::Ok",
+            epilogue=mx_tdm_ring.cpp_epilogue_type(spec, tuning),
         )
 
 

@@ -6,9 +6,9 @@
 """The comp_tdm_scheduled validation cases both rule sets must agree on.
 
 tile_engine's mx_tdm_scheduled.py (validate_instance, MxTdmScheduledSpec.validate, trait_reason)
-and the C++ policy and pipeline (Policy::Validate, the pipeline's GetUnsupportedReasonCode)
-implement the same rules. Each row here is checked by both:
-dispatcher/tests/test_mx_gemm_tdm_scheduled.py runs the Python spec, and
+and the C++ policy, pipeline and kernel (Policy::Validate, the pipeline's
+GetUnsupportedReasonCode, then the kernel's check of E) implement the same rules. Each row here
+is checked by both: dispatcher/tests/test_mx_gemm_tdm_scheduled.py runs the Python spec, and
 test_mx_gemm_tdm_scheduled_host.cpp includes the rows as parity_cases.inc, which CMake generates in
 the build tree with this script (--output).
 """
@@ -686,9 +686,9 @@ PARITY_CASES = [
         fit=False,
     ),
     _row(
-        "needs_wide_d",
+        "needs_wide_e",
         T256X256X512,
-        "wide_d",
+        "wide_e",
         tuning=NO_CLUSTER,
         mnk=(65536, 65536, 512),
         fit=False,
@@ -800,7 +800,11 @@ def _cpp_row(row):
         check = f'check_instance<P, Policy>("{row["name"]}", "{row["reason"]}");'
     else:
         m, n, k = row["mnk"]
-        check = f'check_problem<P, Policy>("{row["name"]}", {m}, {n}, {k}, "{row["reason"]}");'
+        rebase_e = "true" if sched.normalize_tuning(tuning)["wide_e"] else "false"
+        check = (
+            f'check_problem<P, Policy, {rebase_e}>("{row["name"]}", {m}, {n}, {k}, '
+            f'"{row["reason"]}");'
+        )
     return [
         "{",
         f"    using P = {problem};",

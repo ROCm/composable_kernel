@@ -14,12 +14,14 @@ namespace ck_tile {
 
 /**
  * @brief The GEMM traits of an MX TDM GEMM pipeline instance (comp_tdm_scheduled, comp_tdm_ring):
- * RCR TileGemmUniversalTraits plus the code paths that depend on the problem's M, N and K.
+ * TdmGemmTraits over RCR TileGemmUniversalTraits, with the code paths that depend on the
+ * problem's M, N and K.
  *
  * EdgeM / EdgeN (kPadM / kPadN): the last M (N) tile is partial, its TDM rows clipped and its D
- * vectors masked. WideA / WideB / WideD: A's, B's or D's offsets pass 2^31, and the pipeline
- * (A, B) and MxTdmStoreEpilogue (D) rebase their tiles' views at an i64 row offset. They are not
- * LargeTensors: the kernel's views stay i32. TailSteps: the K steps of a last, partial tile of
+ * vectors masked. WideA / WideB: A's or B's offsets pass 2^31, and the pipeline rebases their
+ * tiles' views at an i64 row offset. They are not LargeTensors: the kernel's views stay i32. E's
+ * offsets past 2^31 are the epilogue's (MxTdmStoreEpilogue's RebaseE), which the kernel checks
+ * (MxGemmKernel::GetUnsupportedReason). TailSteps: the K steps of a last, partial tile of
  * fewer K steps than a whole one, run after the loop (0 without one); a partial tile of every K
  * step (K mod tile_k above tile_k - 128) runs in the loop as a whole tile, zero-filled past K.
  * The edge and wide paths are supersets of the ones they replace (an edge kernel runs whole tiles,
@@ -33,45 +35,51 @@ template <bool EdgeM_        = false,
           bool EdgeN_        = false,
           bool WideA_        = false,
           bool WideB_        = false,
-          bool WideD_        = false,
           index_t TailSteps_ = 0>
-struct MxTdmGemmTraits : TileGemmUniversalTraits<EdgeM_,
-                                                 EdgeN_,
-                                                 false,
-                                                 true,
-                                                 tensor_layout::gemm::RowMajor,
-                                                 tensor_layout::gemm::ColumnMajor,
-                                                 tensor_layout::gemm::RowMajor,
-                                                 false,
-                                                 false,
-                                                 false,
-                                                 1,
-                                                 false,
-                                                 16,
-                                                 DataCachePrefetchKind::None,
-                                                 DataCachePrefetchKind::None,
-                                                 false,
-                                                 false>
+struct MxTdmGemmTraits : TdmGemmTraits<TileGemmUniversalTraits<EdgeM_,
+                                                               EdgeN_,
+                                                               false,
+                                                               true,
+                                                               tensor_layout::gemm::RowMajor,
+                                                               tensor_layout::gemm::ColumnMajor,
+                                                               tensor_layout::gemm::RowMajor,
+                                                               false,
+                                                               false,
+                                                               false,
+                                                               1,
+                                                               false,
+                                                               16,
+                                                               DataCachePrefetchKind::None,
+                                                               DataCachePrefetchKind::None,
+                                                               false,
+                                                               false>,
+                                       WideA_,
+                                       WideB_>
 {
     static constexpr bool kEdgeM        = EdgeM_;
     static constexpr bool kEdgeN        = EdgeN_;
-    static constexpr bool kWideA        = WideA_;
-    static constexpr bool kWideB        = WideB_;
-    static constexpr bool kWideD        = WideD_;
     static constexpr index_t kTailSteps = TailSteps_;
     static constexpr bool kHasTail      = TailSteps_ != 0;
 };
 
-/// The MxTdmGemmTraits values of one M x N x K problem, as host values.
+/// The MxTdmGemmTraits values of one M x N x K problem, as host values, and wide_e: whether its
+/// E needs an epilogue that rebases E (MxTdmStoreEpilogue's RebaseE).
 struct MxTdmShapeTraits
 {
     bool edge_m;
     bool edge_n;
     bool wide_a;
     bool wide_b;
-    bool wide_d;
+    bool wide_e;
     index_t tail_steps;
 };
+
+/// The code and message of the kernel's check of E (MxGemmKernel::GetUnsupportedReason), which
+/// follows the pipeline's: E's element offsets pass 2^31 (MxTdmProblemSpans::wide_e) and the
+/// epilogue does not rebase E's view per tile.
+inline constexpr const char* kMxTdmWideEReasonCode = "wide_e";
+inline constexpr const char* kMxTdmWideEReasonMessage =
+    "E's offsets pass 2^31: needs an epilogue that rebases E (MxTdmStoreEpilogue's RebaseE)";
 
 namespace mx_tdm {
 
@@ -131,8 +139,8 @@ struct MxTdmProblemSpans
     CK_TILE_HOST_DEVICE constexpr bool wide_a() const { return span_m * packed_k > kSpan; }
     /// B's byte offsets pass 2^31 (WideB).
     CK_TILE_HOST_DEVICE constexpr bool wide_b() const { return span_n * packed_k > kSpan; }
-    /// D's element offsets pass 2^31 (WideD).
-    CK_TILE_HOST_DEVICE constexpr bool wide_d() const { return span_m * span_n > kSpan; }
+    /// E's element offsets pass 2^31 (an epilogue that rebases E).
+    CK_TILE_HOST_DEVICE constexpr bool wide_e() const { return span_m * span_n > kSpan; }
     /// The K-major scales of A or B pass 2^31 bytes; their offsets stay 32-bit.
     CK_TILE_HOST_DEVICE constexpr bool scale_span() const
     {
@@ -179,7 +187,7 @@ MxTdmSelectTraits(long_index_t M, long_index_t N, long_index_t K)
             N % Shape::kN != 0,
             spans.wide_a(),
             spans.wide_b(),
-            spans.wide_d(),
+            spans.wide_e(),
             // A partial tile of every K step runs in the loop (comp_tdm_scheduled's GetFullTiles).
             k_tail > Shape::kK - atom_k
                 ? 0

@@ -96,4 +96,34 @@ using PersistentTileGemmUniversalTraits = TileGemmUniversalTraits<kPadM_,
                                                                   UseStructuredSparsity_,
                                                                   true>;
 
+/// GEMM traits of the TDM pipelines: the dense CompTDM V1/V2/V3, producer/consumer and run-ahead,
+/// and the MX comp_tdm_scheduled and comp_tdm_ring (through MxTdmGemmTraits).
+///
+/// WideA / WideB: A's or B's offsets pass 2^31, and each tile's view is rebased at its first row
+/// with a 64-bit pointer, keeping the TDM offsets 32-bit. They replace LargeTensors, which TDM
+/// pipelines reject. A large E is the epilogue's: TdmEpilogueStaged's RebaseE_ rebases it.
+///
+/// In the dense pipelines, Wide supports only BF16 with row-major A and column-major B (B without
+/// PermuteB or Preshuffle), and only the plain GemmKernel: the batched, multi-D and Stream-K
+/// kernels reject Wide pipelines. Column-major A and row-major B are not supported.
+template <typename Traits_, bool WideA_ = false, bool WideB_ = false>
+struct TdmGemmTraits : Traits_
+{
+    static constexpr bool kWideA = WideA_;
+    static constexpr bool kWideB = WideB_;
+};
+
+namespace detail {
+// Traits without TdmGemmTraits' members read as all flags off.
+template <typename T, typename = void>
+inline constexpr bool gemm_wide_a_v = false;
+template <typename T>
+inline constexpr bool gemm_wide_a_v<T, std::void_t<decltype(T::kWideA)>> = T::kWideA;
+
+template <typename T, typename = void>
+inline constexpr bool gemm_wide_b_v = false;
+template <typename T>
+inline constexpr bool gemm_wide_b_v<T, std::void_t<decltype(T::kWideB)>> = T::kWideB;
+} // namespace detail
+
 } // namespace ck_tile

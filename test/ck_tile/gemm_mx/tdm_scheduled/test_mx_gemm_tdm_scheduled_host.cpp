@@ -385,7 +385,7 @@ TEST(MxGemmTdmScheduledHost, MixedWideInputsNarrowOutputIsSupported)
 {
     using ck_tile::MxGemmHostArgs;
     using ck_tile::pk_fp4_t;
-    using Traits = ck_tile::MxTdmScheduledGemmTraits<false, false, true, true, false, 0>;
+    using Traits = ck_tile::MxTdmScheduledGemmTraits<false, false, true, true, 0>;
     using P      = ProblemOf<pk_fp4_t, ck_tile::half_t, 256, 256, 512, 2, 2, 32, 1, 1, Traits>;
     using Policy = ck_tile::MxGemmPipelineAgBgCrCompTDMScheduledPolicy<>;
     using Pipe   = PipelineOf<P, Policy>;
@@ -397,7 +397,7 @@ TEST(MxGemmTdmScheduledHost, MixedWideInputsNarrowOutputIsSupported)
     constexpr index_t M    = 33024;
     constexpr index_t N    = 33024;
     constexpr index_t Kdim = 131072;
-    static_assert(Traits::kWideA && Traits::kWideB && !Traits::kWideD);
+    static_assert(Traits::kWideA && Traits::kWideB && !K::EpilogueRebasesE);
 
     const auto args = K::MakeKernelArgs(MxGemmHostArgs<>{{nullptr},
                                                          {nullptr},
@@ -511,17 +511,29 @@ void check_instance(const char* name, const char* want)
     EXPECT_STREQ(got ? got : "ok", want) << name;
 }
 
-template <typename P, typename Policy>
+/// The kernel of pipeline Pipe, whose epilogue rebases E with RebaseE.
+template <typename Pipe, bool RebaseE>
+using KernelOf =
+    ck_tile::MxGemmKernel<ck_tile::GemmTile2DNMajorPartitioner<typename Pipe::BlockGemmShape>,
+                          Pipe,
+                          ck_tile::MxTdmStoreEpilogue<Pipe, RebaseE>>;
+
+template <typename P, typename Policy, bool RebaseE>
 void check_problem(const char* name, index_t M, index_t N, index_t K, const char* want)
 {
-    const MxTdmScheduledReason reason = PipelineOf<P, Policy>::GetUnsupportedReasonCode(M, N, K);
-    EXPECT_STREQ(ck_tile::mx_tdm_scheduled_reason_code(reason), want) << name;
-    // GetUnsupportedReason is the message of the same reason, nullptr when the instance runs it.
-    const char* message = PipelineOf<P, Policy>::GetUnsupportedReason(M, N, K);
-    if(reason == MxTdmScheduledReason::Ok)
-        EXPECT_EQ(message, nullptr) << name;
-    else
+    using Pipe = PipelineOf<P, Policy>;
+    // The kernel's reason: the pipeline's, then E's (kMxTdmWideEReasonCode), each with its message,
+    // nullptr when the instance runs the problem.
+    const MxTdmScheduledReason reason = Pipe::GetUnsupportedReasonCode(M, N, K);
+    const char* message               = KernelOf<Pipe, RebaseE>::GetUnsupportedReason(M, N, K);
+    const char* code                  = reason != MxTdmScheduledReason::Ok
+                                            ? ck_tile::mx_tdm_scheduled_reason_code(reason)
+                                            : (message ? ck_tile::kMxTdmWideEReasonCode : "ok");
+    EXPECT_STREQ(code, want) << name;
+    if(reason != MxTdmScheduledReason::Ok)
         EXPECT_STREQ(message, ck_tile::mx_tdm_scheduled_reason_message(reason)) << name;
+    else if(message)
+        EXPECT_STREQ(message, ck_tile::kMxTdmWideEReasonMessage) << name;
 }
 
 // The rows of parity_cases.py, which dispatcher/tests/test_mx_gemm_tdm_scheduled.py checks
@@ -570,7 +582,7 @@ TEST(MxGemmTdmScheduledHost, LongKTailRunsInTheLoop)
     using P128        = ProblemOf<ck_tile::fp8_t, ck_tile::fp8_t, 128, 128, 128, 2, 2, 16>;
     using Tile256     = PipelineOf<P256, Policy>;
     using Tile128     = PipelineOf<P128, Policy>;
-    using Tail1Traits = ck_tile::MxTdmScheduledGemmTraits<false, false, false, false, false, 1>;
+    using Tail1Traits = ck_tile::MxTdmScheduledGemmTraits<false, false, false, false, 1>;
     using Tail1       = PipelineOf<
               ProblemOf<ck_tile::fp8_t, ck_tile::fp8_t, 128, 128, 256, 2, 2, 16, 4, 4, Tail1Traits>,
               Policy>;

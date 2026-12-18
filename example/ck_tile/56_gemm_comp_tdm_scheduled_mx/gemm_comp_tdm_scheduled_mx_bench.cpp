@@ -129,11 +129,11 @@ template <index_t Gl2 = 4, bool Interleave = true, index_t LdsBuffers = 2>
 using DirectReads = ck_tile::MxTdmScheduledDirectReadsPolicy<Gl2, Interleave, LdsBuffers>;
 
 // Whole M and N tiles, no K tail.
-using Whole = ck_tile::MxTdmGemmTraits<false, false, false, false, false, 0>;
+using Whole = ck_tile::MxTdmGemmTraits<false, false, false, false, 0>;
 // Any M, N (edges), no K tail.
-using Any = ck_tile::MxTdmGemmTraits<true, true, false, false, false, 0>;
+using Any = ck_tile::MxTdmGemmTraits<true, true, false, false, 0>;
 // Whole M and N tiles, no K tail, A past 2^31 bytes (64-bit A offsets).
-using WholeWideA = ck_tile::MxTdmGemmTraits<false, false, true, false, false, 0>;
+using WholeWideA = ck_tile::MxTdmGemmTraits<false, false, true, false, 0>;
 
 using ck_tile::bf16_t;
 using ck_tile::bf8_t;

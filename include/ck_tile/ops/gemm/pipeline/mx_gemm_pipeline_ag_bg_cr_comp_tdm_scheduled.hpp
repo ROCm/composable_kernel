@@ -215,6 +215,10 @@ struct MxGemmPipelineAgBgCrCompTDMScheduled
     static_assert(TDMElementTraits<remove_cvref_t<ADataType>>::unit_bytes == 1 &&
                       TDMElementTraits<remove_cvref_t<BDataType>>::unit_bytes == 1,
                   "comp_tdm_scheduled: the TDM unit of A and B must be one byte");
+    static_assert(!Problem::LargeTensors,
+                  "comp_tdm_scheduled does not take LargeTensors: WideA / WideB and "
+                  "MxTdmStoreEpilogue's RebaseE do its job, rebasing each tile at a "
+                  "64-bit row offset past 2^31");
 
     static constexpr index_t kBlockSize     = Problem::kBlockSize;
     static constexpr index_t BlockSize      = Problem::kBlockSize;
@@ -222,7 +226,6 @@ struct MxGemmPipelineAgBgCrCompTDMScheduled
     static constexpr bool kPadN             = Problem::kPadN;
     static constexpr bool kPadK             = Problem::kPadK;
     static constexpr bool Preshuffle        = false;
-    static constexpr bool LargeTensors      = Problem::LargeTensors;
     static constexpr index_t ScaleBlockSize = Problem::ScaleBlockSize;
     static constexpr index_t MXdlPackEff    = 1;
     static constexpr index_t NXdlPackEff    = 1;
@@ -368,7 +371,7 @@ struct MxGemmPipelineAgBgCrCompTDMScheduled
                            Policy::template GetTuningName<Problem>(true);
         if(Traits::kEdgeM || Traits::kEdgeN)
             name += "_edge";
-        if(Traits::kWideA || Traits::kWideB || Traits::kWideD)
+        if(Traits::kWideA || Traits::kWideB)
             name += "_wide";
         if(Traits::kHasTail)
             name += "_tail" + std::to_string(Traits::kTailSteps);
@@ -390,7 +393,8 @@ struct MxGemmPipelineAgBgCrCompTDMScheduled
     {
         using R  = MxTdmScheduledReason;
         R reason = R::Ok;
-        // A, B and D offsets switch to i64 past 2^31 (MxTdmSelectTraits); the scales' stay i32.
+        // A and B offsets switch to i64 past 2^31 (MxTdmSelectTraits); the scales' stay i32. E's
+        // are the epilogue's, which the kernel checks.
         // The refill loads kLdsBuffers tiles ahead and the GL2 prefetch kGl2Distance; both compute
         // their K in i32 before clamping it to K.
         constexpr long_index_t kKLookahead =
@@ -418,8 +422,6 @@ struct MxGemmPipelineAgBgCrCompTDMScheduled
             return R::WideA;
         if(need.wide_b && !Traits::kWideB)
             return R::WideB;
-        if(need.wide_d && !Traits::kWideD)
-            return R::WideD;
         if(need.tail_steps != Traits::kTailSteps)
             return R::KTail;
         if(Problem::TailNum != TailNumber::Full && GetTailNumber(K) != Problem::TailNum)

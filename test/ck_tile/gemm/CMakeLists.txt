@@ -217,6 +217,8 @@ if(GPU_TARGETS MATCHES "gfx94|gfx95|gfx90a|gfx11|gfx12")
                 test_gemm_pipeline_comp_tdm_v3_bf16_wmma.cpp)
             add_gtest_executable(test_ck_tile_gemm_pipeline_comp_tdm_v3_bf16_large_wmma
                 test_gemm_pipeline_comp_tdm_v3_bf16_large_wmma.cpp)
+            add_gtest_executable(test_ck_tile_gemm_pipeline_comp_tdm_large_tensor_wmma
+                test_gemm_pipeline_comp_tdm_large_tensor_wmma.cpp)
             add_gtest_executable(test_ck_tile_gemm_pipeline_comp_tdm_v3_unaligned_mnk_wmma
                 test_gemm_pipeline_comp_tdm_v3_unaligned_mnk_wmma.cpp)
             # The read-ahead K loop (Policy::kReadAhead), fp8: even / odd / partial K tile counts,
@@ -227,6 +229,7 @@ if(GPU_TARGETS MATCHES "gfx94|gfx95|gfx90a|gfx11|gfx12")
                                 test_ck_tile_gemm_pipeline_comp_tdm_v3_longk_wmma
                                 test_ck_tile_gemm_pipeline_comp_tdm_v3_bf16_wmma
                                 test_ck_tile_gemm_pipeline_comp_tdm_v3_bf16_large_wmma
+                                test_ck_tile_gemm_pipeline_comp_tdm_large_tensor_wmma
                                 test_ck_tile_gemm_pipeline_comp_tdm_v3_unaligned_mnk_wmma
                         test_ck_tile_gemm_pipeline_comp_tdm_v3_readahead_wmma)
                 target_compile_options(${test_target} PRIVATE ${EXAMPLE_GEMM_COMPILE_OPTIONS})
@@ -335,6 +338,7 @@ if(GPU_TARGETS MATCHES "gfx94|gfx95|gfx90a|gfx11|gfx12")
                         test_ck_tile_gemm_pipeline_comp_tdm_v3_longk_wmma
                         test_ck_tile_gemm_pipeline_comp_tdm_v3_bf16_wmma
                         test_ck_tile_gemm_pipeline_comp_tdm_v3_bf16_large_wmma
+                        test_ck_tile_gemm_pipeline_comp_tdm_large_tensor_wmma
                         test_ck_tile_gemm_pipeline_comp_tdm_v3_unaligned_mnk_wmma
                         test_ck_tile_gemm_pipeline_comp_tdm_v3_readahead_wmma)
         if(TEST ${test_target})

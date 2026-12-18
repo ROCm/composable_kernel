@@ -141,13 +141,14 @@ never name it; pipelines without an extension take no tuning. `comp_tdm_schedule
 | `register_scales` | `false` | Load the E8M0 scales from global memory into registers, one K tile ahead, instead of staging them in LDS with the TDM: no scale TDM loads, LDS regions or LDS reads (needs `prefetch_lds_read` and `split_b_lds_read` off, a 16 × 16 warp tile and wave repeats of at most 8) |
 | `edge_m`, `edge_n` | `true` | Partial M or N tiles (`false` drops that edge code) |
 | `tail_steps` | `0` | K tail in 128-wide steps: ceil((K mod `tile_k`) / 128), or 0 when K mod `tile_k` exceeds `tile_k` - 128 (that partial tile runs in the loop) |
-| `wide_a`, `wide_b`, `wide_d` | `false` | 64-bit offsets for A or B past 2^31 bytes, or D past 2^31 elements |
+| `wide_a`, `wide_b`, `wide_e` | `false` | 64-bit offsets for A or B past 2^31 bytes, or E past 2^31 elements (`wide_e`: the epilogue rebases E) |
 
 
 The first eight are the tuning knobs; the rest are shape traits fixed at compile time
-(`MxTdmGemmTraits`, which `MxTdmScheduledGemmTraits` aliases), one key per trait. Two
+(`MxTdmGemmTraits`, which `MxTdmScheduledGemmTraits` aliases, and for `wide_e` the
+`RebaseE` of `MxTdmStoreEpilogue`), one key per trait. Two
 aliases set several at once: `edge` sets `edge_m` and `edge_n`, and `wide` sets `wide_a`, `wide_b`
-and `wide_d`. Setting `edge` or `wide` together with one of its own traits is an error. An
+and `wide_e`. Setting `edge` or `wide` together with one of its own traits is an error. An
 edge or wide kernel also runs problems without partial tiles or with narrow offsets;
 `tail_steps` must be the problem's. Every kernel runs any K tile count: the pipeline picks
 the variant at run time (odd or even with 2 LDS buffers, the count modulo 3 with 3), as the
@@ -299,7 +300,7 @@ instance runs one K tail (`tail_steps`), and its cluster must divide the problem
 | `register_scales` | `true`, `false` | needs `prefetch_lds_read` off and wave repeats of at most 8: at 16 a lane holds the scale words of two tiles beside the fragments and accumulators, and the K loop spills |
 | `edge_m`, `edge_n` | `true`, `false` | |
 | `tail_steps` | 0 to `tile_k` / 128 - 1 | ceil((K mod `tile_k`) / 128), or 0 when K mod `tile_k` exceeds `tile_k` - 128 |
-| `wide_a`, `wide_b`, `wide_d` | `true`, `false` | needed for A or B past 2^31 bytes, or D past 2^31 elements |
+| `wide_a`, `wide_b`, `wide_e` | `true`, `false` | needed for A or B past 2^31 bytes, or E past 2^31 elements |
 
 Three configs sweep the tiles and tuning of the FP6 kernels that are fastest on the problems
 they serve, each as the product of the values those kernels use, so they build some neighbours
@@ -367,15 +368,16 @@ fitting sets the wide traits, so the section does not list them):
 | `cluster_dim` | `[4, 4]` | x, y >= 1, x * y <= 16 | Workgroup cluster (x N tiles, y M tiles); the tile grid must divide by it |
 | `gl2_prefetch_distance` | `4` | 0 to 8 | Lines of GL2 prefetch ahead of each refill; `0` turns it off |
 | `tail_steps` | `0` | 0, 1 | `1`: any K that is a multiple of 16 (the last period zero-filled past K); `0`: K a multiple of 2048 |
-| `wide_a`, `wide_b`, `wide_d` | `false` | `true`, `false` | 64-bit offsets for A or B past 2^31 bytes, or E past 2^31 elements |
+| `wide_a`, `wide_b`, `wide_e` | `false` | `true`, `false` | 64-bit offsets for A or B past 2^31 bytes, or E past 2^31 elements (`wide_e`: the epilogue rebases E) |
 
-`wide` sets `wide_a`, `wide_b` and `wide_d`; setting it together with one of them is an
+`wide` sets `wide_a`, `wide_b` and `wide_e`; setting it together with one of them is an
 error. There are no edge keys: M must be a multiple of `tile_m` and N of `tile_n`. After
 `MxGemmKernel`'s checks of the arguments (k_batch 1, packed strides), the pipeline checks
 every problem (`GetUnsupportedReasonCode`), in this order: M, N and K positive; M a multiple of
 `tile_m`; N a multiple of `tile_n`; K a multiple of 16 with `tail_steps` 1, else of 2048;
-the cluster dividing the grid of N and M tiles; A and B under 2^31 bytes and E under 2^31
-elements unless their `wide_*` trait is on; the K-major scales of A and B under 2^31 bytes.
+the cluster dividing the grid of N and M tiles; A and B under 2^31 bytes unless their `wide_*`
+trait is on; the K-major scales of A and B under 2^31 bytes. Then the kernel checks E: under
+2^31 elements unless `wide_e` is on (its epilogue rebases E).
 `mx_gemm/mx_tdm_ring.py` holds the same rules, and
 `test/ck_tile/gemm_mx/tdm_ring/parity_cases.py` the cases both must agree on.
 

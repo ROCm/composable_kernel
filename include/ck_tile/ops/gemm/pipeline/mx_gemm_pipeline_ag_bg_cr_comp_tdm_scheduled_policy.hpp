@@ -61,7 +61,6 @@ enum class MxTdmScheduledReason : int
     EdgeN,
     WideA,
     WideB,
-    WideD,
     KTail,
     TailNum
 };
@@ -106,7 +105,6 @@ CK_TILE_HOST_DEVICE constexpr const char* mx_tdm_scheduled_reason_code(MxTdmSche
     case MxTdmScheduledReason::EdgeN: return "edge_n";
     case MxTdmScheduledReason::WideA: return "wide_a";
     case MxTdmScheduledReason::WideB: return "wide_b";
-    case MxTdmScheduledReason::WideD: return "wide_d";
     case MxTdmScheduledReason::KTail: return "k_tail";
     case MxTdmScheduledReason::TailNum: return "tail_num";
     }
@@ -180,7 +178,6 @@ CK_TILE_HOST_DEVICE constexpr const char* mx_tdm_scheduled_reason_message(MxTdmS
         return "N is not a multiple of tile_n: needs an EdgeN instance";
     case MxTdmScheduledReason::WideA: return "A's offsets pass 2^31: needs a WideA instance";
     case MxTdmScheduledReason::WideB: return "B's offsets pass 2^31: needs a WideB instance";
-    case MxTdmScheduledReason::WideD: return "D's offsets pass 2^31: needs a WideD instance";
     case MxTdmScheduledReason::KTail:
         return "the K tail (K mod tile_k, in WMMA K steps) is not the instance's TailSteps";
     case MxTdmScheduledReason::TailNum:
@@ -196,10 +193,8 @@ template <bool EdgeM_        = false,
           bool EdgeN_        = false,
           bool WideA_        = false,
           bool WideB_        = false,
-          bool WideD_        = false,
           index_t TailSteps_ = 0>
-using MxTdmScheduledGemmTraits =
-    MxTdmGemmTraits<EdgeM_, EdgeN_, WideA_, WideB_, WideD_, TailSteps_>;
+using MxTdmScheduledGemmTraits  = MxTdmGemmTraits<EdgeM_, EdgeN_, WideA_, WideB_, TailSteps_>;
 using MxTdmScheduledShapeTraits = MxTdmShapeTraits;
 
 template <typename Problem>

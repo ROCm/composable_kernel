@@ -5,6 +5,7 @@
 
 #include "ck_tile/ops/gemm/kernel/gemm_tile_partitioner.hpp"
 #include "ck_tile/ops/gemm/kernel/universal_gemm_kernel.hpp"
+#include "ck_tile/ops/gemm/pipeline/mx_gemm_tdm_problem.hpp"
 
 namespace ck_tile {
 
@@ -678,6 +679,20 @@ struct MxGemmKernel
     using BaseKernel::ClusterSize;
 
     /// For a pipeline that checks problems itself (kPipelineChecks): nullptr if this instance runs
+    /// an M x N x K problem, else why not: the pipeline's reason, then E's element offsets past
+    /// 2^31 on an epilogue that does not rebase E (kMxTdmWideEReasonMessage).
+    CK_TILE_HOST static const char* GetUnsupportedReason(index_t M, index_t N, index_t K)
+    {
+        static_assert(kPipelineChecks, "MX GEMM: the pipeline does not check problems itself");
+        if(const char* why = MxGemmPipeline::GetUnsupportedReason(M, N, K))
+            return why;
+        if(!BaseKernel::EpilogueRebasesE &&
+           MxTdmSpans<typename MxGemmPipeline::Problem>(M, N, K).wide_e())
+            return kMxTdmWideEReasonMessage;
+        return nullptr;
+    }
+
+    /// For a pipeline that checks problems itself (kPipelineChecks): nullptr if this instance runs
     /// `kargs`, else why not. Its operands and E are packed and it runs at k_batch == 1.
     CK_TILE_HOST static const char* GetUnsupportedReason(const KernelArgs& kargs)
     {
@@ -688,7 +703,7 @@ struct MxGemmKernel
             return "A and B must be packed: their strides must be K";
         if(kargs.stride_E != kargs.N)
             return "E must be packed: its stride must be N";
-        return MxGemmPipeline::GetUnsupportedReason(kargs.M, kargs.N, kargs.K);
+        return GetUnsupportedReason(kargs.M, kargs.N, kargs.K);
     }
 
     CK_TILE_HOST static bool IsSupportedArgument(const KernelArgs& kargs)
@@ -782,7 +797,8 @@ struct MxGemmKernel
             {
                 return false;
             }
-            // The pipeline's own check covers the A, B, D and E sizes too (its Wide traits).
+            // GetUnsupportedReason covers the A, B and E sizes too: the pipeline's Wide traits
+            // and the epilogue's E rebase.
             if constexpr(kPipelineChecks)
                 return true;
         }
@@ -803,13 +819,13 @@ struct MxGemmKernel
     }
 
     /**
-     * @brief Runs the shape checks of IsSupportedArgument: the pipeline's own check
-     *        (GetUnsupportedReason) for a pipeline that checks problems itself (kPipelineChecks),
-     *        else IsMxTdmShapeSupported and IsScaleViewSizeSupported.
+     * @brief Runs the shape checks of IsSupportedArgument: GetUnsupportedReason for a pipeline
+     *        that checks problems itself (kPipelineChecks), else IsMxTdmShapeSupported and
+     *        IsScaleViewSizeSupported.
      * @details Skips the split-K, pointer-alignment and device checks and the A, B, D and E size
-     *          checks of UniversalGemmKernel::IsSupportedArgument. The pipeline's check covers its
-     *          K-major scales, its K tail and its 2^31 offsets; the generic MX TDM checks assume
-     *          MN-major scale views.
+     *          checks of UniversalGemmKernel::IsSupportedArgument. GetUnsupportedReason covers the
+     *          pipeline's K-major scales, K tail and 2^31 offsets of A and B, and E's 2^31
+     *          offsets; the generic MX TDM checks assume MN-major scale views.
      * @tparam AllowKTail Passed to IsMxTdmShapeSupported. The default, true, gives the checks of
      *                    IsSupportedArgument; false keeps the K checks for every configuration, as
      *                    MxGroupedGemmKernel::IsSupportedArgument requires (with kPipelineChecks:

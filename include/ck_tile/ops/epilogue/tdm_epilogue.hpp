@@ -48,8 +48,8 @@ CK_TILE_DEVICE auto tdm_row_major_lds_view(void* p)
 
 // The window's view rebased at the window's first row with a 64-bit pointer, so a TDM store's
 // 32-bit element offset stays small and an E of 2^31 elements or more is stored correctly. Rows
-// past the end of E stay clipped. Row-major E with one element per address unit. Used by the TDM
-// epilogue (RebaseE_) and MxTdmStoreEpilogue (WideD).
+// past the end of E stay clipped. Row-major E with one element per address unit. Used by
+// RebaseE_.
 template <typename DramWindow>
 CK_TILE_DEVICE auto tdm_rebase_window_rows(const DramWindow& w)
 {

@@ -40,7 +40,7 @@ TEST(MxGemmTdmRing, ScaleShifts)
 // and 15 K steps whose last is partial; on the MAF cluster too.
 TEST(MxGemmTdmRing, KTails)
 {
-    using Tail = MxTdmRingGemmTraits<false, false, false, true>;
+    using Tail = MxTdmRingGemmTraits<false, false, true>;
     check_ring<Ring<bf16_t, 1, 1, 4, Tail>>(256, 512, 1040);
     check_ring<Ring<bf16_t, 1, 1, 4, Tail>>(256, 512, 2048 + 128);
     check_ring<Ring<bf16_t, 1, 1, 4, Tail>>(512, 256, 3 * 2048 + 14 * 128 + 112);
@@ -61,7 +61,7 @@ TEST(MxGemmTdmRing, Tiles)
     check_ring<Ring<bf16_t, 4, 4, 4, MxTdmRingGemmTraits<>, 128, 128>>(1024, 1024, 2 * 2048);
     check_ring<Ring<bf16_t, 2, 4, 4, MxTdmRingGemmTraits<>, 256, 128>>(1024, 512, 2 * 2048);
     check_ring<Ring<bf16_t, 2, 2, 4, MxTdmRingGemmTraits<>, 128, 256>>(512, 1024, 2 * 2048);
-    check_ring<Ring<bf16_t, 1, 1, 4, MxTdmRingGemmTraits<false, false, false, true>, 128, 128>>(
+    check_ring<Ring<bf16_t, 1, 1, 4, MxTdmRingGemmTraits<false, false, true>, 128, 128>>(
         384, 256, 2048 + 3 * 128 + 32);
 }
 
