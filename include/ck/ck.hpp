@@ -347,6 +347,13 @@
 // workaround: compiler issue on gfx950
 #define CK_WORKAROUND_BF16_TO_FP8_CONVERSION 1
 
+// workaround: compiler issue on gfx125, SGPR allocation around a spill reuses the registers that
+// hold the D and E pointers of GridwiseGemmMultipleD_xdl_cshuffle kernels (see
+// IsMiscompiledOnGfx125)
+#ifndef CK_WORKAROUND_GFX125_MULTIPLE_D_SGPR_SPILL
+#define CK_WORKAROUND_GFX125_MULTIPLE_D_SGPR_SPILL 1
+#endif
+
 // denorm test fix, necessary for gfx90a
 #ifndef CK_GFX90A_DENORM_WORKAROUND
 #define CK_GFX90A_DENORM_WORKAROUND 0

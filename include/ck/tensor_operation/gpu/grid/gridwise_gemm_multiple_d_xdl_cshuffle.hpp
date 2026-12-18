@@ -411,6 +411,27 @@ struct GridwiseGemmMultipleD_xdl_cshuffle
         }
     }
 
+    // Workaround for a compiler issue on gfx125: the AMDGPU back end can miscompile kernels with
+    // fp64 A and B, fp32 compute types, one or more D tensors, and an A or B block-transfer thread
+    // cluster smaller than BlockSize (the block copies then run under a thread-id guard). Around
+    // an SGPR spill it reuses the registers that hold the D and E grid pointers, so the epilogue
+    // reads D and writes E through buffer resources built from stale values. On gfx125 such
+    // kernels are compiled out (IsValidCompilationParameter) and rejected (CheckValidity). A and B
+    // are checked alike because some device ops instantiate this gridwise with A and B swapped.
+    // TODO: remove this after compiler fix
+    __host__ __device__ static constexpr bool IsMiscompiledOnGfx125()
+    {
+        constexpr index_t AClusterSize = reduce_on_sequence(
+            ABlockTransferThreadClusterLengths_AK0_M_AK1{}, math::multiplies{}, Number<1>{});
+        constexpr index_t BClusterSize = reduce_on_sequence(
+            BBlockTransferThreadClusterLengths_BK0_N_BK1{}, math::multiplies{}, Number<1>{});
+
+        return CK_WORKAROUND_GFX125_MULTIPLE_D_SGPR_SPILL && is_same_v<ADataType, double> &&
+               is_same_v<BDataType, double> && is_same_v<AComputeDataType_, float> &&
+               is_same_v<BComputeDataType_, float> && NumDTensor > 0 &&
+               (AClusterSize < BlockSize || BClusterSize < BlockSize);
+    }
+
     template <
         InMemoryDataOperationEnum CGlobalMemoryDataOperation_ = InMemoryDataOperationEnum::Set>
     __device__ static bool constexpr IsValidCompilationParameter()
@@ -441,6 +462,11 @@ struct GridwiseGemmMultipleD_xdl_cshuffle
             {
                 return false;
             }
+        }
+
+        if constexpr(IsMiscompiledOnGfx125())
+        {
+            return false;
         }
 #endif
 
@@ -494,6 +520,14 @@ struct GridwiseGemmMultipleD_xdl_cshuffle
         if constexpr(KPerBlock < 16)
         {
             if(ck::is_gfx12_supported() || ck::is_gfx117_supported() || ck::is_gfx11_supported())
+            {
+                return false;
+            }
+        }
+
+        if constexpr(IsMiscompiledOnGfx125())
+        {
+            if(ck::is_gfx125_supported())
             {
                 return false;
             }
