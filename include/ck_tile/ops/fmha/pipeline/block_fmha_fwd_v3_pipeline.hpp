@@ -1090,13 +1090,18 @@ struct BlockFmhaFwdV3Pipeline
                 goto label_main_loops_exit;
             }
 
+            // Both warp groups read K1 from LDS right after this barrier, and the vmcnt waits in
+            // core_loop count on K2 being in flight behind K1 and V0: retire K1 here, or K1 and V0
+            // if there is no K2.
             if(2 < num_total_loop)
             {
                 K_mem_load(number<0>{}); // mem_K2
+                s_waitcnt<K_mem_su_ld_insts + V_mem_su_ld_insts>();
             }
-
-            // drain K1 + V0 async loads before core_loop reads K1 from LDS
-            s_waitcnt<K_mem_su_ld_insts + V_mem_su_ld_insts>();
+            else
+            {
+                s_waitcnt<0>();
+            }
             __builtin_amdgcn_s_barrier();
 
             ASM_MARKER("end pre-stage");
