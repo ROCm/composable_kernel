@@ -50,15 +50,6 @@ extern template void run_group_forward_dispatch<
     ck_tile::fp16_t,
     true,
     true,
-    false,
-    false,
-    false,
-    64>(HstuAttentionGroupFwdParams& param, hipStream_t stream);
-
-extern template void run_group_forward_dispatch<
-    ck_tile::fp16_t,
-    true,
-    true,
     true,
     false,
     false,
@@ -68,15 +59,6 @@ extern template void run_group_forward_dispatch<
     ck_tile::fp16_t,
     true,
     false,
-    false,
-    false,
-    false,
-    64>(HstuAttentionGroupFwdParams& param, hipStream_t stream);
-
-extern template void run_group_forward_dispatch<
-    ck_tile::fp16_t,
-    false,
-    true,
     false,
     false,
     false,
@@ -140,15 +122,6 @@ extern template void run_group_forward_dispatch<
     ck_tile::fp16_t,
     true,
     true,
-    false,
-    false,
-    false,
-    96>(HstuAttentionGroupFwdParams& param, hipStream_t stream);
-
-extern template void run_group_forward_dispatch<
-    ck_tile::fp16_t,
-    true,
-    true,
     true,
     false,
     false,
@@ -158,15 +131,6 @@ extern template void run_group_forward_dispatch<
     ck_tile::fp16_t,
     true,
     false,
-    false,
-    false,
-    false,
-    96>(HstuAttentionGroupFwdParams& param, hipStream_t stream);
-
-extern template void run_group_forward_dispatch<
-    ck_tile::fp16_t,
-    false,
-    true,
     false,
     false,
     false,
@@ -230,15 +194,6 @@ extern template void run_group_forward_dispatch<
     ck_tile::fp16_t,
     true,
     true,
-    false,
-    false,
-    false,
-    128>(HstuAttentionGroupFwdParams& param, hipStream_t stream);
-
-extern template void run_group_forward_dispatch<
-    ck_tile::fp16_t,
-    true,
-    true,
     true,
     false,
     false,
@@ -248,15 +203,6 @@ extern template void run_group_forward_dispatch<
     ck_tile::fp16_t,
     true,
     false,
-    false,
-    false,
-    false,
-    128>(HstuAttentionGroupFwdParams& param, hipStream_t stream);
-
-extern template void run_group_forward_dispatch<
-    ck_tile::fp16_t,
-    false,
-    true,
     false,
     false,
     false,
@@ -320,15 +266,6 @@ extern template void run_group_forward_dispatch<
     ck_tile::fp16_t,
     true,
     true,
-    false,
-    false,
-    false,
-    256>(HstuAttentionGroupFwdParams& param, hipStream_t stream);
-
-extern template void run_group_forward_dispatch<
-    ck_tile::fp16_t,
-    true,
-    true,
     true,
     false,
     false,
@@ -338,15 +275,6 @@ extern template void run_group_forward_dispatch<
     ck_tile::fp16_t,
     true,
     false,
-    false,
-    false,
-    false,
-    256>(HstuAttentionGroupFwdParams& param, hipStream_t stream);
-
-extern template void run_group_forward_dispatch<
-    ck_tile::fp16_t,
-    false,
-    true,
     false,
     false,
     false,

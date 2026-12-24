@@ -407,7 +407,7 @@ struct group_forward_splitkv_dispatch
             return HstuKernel::MakeKargs(ws.o_acc_ptr,
                                          ws.lse_acc_ptr,
                                          param.o_ptr,
-                                         param.lse_ptr,
+                                         param.is_training ? param.lse_ptr : nullptr,
                                          param.seq_stride_o,
                                          param.seq_stride_lse,
                                          param.nhead_stride_o,

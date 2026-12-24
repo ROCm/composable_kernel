@@ -1151,15 +1151,22 @@ struct HstuAttentionFwdKernel
                 make_tuple(number<HstuAttentionPipeline::kM0>{});
             if constexpr(kStoreLSE)
             {
+                // kStoreLSE only means the kernel is able to store LSE; whether it is stored is
+                // decided at run-time by lse_ptr. With a null lse_ptr the buffer has zero size
+                // (1 + (0 - 1) * 1 == 0 elements), so the hardware drops all the LSE stores
+                const bool has_lse = (kargs.lse_ptr != nullptr);
+
                 CompDataType* lse_ptr =
-                    reinterpret_cast<CompDataType*>(kargs.lse_ptr) +
-                    static_cast<long_index_t>(i_nhead_) * kargs.nhead_stride_lse + batch_offset_lse;
+                    has_lse ? reinterpret_cast<CompDataType*>(kargs.lse_ptr) +
+                                  static_cast<long_index_t>(i_nhead_) * kargs.nhead_stride_lse +
+                                  batch_offset_lse
+                            : nullptr;
 
                 const auto lse_dram = [&]() {
                     const auto lse_dram_naive = make_naive_tensor_view<address_space_enum::global>(
                         lse_ptr,
-                        make_tuple(seqlen_q_in_ctrl),
-                        make_tuple(kargs.seq_stride_lse),
+                        make_tuple(has_lse ? seqlen_q_in_ctrl : 0),
+                        make_tuple(has_lse ? kargs.seq_stride_lse : 1),
                         number<1>{},
                         number<1>{});
 

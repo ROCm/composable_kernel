@@ -14,8 +14,7 @@ void hstu_attention_group_forward_bf16(HstuAttentionGroupFwdParams& param, hipSt
     bool store_lse        = (param.use_softmax && param.is_training);
     bool has_dropout      = (param.p_drop > 0.0f);
 
-    // With softmax, dropout only makes sense in training, so kHasDropout implies kStoreLSE
-    // and the (kUseSoftmax, !kStoreLSE, kHasDropout) instances are not generated
+    // With softmax, dropout only makes sense in training, which always stores LSE
     if(param.use_softmax && has_dropout && !store_lse)
         throw std::invalid_argument(
             "hstu forward: dropout (p_drop > 0) with softmax requires is_training == true");
@@ -24,19 +23,17 @@ void hstu_attention_group_forward_bf16(HstuAttentionGroupFwdParams& param, hipSt
     BOOL_SWITCH_3(
         use_causal, kUseCausal, param.use_softmax, kUseSoftmax, has_dropout, kHasDropout, [&] {
             HDIM_SWITCH(param.hdim_qk, param.hdim_v, MaxK, [&] {
-                BOOL_SWITCH(store_lse, kStoreLSE, [&] {
-                    if constexpr((kUseSoftmax || !kStoreLSE) &&
-                                 !(kUseSoftmax && kHasDropout && !kStoreLSE))
-                    {
-                        run_group_forward_dispatch<ck_tile::bf16_t,
-                                                   kUseCausal,
-                                                   kUseSoftmax,
-                                                   kStoreLSE,
-                                                   kHasBias,
-                                                   kHasDropout,
-                                                   MaxK>(param, stream);
-                    }
-                });
+                // The softmax kernels are always able to store LSE, whether LSE is really stored
+                // is decided at run-time by lse_ptr (passed as nullptr when !is_training)
+                constexpr bool kStoreLSE = kUseSoftmax;
+
+                run_group_forward_dispatch<ck_tile::bf16_t,
+                                           kUseCausal,
+                                           kUseSoftmax,
+                                           kStoreLSE,
+                                           kHasBias,
+                                           kHasDropout,
+                                           MaxK>(param, stream);
             });
         });
 };

@@ -216,7 +216,7 @@ struct group_forward_dispatch
                                          param.v_ptr,
                                          param.bias_ptr,
                                          param.o_ptr,
-                                         param.lse_ptr,
+                                         param.is_training ? param.lse_ptr : nullptr,
                                          param.num_batch / param.num_group,
                                          param.seq_q_offsets_ptr,
                                          param.is_cross_attention ? param.seq_kv_offsets_ptr

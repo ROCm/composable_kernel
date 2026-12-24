@@ -55,11 +55,6 @@ BOOL_MAP_SOFTMAX = {
     False: "softmax_false",
 }
 
-BOOL_MAP_LSE = {
-    True: "lse_true",
-    False: "lse_false",
-}
-
 BOOL_MAP_BIAS = {
     True: "has_bias",
     False: "no_bias",
