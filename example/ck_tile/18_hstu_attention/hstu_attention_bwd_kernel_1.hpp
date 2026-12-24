@@ -59,7 +59,6 @@ struct HstuAttentionBwdKernel1
     static constexpr bool kUseSoftmax       = HstuAttentionBwdPipeline::Problem::kUseSoftmax;
     static constexpr bool kHasDropout       = HstuAttentionBwdPipeline::Problem::kHasDropout;
 
-    static constexpr bool kPadSeqLenQ   = HstuAttentionBwdPipeline::kPadSeqLenQ;
     static constexpr bool kPadSeqLenK   = HstuAttentionBwdPipeline::kPadSeqLenK;
     static constexpr bool kPadHeadDimQK = HstuAttentionBwdPipeline::kPadHeadDimQK;
     static constexpr bool kPadHeadDimV  = HstuAttentionBwdPipeline::kPadHeadDimV;

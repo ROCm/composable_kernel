@@ -67,6 +67,10 @@ struct batched_forward_dispatch
     // buffer_load_dwordxx/buffer_store_dwordxx can handle oob access
     static constexpr bool kPadSeqLenQ = false;
 
+    // Padding along seqlen_k is always safe without bias (as the jagged/group dispatchers do),
+    // so kPadSeqLenK == false is only instantiated for the bias case, which requires it
+    static constexpr bool kAlwaysPadSeqLenK = !kHasBias;
+
     // When the head dims are not padded (hdim_qk == hdim_v == MaxK) and MaxK is a multiple of
     // the tile's head-dim sizes, headdim padding can never be needed, so it is fixed to false at
     // compile time. Note this is not implied by !kHdimPadded alone: e.g. the gfx950 MaxK=96 tile
@@ -86,7 +90,7 @@ struct batched_forward_dispatch
 
             if constexpr(kPipelineKind == HstuFwdPipelineKind::DirectLdsTrLoad)
             {
-                BOOL_SWITCH(pad_seqlen_k, kPadSeqLenK, [&] {
+                BOOL_SWITCH_UNLESS_FIXED_TRUE(kAlwaysPadSeqLenK, pad_seqlen_k, kPadSeqLenK, [&] {
                     using HstuTraits = ck_tile::HstuAttentionFwdTraits<kPadSeqLenQ,
                                                                        kPadSeqLenK,
                                                                        false /*kPadHeadDimQK*/,
@@ -135,25 +139,24 @@ struct batched_forward_dispatch
                 {
                     assert(!pad_headdim_qk && !pad_headdim_v);
 
-                    BOOL_SWITCH(pad_seqlen_k, kPadSeqLenK, [&] {
-                        RunWithTraits<HstuPipelineProblem, kPadSeqLenK, false, false>(param,
-                                                                                      stream);
-                    });
+                    BOOL_SWITCH_UNLESS_FIXED_TRUE(
+                        kAlwaysPadSeqLenK, pad_seqlen_k, kPadSeqLenK, [&] {
+                            RunWithTraits<HstuPipelineProblem, kPadSeqLenK, false, false>(param,
+                                                                                          stream);
+                        });
                 }
                 else
                 {
-                    BOOL_SWITCH_3(pad_seqlen_k,
-                                  kPadSeqLenK,
-                                  pad_headdim_qk,
-                                  kPadHeadDimQK,
-                                  pad_headdim_v,
-                                  kPadHeadDimV,
-                                  [&] {
-                                      RunWithTraits<HstuPipelineProblem,
-                                                    kPadSeqLenK,
-                                                    kPadHeadDimQK,
-                                                    kPadHeadDimV>(param, stream);
-                                  });
+                    BOOL_SWITCH_UNLESS_FIXED_TRUE(
+                        kAlwaysPadSeqLenK, pad_seqlen_k, kPadSeqLenK, [&] {
+                            BOOL_SWITCH_2(
+                                pad_headdim_qk, kPadHeadDimQK, pad_headdim_v, kPadHeadDimV, [&] {
+                                    RunWithTraits<HstuPipelineProblem,
+                                                  kPadSeqLenK,
+                                                  kPadHeadDimQK,
+                                                  kPadHeadDimV>(param, stream);
+                                });
+                        });
                 }
             }
         });

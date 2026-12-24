@@ -68,7 +68,6 @@ struct HstuAttentionBwdKernel2
 
     static constexpr bool IsWarpGemm32 = HstuAttentionBwdPipeline::Problem::IsWarpGemm32;
 
-    static constexpr bool kPadSeqLenQ   = HstuAttentionBwdPipeline::kPadSeqLenQ;
     static constexpr bool kPadSeqLenK   = HstuAttentionBwdPipeline::kPadSeqLenK;
     static constexpr bool kPadHeadDimQK = HstuAttentionBwdPipeline::kPadHeadDimQK;
     static constexpr bool kPadHeadDimV  = HstuAttentionBwdPipeline::kPadHeadDimV;

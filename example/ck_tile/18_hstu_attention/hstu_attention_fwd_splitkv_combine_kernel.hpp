@@ -429,11 +429,11 @@ struct HstuAttentionFwdSplitKVCombineKernel
                         const bool has_lse = (kargs.lse_ptr != nullptr);
 
                         LSEDataType* lse_ptr =
-                            has_lse ? reinterpret_cast<LSEDataType*>(kargs.lse_ptr) +
-                                          static_cast<long_index_t>(i_nhead_) *
-                                              kargs.nhead_stride_lse +
-                                          batch_offset_lse
-                                    : nullptr;
+                            has_lse
+                                ? reinterpret_cast<LSEDataType*>(kargs.lse_ptr) +
+                                      static_cast<long_index_t>(i_nhead_) * kargs.nhead_stride_lse +
+                                      batch_offset_lse
+                                : nullptr;
 
                         const auto lse_dram = [&]() {
                             const auto lse_dram_naive =

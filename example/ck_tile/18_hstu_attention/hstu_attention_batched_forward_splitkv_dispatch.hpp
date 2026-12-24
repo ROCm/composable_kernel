@@ -86,6 +86,10 @@ struct batched_forward_splitkv_dispatch
     // buffer_load_dwordxx/buffer_store_dwordxx can handle oob access
     static constexpr bool kPadSeqLenQ = false;
 
+    // Padding along seqlen_k is always safe without bias (as the jagged/group dispatchers do),
+    // so kPadSeqLenK == false is only instantiated for the bias case, which requires it
+    static constexpr bool kAlwaysPadSeqLenK = !kHasBias;
+
     // When the head dims are not padded (hdim_qk == hdim_v == MaxK) and MaxK is a multiple of
     // the tile's head-dim sizes, headdim padding can never be needed, so it is fixed to false at
     // compile time. Note this is not implied by !kHdimPadded alone: e.g. the gfx950 MaxK=96 tile
@@ -109,51 +113,52 @@ struct batched_forward_splitkv_dispatch
 
                 if constexpr(kPipelineKind == HstuFwdPipelineKind::DirectLdsTrLoad)
                 {
-                    BOOL_SWITCH(pad_seqlen_k, kPadSeqLenK, [&] {
-                        using HstuTraits =
-                            ck_tile::HstuAttentionFwdTraits<kPadSeqLenQ,
-                                                            kPadSeqLenK,
-                                                            false /* kPadHeadDimQK */,
-                                                            false /* kPadHeadDimQK */,
-                                                            occupancy>;
+                    BOOL_SWITCH_UNLESS_FIXED_TRUE(
+                        kAlwaysPadSeqLenK, pad_seqlen_k, kPadSeqLenK, [&] {
+                            using HstuTraits =
+                                ck_tile::HstuAttentionFwdTraits<kPadSeqLenQ,
+                                                                kPadSeqLenK,
+                                                                false /* kPadHeadDimQK */,
+                                                                false /* kPadHeadDimQK */,
+                                                                occupancy>;
 
-                        using HstuEpilogue =
-                            ck_tile::Default2DEpilogue<ck_tile::Default2DEpilogueProblem<
-                                OaccDataType,
-                                OaccDataType, // keep output as OaccDataType
-                                kPadSeqLenQ,
-                                false /* kPadHeadDimV */,
-                                false>>;
+                            using HstuEpilogue =
+                                ck_tile::Default2DEpilogue<ck_tile::Default2DEpilogueProblem<
+                                    OaccDataType,
+                                    OaccDataType, // keep output as OaccDataType
+                                    kPadSeqLenQ,
+                                    false /* kPadHeadDimV */,
+                                    false>>;
 
-                        // we only use async_load_tile() for K/V when its maximum vector_size is
-                        //  dwordx4 (ToDO: use dwordx3 when hdim is 96)
-                        constexpr ck_tile::index_t k_vector_bytes =
-                            HstuPipelineProblem::GetKDramTileAccessMaxVectorSize(
-                                ck_tile::bool_constant<true>{}) *
-                            sizeof(InOutDataType);
-                        constexpr ck_tile::index_t v_vector_bytes =
-                            HstuPipelineProblem::GetVDramTileAccessMaxVectorSize(
-                                ck_tile::bool_constant<true>{}) *
-                            sizeof(InOutDataType);
+                            // we only use async_load_tile() for K/V when its maximum vector_size is
+                            //  dwordx4 (ToDO: use dwordx3 when hdim is 96)
+                            constexpr ck_tile::index_t k_vector_bytes =
+                                HstuPipelineProblem::GetKDramTileAccessMaxVectorSize(
+                                    ck_tile::bool_constant<true>{}) *
+                                sizeof(InOutDataType);
+                            constexpr ck_tile::index_t v_vector_bytes =
+                                HstuPipelineProblem::GetVDramTileAccessMaxVectorSize(
+                                    ck_tile::bool_constant<true>{}) *
+                                sizeof(InOutDataType);
 
-                        static_assert(k_vector_bytes == 4 * sizeof(int), "Check failed!");
-                        static_assert(v_vector_bytes == 4 * sizeof(int), "Check failed!");
-                        static_assert(MaxK != 96, "Check failed!");
+                            static_assert(k_vector_bytes == 4 * sizeof(int), "Check failed!");
+                            static_assert(v_vector_bytes == 4 * sizeof(int), "Check failed!");
+                            static_assert(MaxK != 96, "Check failed!");
 
-                        using HstuPipeline = std::conditional_t<
-                            kUseSoftmax,
-                            ck_tile::HstuAttentionWithSoftmaxFwdPipelineQRKSVSDirectLdsTrLoad<
-                                HstuPipelineProblem,
-                                HstuTraits>,
-                            ck_tile::HstuAttentionNoSoftmaxFwdPipelineQRKSVSDirectLdsTrLoad<
-                                HstuPipelineProblem,
-                                HstuTraits>>;
+                            using HstuPipeline = std::conditional_t<
+                                kUseSoftmax,
+                                ck_tile::HstuAttentionWithSoftmaxFwdPipelineQRKSVSDirectLdsTrLoad<
+                                    HstuPipelineProblem,
+                                    HstuTraits>,
+                                ck_tile::HstuAttentionNoSoftmaxFwdPipelineQRKSVSDirectLdsTrLoad<
+                                    HstuPipelineProblem,
+                                    HstuTraits>>;
 
-                        using HstuKernel =
-                            ck_tile::HstuAttentionFwdSplitKVKernel<HstuPipeline, HstuEpilogue>;
+                            using HstuKernel =
+                                ck_tile::HstuAttentionFwdSplitKVKernel<HstuPipeline, HstuEpilogue>;
 
-                        RunWithFwdSplitKVKernel<HstuKernel>(param, ws, stream);
-                    });
+                            RunWithFwdSplitKVKernel<HstuKernel>(param, ws, stream);
+                        });
                 }
                 else
                 {
@@ -161,25 +166,27 @@ struct batched_forward_splitkv_dispatch
                     {
                         assert(!pad_headdim_qk && !pad_headdim_v);
 
-                        BOOL_SWITCH(pad_seqlen_k, kPadSeqLenK, [&] {
-                            RunWithTraits<HstuPipelineProblem, kPadSeqLenK, false, false>(
-                                param, ws, stream);
-                        });
+                        BOOL_SWITCH_UNLESS_FIXED_TRUE(
+                            kAlwaysPadSeqLenK, pad_seqlen_k, kPadSeqLenK, [&] {
+                                RunWithTraits<HstuPipelineProblem, kPadSeqLenK, false, false>(
+                                    param, ws, stream);
+                            });
                     }
                     else
                     {
-                        BOOL_SWITCH_3(pad_seqlen_k,
-                                      kPadSeqLenK,
-                                      pad_headdim_qk,
-                                      kPadHeadDimQK,
-                                      pad_headdim_v,
-                                      kPadHeadDimV,
-                                      [&] {
-                                          RunWithTraits<HstuPipelineProblem,
-                                                        kPadSeqLenK,
-                                                        kPadHeadDimQK,
-                                                        kPadHeadDimV>(param, ws, stream);
-                                      });
+                        BOOL_SWITCH_UNLESS_FIXED_TRUE(
+                            kAlwaysPadSeqLenK, pad_seqlen_k, kPadSeqLenK, [&] {
+                                BOOL_SWITCH_2(pad_headdim_qk,
+                                              kPadHeadDimQK,
+                                              pad_headdim_v,
+                                              kPadHeadDimV,
+                                              [&] {
+                                                  RunWithTraits<HstuPipelineProblem,
+                                                                kPadSeqLenK,
+                                                                kPadHeadDimQK,
+                                                                kPadHeadDimV>(param, ws, stream);
+                                              });
+                            });
                     }
                 }
             });
