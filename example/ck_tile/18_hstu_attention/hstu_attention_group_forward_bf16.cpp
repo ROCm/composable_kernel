@@ -11,7 +11,7 @@
 void hstu_attention_group_forward_bf16(HstuAttentionGroupFwdParams& param, hipStream_t stream)
 {
     const bool use_causal = param.use_causal;
-    bool store_lse        = (param.use_softmax && param.is_training);
+    bool store_lse        = (param.use_softmax && param.is_training && param.lse_ptr);
     bool has_dropout      = (param.p_drop > 0.0f);
 
     // With softmax, dropout only makes sense in training, which always stores LSE
@@ -23,14 +23,9 @@ void hstu_attention_group_forward_bf16(HstuAttentionGroupFwdParams& param, hipSt
     BOOL_SWITCH_3(
         use_causal, kUseCausal, param.use_softmax, kUseSoftmax, has_dropout, kHasDropout, [&] {
             HDIM_SWITCH(param.hdim_qk, param.hdim_v, MaxK, [&] {
-                // The softmax kernels are always able to store LSE, whether LSE is really stored
-                // is decided at run-time by lse_ptr (passed as nullptr when !is_training)
-                constexpr bool kStoreLSE = kUseSoftmax;
-
                 run_group_forward_dispatch<ck_tile::bf16_t,
                                            kUseCausal,
                                            kUseSoftmax,
-                                           kStoreLSE,
                                            kHasBias,
                                            kHasDropout,
                                            MaxK>(param, stream);

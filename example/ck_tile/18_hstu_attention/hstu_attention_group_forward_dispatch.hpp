@@ -266,7 +266,6 @@ struct group_forward_dispatch
 template <typename InOutDataType,
           bool kUseCausal,
           bool kUseSoftmax,
-          bool kStoreLSE,
           bool kHasBias,
           bool kHasDropout,
           ck_tile::index_t MaxK>
@@ -276,6 +275,10 @@ void run_group_forward_dispatch(HstuAttentionGroupFwdParams& param, hipStream_t 
         param.num_batch, param.num_head, param.max_seqlen_q, param.max_seqlen_kv);
 
     const bool hdim_padded = (param.hdim_qk < MaxK || param.hdim_v < MaxK);
+
+    // The softmax kernels are always able to store LSE, whether LSE is really stored
+    // is decided at run-time by lse_ptr (passed as nullptr when !is_training)
+    constexpr bool kStoreLSE = kUseSoftmax;
 
     BOOL_SWITCH(hdim_padded, kHdimPadded, [&] {
         if(!param.is_cross_attention && mtile_size == 128)

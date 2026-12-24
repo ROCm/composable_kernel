@@ -273,13 +273,16 @@ struct jagged_forward_dispatch
 template <typename InOutDataType,
           bool kUseCausal,
           bool kUseSoftmax,
-          bool kStoreLSE,
           bool kHasBias,
           bool kHasDropout,
           ck_tile::index_t MaxK>
 void run_jagged_forward_dispatch(HstuAttentionNoGroupFwdParams& param, hipStream_t stream)
 {
     const bool hdim_padded = (param.hdim_qk < MaxK || param.hdim_v < MaxK);
+
+    // The softmax kernels are always able to store LSE, whether LSE is really stored
+    // is decided at run-time by lse_ptr (passed as nullptr when !is_training)
+    constexpr bool kStoreLSE = kUseSoftmax;
 
     BOOL_SWITCH(hdim_padded, kHdimPadded, [&] {
         auto run = [&](int mtile_size, bool use_splitkv) {
