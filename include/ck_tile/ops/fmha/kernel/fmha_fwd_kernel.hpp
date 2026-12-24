@@ -815,6 +815,9 @@ struct FmhaFwdKernel
         // Every batch reads one Q block of seqlen_q rows (Q's batch offset is 0) and writes
         // its O and LSE rows from i_batch * seqlen_q; seqstart_q_ptr is not read
         bool broadcast_q = false;
+        // The persistent option's one-round grid (PersistentGridSize): the workgroups a
+        // generation, the device's CUs (the host sets it, see run_persistent_); 0: none
+        index_t persistent_generation = 0;
     };
 
     using Kargs = std::conditional_t<kIsGroupMode, FmhaFwdGroupModeKargs, FmhaFwdBatchModeKargs>;
@@ -2837,21 +2840,42 @@ struct FmhaFwdKernel
                           "the persistent pipeline: group mode, row-major V");
             alignas(256) __shared__ char smem[GetSmemSize()];
             // Workgroup w takes head w % num_head of a run of consecutive batches, the w /
-            // num_head-th (PersistentGridSize: a workgroup a slot or kRounds, the runs equal). The
-            // workgroups of a run's heads start together and walk its batches in step, so the K and
-            // V rows the workgroups read (a key's heads side by side) come from HBM once, where a
-            // workgroup taking a batch's heads one after another would read each row twice. The
-            // hardware hands the workgroups out as others finish, which balances jagged batches.
+            // num_head-th (PersistentGridSize: a workgroup a slot or kRounds; the runs equal by
+            // default). The workgroups of a run's heads start together and walk its batches in
+            // step, so the K and V rows the workgroups read (a key's heads side by side) come from
+            // HBM once, where a workgroup taking a batch's heads one after another would read each
+            // row twice. The hardware hands the workgroups out as others finish, which balances
+            // jagged batches.
             const index_t num_head = kargs.num_head_q;
             const index_t num_runs = static_cast<index_t>(gridDim.x) / num_head;
             const index_t run      = static_cast<index_t>(blockIdx.x) / num_head;
             const index_t i_nhead  = static_cast<index_t>(blockIdx.x) - run * num_head;
-            // the batches split evenly over the runs, the first num_batch % num_runs runs
-            // one more
+            // by default the batches split evenly over the runs, the first num_batch % num_runs
+            // runs one more
             const index_t per_run   = kargs.num_batch / num_runs;
             const index_t more_runs = kargs.num_batch - per_run * num_runs;
-            const index_t run_begin = run * per_run + min(run, more_runs);
-            const index_t run_end   = run_begin + per_run + (run < more_runs ? 1 : 0);
+            index_t run_begin       = run * per_run + min(run, more_runs);
+            index_t run_end         = run_begin + per_run + (run < more_runs ? 1 : 0);
+            // A one-round grid of four workgroups a CU (kargs.persistent_generation, set by the
+            // host): on MI450X (gfx1250) the grid's quarters were measured to launch one after
+            // another, a workgroup a CU each, with a SIMD favoring its older workgroups, so equal
+            // runs left the last quarter the tail. A heuristic on that observation: the first
+            // quarter's runs take per_run / 6 (at least 1) more batches and the last quarter's as
+            // many fewer; the batches stay covered once.
+            const index_t gen_wgs = kargs.persistent_generation;
+            if(gen_wgs > 0 && gen_wgs % num_head == 0 && num_runs * num_head == 4 * gen_wgs &&
+               more_runs == 0 && per_run >= 4)
+            {
+                const index_t gen_runs    = gen_wgs / num_head;
+                const index_t gen         = run / gen_runs;
+                const index_t shift       = per_run / 6 > 0 ? per_run / 6 : 1;
+                const index_t gen_size[4] = {per_run + shift, per_run, per_run, per_run - shift};
+                index_t begin             = 0;
+                for(index_t g = 0; g < gen; ++g)
+                    begin += gen_runs * gen_size[g];
+                run_begin = begin + (run - gen * gen_runs) * gen_size[gen];
+                run_end   = run_begin + gen_size[gen];
+            }
             // What an item's views take of the arguments, the workgroup's head folded into the
             // pointers.
             struct ItemArgs

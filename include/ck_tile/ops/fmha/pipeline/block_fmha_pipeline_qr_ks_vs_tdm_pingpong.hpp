@@ -400,10 +400,21 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
          (LdsReadSchedule::kPrefetchNextSliceMinRows > 0 &&
           BlockFmhaShape::kM0 >= LdsReadSchedule::kPrefetchNextSliceMinRows));
     // Under a mask the main-loop trips split into unmasked interior ones and masked edge ones
-    // (see run_trip). Without a mask the only edge trip is a partial last tile, which stays a
-    // branch inside the one trip body: a second copy of the trip takes registers.
-    // Without sink tokens, whose tiles lead the key range, every mask here is a band.
-    static constexpr bool kSplitEdgeTrips = !kHasSink && FmhaMask::IsMasking;
+    // (see run_trip). Without sink tokens, whose tiles lead the key range, every mask here is a
+    // band. Without a mask the only edge trip is a partial last tile: the measured family
+    // (d64 bf16 group mode with LSE, 128x64 tiles, unpadded head dims, no bias, dropout,
+    // soft-cap, quantization scale or min seqlen_q skip) splits it off too (the per-trip mask
+    // test and, on the persistent tile, the copies at its join cost more than a second copy of
+    // the trip); the others keep it a branch inside the one trip body, as a second copy of the
+    // trip takes registers (widening the family needs their registers and timings measured).
+    static constexpr bool kSplitUnmaskedEdgeTrip =
+        !FmhaMask::IsMasking && kIsGroupMode && std::is_same_v<QDataType, bf16_t> && kStoreLSE &&
+        kPadSeqLenK && !kPadHeadDimQ && !kPadHeadDimV && kM0 == 128 && kN0 == 64 &&
+        kQKHeaddim == 64 && !kHasDropout && !kHasLogitsSoftCap && !Problem::kSkipMinSeqlenQ &&
+        BiasEnum == BlockAttentionBiasEnum::NO_BIAS &&
+        QScaleEnum == BlockAttentionQuantScaleEnum::NO_SCALE;
+    static constexpr bool kSplitEdgeTrips =
+        !kHasSink && (FmhaMask::IsMasking || kSplitUnmaskedEdgeTrip);
     static constexpr bool kKReadsTwoSlicesAhead =
         kPrefetchNextSlice && kPlainSoftmaxTile && TileSchedule::kTwoKSlicesAheadFit;
     static constexpr bool kReadVBeforeSoftmax =
@@ -414,12 +425,12 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
                   "qr_tdm_pingpong: the tile is below the rows its slice prefetch names");
     static_assert(LdsReadSchedule::kReadVBeforeSoftmaxMinRows == 0 || kReadVBeforeSoftmax,
                   "qr_tdm_pingpong: V's early read needs the rows it names and two V buffers");
-    // Split-off edge trips (the score mask) read V after the softmax: the mask's indices would
-    // otherwise share the registers of V's early slice and take a wave a SIMD from the tile.
-    // Unsplit trips keep the early read.
+    // Split-off masked edge trips (the score mask) read V after the softmax: the mask's indices
+    // would otherwise share the registers of V's early slice and take a wave a SIMD from the
+    // tile. Unsplit trips and an unmasked tile's last trip keep the early read.
     template <bool kEdgeTrip>
     static constexpr bool kReadVBeforeSoftmaxOn =
-        kReadVBeforeSoftmax && !(kEdgeTrip && kSplitEdgeTrips);
+        kReadVBeforeSoftmax && !(kEdgeTrip && kSplitEdgeTrips && FmhaMask::IsMasking);
     // P goes to PDataType right after the exps, which frees the fp32 P's registers ahead of
     // the PV gemm; the plain tiles with the slice prefetch convert under the PV WMMAs.
     static constexpr bool kEarlyPConvert =
@@ -444,7 +455,7 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
     static_assert(!kIsSoftmax || kBlockPerCu * Layout::kArenaBytes <= detail::kQrTdmCuLdsBytes,
                   "qr_tdm_pingpong: the resident blocks' arenas fit a CU's LDS");
     // The persistent option's grid, in workgroups, on a device of num_cus CUs: a workgroup a
-    // slot (kBlockPerCu a CU) in one round, the batches split evenly between the slots
+    // slot (kBlockPerCu a CU) in one round, the batches split evenly between the slots by default
     // (FmhaFwdKernel::run_persistent_). Jagged batches past Policy::kRoundsMinKeys keys a
     // batch take Policy::kRounds rounds unless uniform_lengths. A multiple of the heads.
     CK_TILE_HOST static constexpr index_t PersistentGridSize(index_t num_cus,
@@ -2303,7 +2314,23 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
             SetGemmPriority<false, kEdgeTrip, TripPhase::PvGemm>();
         };
 
-        if constexpr(kSplitEdgeTrips)
+        if constexpr(kSplitEdgeTrips && !FmhaMask::IsMasking)
+        {
+            // Without a mask only the last trip can cross seqlen_k: the others run unmasked, the
+            // last one masked. Ranges of one or two trips keep the one masked loop (the split
+            // gains nothing there and measured slower).
+            if(num_total_loop <= 2)
+                for(; i_total_loops < num_total_loop; ++i_total_loops)
+                    run_trip(bool_constant<true>{});
+            for(; i_total_loops < num_total_loop - 1; ++i_total_loops)
+                run_trip(bool_constant<false>{});
+            if(i_total_loops < num_total_loop)
+            {
+                run_trip(bool_constant<true>{});
+                ++i_total_loops;
+            }
+        }
+        else if constexpr(kSplitEdgeTrips)
         {
             // A band mask leaves the masked tiles at the two ends of a block's key range: the
             // leading ones (a window's left edge), the trailing ones (the diagonal, a window's

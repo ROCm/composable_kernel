@@ -940,6 +940,11 @@ auto fmha_fwd_create_kargs_and_grids(fmha_fwd_args args)
                                                         args.nhead_q,
                                                         args.seqlen_k / ck_tile::max(args.batch, 1),
                                                         args.uniform_seqlens);
+            // a one-round grid of four workgroups a CU: its quarters taken as the launch
+            // generations, as measured on gfx1250 (see run_persistent_)
+            if(FmhaKernel::FmhaPipeline::kBlockPerCu == 4 &&
+               static_cast<ck_tile::index_t>(grids.x) == 4 * FmhaKernel::NumCus())
+                kargs.persistent_generation = FmhaKernel::NumCus();
             return ck_tile::make_tuple(kargs, grids);
         }
         else
