@@ -698,7 +698,7 @@ std::vector<at::Tensor> mha_varlen_fwd(
             args.broadcast_q   = broadcast_q;
             args.seqlen_q      = total_q; // group mode: the rows of out, as without broadcast_q
             // the hint that the batches' lengths are about equal (XCD locality, the persistent
-            // option's one round of workgroups): the caller's, or the longest query and key
+            // option's split of the batches by count): the caller's, or the longest query and key
             // lengths within 1/8 of the means, taken from the rows of q and k (the packed totals
             // the API's shapes promise; a broadcast Q block is every batch's). Callers whose
             // max_seqlen_k is a loose bound say it themselves.

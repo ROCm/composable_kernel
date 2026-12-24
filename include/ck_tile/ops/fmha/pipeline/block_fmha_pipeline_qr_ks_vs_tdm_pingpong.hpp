@@ -455,21 +455,24 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
     static_assert(!kIsSoftmax || kBlockPerCu * Layout::kArenaBytes <= detail::kQrTdmCuLdsBytes,
                   "qr_tdm_pingpong: the resident blocks' arenas fit a CU's LDS");
     // The persistent option's grid, in workgroups, on a device of num_cus CUs: a workgroup a
-    // slot (kBlockPerCu a CU) in one round, the batches split evenly between the slots by default
-    // (FmhaFwdKernel::run_persistent_). Jagged batches past Policy::kRoundsMinKeys keys a
-    // batch take Policy::kRounds rounds unless uniform_lengths. A multiple of the heads.
-    CK_TILE_HOST static constexpr index_t PersistentGridSize(index_t num_cus,
-                                                             index_t num_batch,
-                                                             index_t num_head,
-                                                             index_t keys_per_batch,
-                                                             bool uniform_lengths)
+    // slot (kBlockPerCu a CU) in one round, the batches split between the slots by count (see
+    // FmhaFwdKernel::run_persistent_, which may split jagged ones by cost under
+    // PersistentBalance). A multiple of the heads.
+    CK_TILE_HOST static constexpr index_t
+    PersistentGridSize(index_t num_cus, index_t num_batch, index_t num_head)
     {
         static_assert(kPersistent,
                       "qr_tdm_pingpong: PersistentGridSize takes the persistent policy");
-        const index_t rounds =
-            keys_per_batch > Policy::kRoundsMinKeys && !uniform_lengths ? Policy::kRounds : 1;
-        const index_t slots = num_cus * kBlockPerCu * rounds;
+        const index_t slots = num_cus * kBlockPerCu;
         return num_head * min(num_batch, max(slots / num_head, index_t{1}));
+    }
+    // Whether the persistent option's runs may take batches of about equal cost
+    // (FmhaFwdKernel::run_persistent_): jagged batches, past Policy::kBalanceMinKeys keys a batch
+    // without the uniform_lengths hint.
+    CK_TILE_HOST static constexpr bool PersistentBalance(index_t keys_per_batch,
+                                                         bool uniform_lengths)
+    {
+        return keys_per_batch > Policy::kBalanceMinKeys && !uniform_lengths;
     }
     static_assert(!kPersistent || (kIsSoftmax && !FmhaMask::IsMasking && kDoubleV),
                   "qr_tdm_pingpong: the persistent option takes the unmasked double-V tile");

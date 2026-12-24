@@ -613,11 +613,11 @@ struct BlockFmhaPipelineQRKSVSTdmPingPongPolicyFor : BlockFmhaPipelineQRKSVSTdmP
 {
     static constexpr bool kPersistent     = Persistent_;
     static constexpr index_t kHeadCluster = HeadCluster_;
-    // the persistent option's rounds of workgroups a slot for jagged batches of more than
-    // kRoundsMinKeys keys a batch (BlockFmhaPipelineQRKSVSTdmPingPong::PersistentGridSize,
-    // which takes one round otherwise)
-    static constexpr index_t kRounds        = Persistent_ ? 3 : 1;
-    static constexpr index_t kRoundsMinKeys = 128;
+    // the persistent option's runs of jagged batches of more than kBalanceMinKeys keys a batch
+    // may take batches of about equal cost, a batch's keys plus kBalanceItemKeys
+    // (BlockFmhaPipelineQRKSVSTdmPingPong::PersistentBalance, FmhaFwdKernel::run_persistent_)
+    static constexpr index_t kBalanceMinKeys  = 128;
+    static constexpr index_t kBalanceItemKeys = 64;
 
     template <typename Problem>
     using LdsPaddingConfigQ = typename detail::QrTdmPingPongPadding<Problem>::Q;

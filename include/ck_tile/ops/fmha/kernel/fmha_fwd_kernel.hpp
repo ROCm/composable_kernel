@@ -818,6 +818,9 @@ struct FmhaFwdKernel
         // The persistent option's one-round grid (PersistentGridSize): the workgroups a
         // generation, the device's CUs (the host sets it, see run_persistent_); 0: none
         index_t persistent_generation = 0;
+        // The persistent option's runs may take batches of about equal cost (PersistentBalance,
+        // set by the host, see run_persistent_)
+        bool persistent_balance = false;
     };
 
     using Kargs = std::conditional_t<kIsGroupMode, FmhaFwdGroupModeKargs, FmhaFwdBatchModeKargs>;
@@ -2417,16 +2420,21 @@ struct FmhaFwdKernel
     }
 
     // A persistent pipeline's grid, the workgroups along x: the pipeline sizes it for the
-    // device's CUs (FmhaPipeline::PersistentGridSize) from the batches, the heads, the
-    // batches' average key count and the caller's uniform-length hint.
+    // device's CUs (FmhaPipeline::PersistentGridSize) from the batches and the heads.
     CK_TILE_HOST static auto PersistentGridSize(ck_tile::index_t batch_size_,
-                                                ck_tile::index_t nhead_,
-                                                ck_tile::index_t keys_per_batch_,
-                                                bool uniform_lengths_)
+                                                ck_tile::index_t nhead_)
     {
         static_assert(kIsPersistent, "PersistentGridSize: a persistent pipeline's grid");
-        return dim3(FmhaPipeline::PersistentGridSize(
-            NumCus(), batch_size_, nhead_, keys_per_batch_, uniform_lengths_));
+        return dim3(FmhaPipeline::PersistentGridSize(NumCus(), batch_size_, nhead_));
+    }
+    // Whether a persistent pipeline's runs may take batches of about equal cost
+    // (kargs.persistent_balance, FmhaPipeline::PersistentBalance) from the batches' average key
+    // count and the caller's uniform-length hint.
+    CK_TILE_HOST static constexpr bool PersistentBalance(ck_tile::index_t keys_per_batch_,
+                                                         bool uniform_lengths_)
+    {
+        static_assert(kIsPersistent, "PersistentBalance: a persistent pipeline's runs");
+        return FmhaPipeline::PersistentBalance(keys_per_batch_, uniform_lengths_);
     }
 
     CK_TILE_HOST static constexpr auto GridSize(ck_tile::index_t batch_size_,
@@ -2840,12 +2848,11 @@ struct FmhaFwdKernel
                           "the persistent pipeline: group mode, row-major V");
             alignas(256) __shared__ char smem[GetSmemSize()];
             // Workgroup w takes head w % num_head of a run of consecutive batches, the w /
-            // num_head-th (PersistentGridSize: a workgroup a slot or kRounds; the runs equal by
-            // default). The workgroups of a run's heads start together and walk its batches in
-            // step, so the K and V rows the workgroups read (a key's heads side by side) come from
-            // HBM once, where a workgroup taking a batch's heads one after another would read each
-            // row twice. The hardware hands the workgroups out as others finish, which balances
-            // jagged batches.
+            // num_head-th (PersistentGridSize: a workgroup a slot; the runs equal by default, of
+            // about equal cost for jagged batches below). The workgroups of a run's heads start
+            // together and walk its batches in step, so the K and V rows the workgroups read (a
+            // key's heads side by side) come from HBM once, where a workgroup taking a batch's
+            // heads one after another would read each row twice.
             const index_t num_head = kargs.num_head_q;
             const index_t num_runs = static_cast<index_t>(gridDim.x) / num_head;
             const index_t run      = static_cast<index_t>(blockIdx.x) / num_head;
@@ -2875,6 +2882,130 @@ struct FmhaFwdKernel
                     begin += gen_runs * gen_size[g];
                 run_begin = begin + (run - gen * gen_runs) * gen_size[gen];
                 run_end   = run_begin + gen_size[gen];
+            }
+            // Jagged batches (kargs.persistent_balance): when the split above leaves a run more
+            // than two mean batches past its share of the cost, a batch costing its keys plus
+            // Policy::kBalanceItemKeys, the runs take contiguous batches of about equal cost
+            // instead: batch i goes to the run whose share (the split's share of the batches)
+            // holds the middle of its cost. Every workgroup takes the same decision and the same
+            // run boundaries from seqstart_k: the split's boundaries (256 runs a round of loads)
+            // and the search's first probes load together, the search takes one more round up to
+            // 2048 batches.
+            if(kargs.persistent_balance)
+            {
+                constexpr index_t kWave        = get_warp_size();
+                constexpr index_t kRunsPerLane = 8;
+                constexpr long_index_t kItemKeys =
+                    FmhaPipeline::Policy::kBalanceItemKeys; // a batch's cost besides its keys
+                const index_t lane_id     = static_cast<index_t>(get_lane_id());
+                const index_t num_batch   = kargs.num_batch;
+                const int32_t* seqstart_k = kargs.seqstart_k_ptr;
+                const bool gen_split      = gen_wgs > 0 && gen_wgs % num_head == 0 &&
+                                       num_runs * num_head == 4 * gen_wgs && more_runs == 0 &&
+                                       per_run >= 4;
+                const index_t gen_runs = gen_split ? gen_wgs / num_head : 0;
+                const index_t shift    = per_run / 6 > 0 ? per_run / 6 : 1;
+                // the split's first batch of run r (as above): per_run a run, one more a run of
+                // the first more_runs, or shift more a run of the first quarter and shift fewer
+                // a run of the last
+                const index_t add_runs = gen_split ? gen_runs : more_runs;
+                const index_t add      = gen_split ? shift : 1;
+                const index_t sub_from = gen_split ? 3 * gen_runs : num_runs;
+                const index_t sub      = gen_split ? shift : 0;
+                const auto split_begin = [&](index_t r) {
+                    return r * per_run + add * min(r, add_runs) - sub * max(r - sub_from, 0);
+                };
+                const long_index_t key0 = seqstart_k[0];
+                const long_index_t keys = seqstart_k[num_batch] - key0;
+                const long_index_t cost = keys + kItemKeys * num_batch;
+                // the search's first probes, two a lane (the loads unconditional, of indices
+                // clamped to seqstart_k, so they go out together)
+                const index_t step1 = integer_divide_ceil(num_batch, 2 * kWave);
+                index_t p_i[2];
+                long_index_t p_a[2], p_b[2];
+                static_for<0, 2, 1>{}([&](auto j) {
+                    p_i[j]          = (lane_id + j * kWave) * step1;
+                    const index_t c = min(p_i[j], num_batch - 1);
+                    p_a[j]          = seqstart_k[c];
+                    p_b[j]          = seqstart_k[c + 1];
+                });
+                // the split's runs past their share by more than two mean batches: (keys of the
+                // run) - (mean keys) n (its batches) > 2 (mean cost), in float, the same in
+                // every workgroup
+                const float mean_keys = static_cast<float>(keys) / num_batch;
+                const float limit     = 2.f * static_cast<float>(cost) / num_batch;
+                bool uneven           = false;
+                for(index_t r0 = 0; r0 < num_runs; r0 += kWave * kRunsPerLane)
+                {
+                    index_t k_b[kRunsPerLane], k_e[kRunsPerLane], n_r[kRunsPerLane];
+                    static_for<0, kRunsPerLane, 1>{}([&](auto j) {
+                        const index_t r = min(r0 + j * kWave + lane_id, num_runs);
+                        const index_t b = split_begin(r);
+                        const index_t e = split_begin(min(r + 1, num_runs));
+                        k_b[j]          = seqstart_k[b];
+                        k_e[j]          = seqstart_k[e];
+                        n_r[j]          = e - b;
+                    });
+                    static_for<0, kRunsPerLane, 1>{}([&](auto j) {
+                        // (|, not ||: no branch for the loads to sink into)
+                        uneven = uneven |
+                                 (static_cast<float>(k_e[j] - k_b[j]) - mean_keys * n_r[j] > limit);
+                    });
+                }
+                if(__builtin_amdgcn_ballot_w32(uneven) != 0)
+                {
+                    // B (cost(i) + cost(i + 1)): twice batch i's middle cost, times the batches
+                    const auto mid2 = [&](index_t i, long_index_t a, long_index_t b) {
+                        return num_batch * (a + b - 2 * key0 + kItemKeys * (2 * i + 1));
+                    };
+                    // run r's first batch: the batches whose middle cost lies below r's share
+                    const long_index_t bound[2] = {2 * cost * split_begin(run),
+                                                   2 * cost * split_begin(run + 1)};
+                    // the first batch lies in [lo, hi]: probes below the bound are the first n,
+                    // so it is past probe n - 1 and at most probe n
+                    index_t lo[2], hi[2];
+                    static_for<0, 2, 1>{}([&](auto t) {
+                        const bool below0 =
+                            p_i[0] < num_batch && mid2(p_i[0], p_a[0], p_b[0]) < bound[t];
+                        const bool below1 =
+                            p_i[1] < num_batch && mid2(p_i[1], p_a[1], p_b[1]) < bound[t];
+                        const index_t n = __builtin_popcount(__builtin_amdgcn_ballot_w32(below0)) +
+                                          __builtin_popcount(__builtin_amdgcn_ballot_w32(below1));
+                        lo[t] = n == 0 ? 0 : (n - 1) * step1 + 1;
+                        hi[t] = n == 0 ? 0 : min(num_batch, n * step1);
+                    });
+                    while(lo[0] < hi[0] || lo[1] < hi[1])
+                    {
+                        // a probe a lane for each first batch, both loaded before either is taken
+                        index_t q_i[2], q_step[2];
+                        long_index_t q_a[2], q_b[2];
+                        static_for<0, 2, 1>{}([&](auto t) {
+                            q_step[t]       = max(integer_divide_ceil(hi[t] - lo[t], kWave), 1);
+                            q_i[t]          = lo[t] + lane_id * q_step[t];
+                            const index_t c = min(q_i[t], num_batch - 1);
+                            q_a[t]          = seqstart_k[c];
+                            q_b[t]          = seqstart_k[c + 1];
+                        });
+                        static_for<0, 2, 1>{}([&](auto t) {
+                            const bool below =
+                                q_i[t] < hi[t] && mid2(q_i[t], q_a[t], q_b[t]) < bound[t];
+                            const index_t n =
+                                __builtin_popcount(__builtin_amdgcn_ballot_w32(below));
+                            if(lo[t] < hi[t])
+                            {
+                                if(n == 0)
+                                    hi[t] = lo[t];
+                                else
+                                {
+                                    hi[t] = min(hi[t], lo[t] + n * q_step[t]);
+                                    lo[t] = lo[t] + (n - 1) * q_step[t] + 1;
+                                }
+                            }
+                        });
+                    }
+                    run_begin = __builtin_amdgcn_readfirstlane(lo[0]);
+                    run_end   = __builtin_amdgcn_readfirstlane(lo[1]);
+                }
             }
             // What an item's views take of the arguments, the workgroup's head folded into the
             // pointers.

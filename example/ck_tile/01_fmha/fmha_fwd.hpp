@@ -936,10 +936,9 @@ auto fmha_fwd_create_kargs_and_grids(fmha_fwd_args args)
         if constexpr(FmhaKernel::kIsPersistent)
         {
             // (group mode's seqlen_k is the batches' total)
-            dim3 grids = FmhaKernel::PersistentGridSize(args.batch,
-                                                        args.nhead_q,
-                                                        args.seqlen_k / ck_tile::max(args.batch, 1),
-                                                        args.uniform_seqlens);
+            kargs.persistent_balance = FmhaKernel::PersistentBalance(
+                args.seqlen_k / ck_tile::max(args.batch, 1), args.uniform_seqlens);
+            dim3 grids = FmhaKernel::PersistentGridSize(args.batch, args.nhead_q);
             // a one-round grid of four workgroups a CU: its quarters taken as the launch
             // generations, as measured on gfx1250 (see run_persistent_)
             if(FmhaKernel::FmhaPipeline::kBlockPerCu == 4 &&
