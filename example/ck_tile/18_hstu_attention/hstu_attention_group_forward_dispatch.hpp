@@ -25,6 +25,7 @@
 #include "hstu_attention_host_util.hpp"
 
 template <typename InOutDataType,
+          bool kIsCrossAttention,
           bool kUseCausal,
           bool kUseSoftmax,
           bool kStoreLSE,
@@ -46,8 +47,7 @@ struct group_forward_dispatch
                                                                              kUseCausal,
                                                                              kPipelineKind>());
 
-    template <bool kIsCrossAttention>
-    using HstuPipelineProblemTemp = ck_tile::HstuAttentionFwdPipelineProblem<
+    using HstuPipelineProblem = ck_tile::HstuAttentionFwdPipelineProblem<
         InOutDataType,
         typename HstuAttentionFwdTypeConfig<InOutDataType>::GemmAccDataType,
         typename HstuAttentionFwdTypeConfig<InOutDataType>::CompDataType,
@@ -82,69 +82,62 @@ struct group_forward_dispatch
         const bool pad_headdim_qk = !(param.hdim_qk % HstuAttentionTileSetting::kQKHeaddim == 0);
         const bool pad_headdim_v  = !(param.hdim_v % HstuAttentionTileSetting::kN1 == 0);
 
-        BOOL_SWITCH(param.is_cross_attention, kIsCrossAttention, [&] {
-            using HstuPipelineProblem = HstuPipelineProblemTemp<kIsCrossAttention>;
+        if constexpr(kPipelineKind == HstuFwdPipelineKind::DirectLdsTrLoad)
+        {
+            using HstuTraits = ck_tile::HstuAttentionFwdTraits<kPadSeqLenQ,
+                                                               kPadSeqLenK,
+                                                               false /*kPadHeadDimQK*/,
+                                                               false /*kPadHeadDimV*/,
+                                                               occupancy>;
 
-            if constexpr(kPipelineKind == HstuFwdPipelineKind::DirectLdsTrLoad)
+            using HstuEpilogue = ck_tile::NRepetitions2DEpilogue<ck_tile::Default2DEpilogueProblem<
+                typename HstuAttentionFwdTypeConfig<InOutDataType>::OaccDataType,
+                typename HstuAttentionFwdTypeConfig<InOutDataType>::ODataType,
+                kPadSeqLenQ,
+                false /*kPadHeadDimV*/>>;
+
+            // we only use async_load_tile() for K/V when its maximum vector_size is
+            //  dwordx4 (ToDO: use dwordx3 when hdim is 96)
+            constexpr ck_tile::index_t k_vector_bytes =
+                HstuPipelineProblem::GetKDramTileAccessMaxVectorSize(
+                    ck_tile::bool_constant<true>{}) *
+                sizeof(InOutDataType);
+            constexpr ck_tile::index_t v_vector_bytes =
+                HstuPipelineProblem::GetVDramTileAccessMaxVectorSize(
+                    ck_tile::bool_constant<true>{}) *
+                sizeof(InOutDataType);
+
+            static_assert(k_vector_bytes == 4 * sizeof(int), "Check failed!");
+            static_assert(v_vector_bytes == 4 * sizeof(int), "Check failed!");
+            static_assert(MaxK != 96, "Check failed!");
+
+            using HstuPipeline = std::conditional_t<
+                kUseSoftmax,
+                ck_tile::HstuAttentionWithSoftmaxFwdPipelineQRKSVSDirectLdsTrLoad<
+                    HstuPipelineProblem,
+                    HstuTraits>,
+                ck_tile::HstuAttentionNoSoftmaxFwdPipelineQRKSVSDirectLdsTrLoad<HstuPipelineProblem,
+                                                                                HstuTraits>>;
+
+            using HstuKernel = ck_tile::HstuAttentionFwdKernel<HstuPipeline, HstuEpilogue>;
+
+            RunWithKernel<HstuKernel>(param, stream);
+        }
+        else
+        {
+            if constexpr(kHdimNeverNeedsPad)
             {
-                using HstuTraits = ck_tile::HstuAttentionFwdTraits<kPadSeqLenQ,
-                                                                   kPadSeqLenK,
-                                                                   false /*kPadHeadDimQK*/,
-                                                                   false /*kPadHeadDimV*/,
-                                                                   occupancy>;
+                assert(!pad_headdim_qk && !pad_headdim_v);
 
-                using HstuEpilogue =
-                    ck_tile::NRepetitions2DEpilogue<ck_tile::Default2DEpilogueProblem<
-                        typename HstuAttentionFwdTypeConfig<InOutDataType>::OaccDataType,
-                        typename HstuAttentionFwdTypeConfig<InOutDataType>::ODataType,
-                        kPadSeqLenQ,
-                        false /*kPadHeadDimV*/>>;
-
-                // we only use async_load_tile() for K/V when its maximum vector_size is
-                //  dwordx4 (ToDO: use dwordx3 when hdim is 96)
-                constexpr ck_tile::index_t k_vector_bytes =
-                    HstuPipelineProblem::GetKDramTileAccessMaxVectorSize(
-                        ck_tile::bool_constant<true>{}) *
-                    sizeof(InOutDataType);
-                constexpr ck_tile::index_t v_vector_bytes =
-                    HstuPipelineProblem::GetVDramTileAccessMaxVectorSize(
-                        ck_tile::bool_constant<true>{}) *
-                    sizeof(InOutDataType);
-
-                static_assert(k_vector_bytes == 4 * sizeof(int), "Check failed!");
-                static_assert(v_vector_bytes == 4 * sizeof(int), "Check failed!");
-                static_assert(MaxK != 96, "Check failed!");
-
-                using HstuPipeline = std::conditional_t<
-                    kUseSoftmax,
-                    ck_tile::HstuAttentionWithSoftmaxFwdPipelineQRKSVSDirectLdsTrLoad<
-                        HstuPipelineProblem,
-                        HstuTraits>,
-                    ck_tile::HstuAttentionNoSoftmaxFwdPipelineQRKSVSDirectLdsTrLoad<
-                        HstuPipelineProblem,
-                        HstuTraits>>;
-
-                using HstuKernel = ck_tile::HstuAttentionFwdKernel<HstuPipeline, HstuEpilogue>;
-
-                RunWithKernel<HstuKernel>(param, stream);
+                RunWithTraits<HstuPipelineProblem, false, false>(param, stream);
             }
             else
             {
-                if constexpr(kHdimNeverNeedsPad)
-                {
-                    assert(!pad_headdim_qk && !pad_headdim_v);
-
-                    RunWithTraits<HstuPipelineProblem, false, false>(param, stream);
-                }
-                else
-                {
-                    BOOL_SWITCH_2(pad_headdim_qk, kPadHeadDimQK, pad_headdim_v, kPadHeadDimV, [&] {
-                        RunWithTraits<HstuPipelineProblem, kPadHeadDimQK, kPadHeadDimV>(param,
-                                                                                        stream);
-                    });
-                }
+                BOOL_SWITCH_2(pad_headdim_qk, kPadHeadDimQK, pad_headdim_v, kPadHeadDimV, [&] {
+                    RunWithTraits<HstuPipelineProblem, kPadHeadDimQK, kPadHeadDimV>(param, stream);
+                });
             }
-        });
+        }
     };
 
     // Instantiates the Default/TdmTrLoad/TrLoad kernel for the given padding flags and runs it
@@ -264,6 +257,7 @@ struct group_forward_dispatch
 };
 
 template <typename InOutDataType,
+          bool kIsCrossAttention,
           bool kUseCausal,
           bool kUseSoftmax,
           bool kHasBias,
@@ -283,6 +277,7 @@ void run_group_forward_dispatch(HstuAttentionGroupFwdParams& param, hipStream_t 
     BOOL_SWITCH(hdim_padded, kHdimPadded, [&] {
         if(!param.is_cross_attention && mtile_size == 128)
             group_forward_dispatch<InOutDataType,
+                                   kIsCrossAttention,
                                    kUseCausal,
                                    kUseSoftmax,
                                    kStoreLSE,
@@ -310,6 +305,7 @@ void run_group_forward_dispatch(HstuAttentionGroupFwdParams& param, hipStream_t 
             {
                 if(mtile_size == 128)
                     group_forward_splitkv_dispatch<InOutDataType,
+                                                   kIsCrossAttention,
                                                    kUseCausal,
                                                    kUseSoftmax,
                                                    kStoreLSE,
@@ -320,6 +316,7 @@ void run_group_forward_dispatch(HstuAttentionGroupFwdParams& param, hipStream_t 
                                                    128>::Run(param, stream);
                 else
                     group_forward_splitkv_dispatch<InOutDataType,
+                                                   kIsCrossAttention,
                                                    kUseCausal,
                                                    kUseSoftmax,
                                                    kStoreLSE,
@@ -333,6 +330,7 @@ void run_group_forward_dispatch(HstuAttentionGroupFwdParams& param, hipStream_t 
             {
                 if(mtile_size == 128)
                     group_forward_dispatch<InOutDataType,
+                                           kIsCrossAttention,
                                            kUseCausal,
                                            kUseSoftmax,
                                            kStoreLSE,
@@ -343,6 +341,7 @@ void run_group_forward_dispatch(HstuAttentionGroupFwdParams& param, hipStream_t 
                                            128>::Run(param, stream);
                 else
                     group_forward_dispatch<InOutDataType,
+                                           kIsCrossAttention,
                                            kUseCausal,
                                            kUseSoftmax,
                                            kStoreLSE,

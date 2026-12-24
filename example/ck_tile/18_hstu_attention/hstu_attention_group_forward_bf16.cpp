@@ -23,12 +23,15 @@ void hstu_attention_group_forward_bf16(HstuAttentionGroupFwdParams& param, hipSt
     BOOL_SWITCH_3(
         use_causal, kUseCausal, param.use_softmax, kUseSoftmax, has_dropout, kHasDropout, [&] {
             HDIM_SWITCH(param.hdim_qk, param.hdim_v, MaxK, [&] {
-                run_group_forward_dispatch<ck_tile::bf16_t,
-                                           kUseCausal,
-                                           kUseSoftmax,
-                                           kHasBias,
-                                           kHasDropout,
-                                           MaxK>(param, stream);
+                BOOL_SWITCH(param.is_cross_attention, kIsCrossAttention, [&] {
+                    run_group_forward_dispatch<ck_tile::bf16_t,
+                                               kIsCrossAttention,
+                                               kUseCausal,
+                                               kUseSoftmax,
+                                               kHasBias,
+                                               kHasDropout,
+                                               MaxK>(param, stream);
+                });
             });
         });
 };

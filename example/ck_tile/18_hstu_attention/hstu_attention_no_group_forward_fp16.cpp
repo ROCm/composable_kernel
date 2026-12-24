@@ -24,20 +24,24 @@ void hstu_attention_no_group_forward_fp16(HstuAttentionNoGroupFwdParams& param, 
     BOOL_SWITCH_3(
         use_causal, kUseCausal, param.use_softmax, kUseSoftmax, has_dropout, kHasDropout, [&] {
             HDIM_SWITCH(param.hdim_qk, param.hdim_v, MaxK, [&] {
-                if(param.is_jagged)
-                    run_jagged_forward_dispatch<ck_tile::fp16_t,
-                                                kUseCausal,
-                                                kUseSoftmax,
-                                                kHasBias,
-                                                kHasDropout,
-                                                MaxK>(param, stream);
-                else
-                    run_batched_forward_dispatch<ck_tile::fp16_t,
-                                                 kUseCausal,
-                                                 kUseSoftmax,
-                                                 kHasBias,
-                                                 kHasDropout,
-                                                 MaxK>(param, stream);
+                BOOL_SWITCH(param.is_cross_attention, kIsCrossAttention, [&] {
+                    if(param.is_jagged)
+                        run_jagged_forward_dispatch<ck_tile::fp16_t,
+                                                    kIsCrossAttention,
+                                                    kUseCausal,
+                                                    kUseSoftmax,
+                                                    kHasBias,
+                                                    kHasDropout,
+                                                    MaxK>(param, stream);
+                    else
+                        run_batched_forward_dispatch<ck_tile::fp16_t,
+                                                     kIsCrossAttention,
+                                                     kUseCausal,
+                                                     kUseSoftmax,
+                                                     kHasBias,
+                                                     kHasDropout,
+                                                     MaxK>(param, stream);
+                });
             });
         });
 };

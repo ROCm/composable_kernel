@@ -14,6 +14,25 @@ extern template void run_batched_forward_dispatch<
     ck_tile::bf16_t,
     true,
     true,
+    true,
+    false,
+    true,
+    64>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    true,
+    true,
+    false,
+    false,
+    true,
+    64>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    true,
+    false,
+    true,
     false,
     true,
     64>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
@@ -23,27 +42,13 @@ extern template void run_batched_forward_dispatch<
     true,
     false,
     false,
-    true,
-    64>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
-
-extern template void run_batched_forward_dispatch<
-    ck_tile::bf16_t,
-    false,
-    true,
     false,
     true,
     64>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
 
 extern template void run_batched_forward_dispatch<
     ck_tile::bf16_t,
-    false,
-    false,
-    false,
     true,
-    64>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
-
-extern template void run_batched_forward_dispatch<
-    ck_tile::bf16_t,
     true,
     true,
     false,
@@ -53,6 +58,7 @@ extern template void run_batched_forward_dispatch<
 extern template void run_batched_forward_dispatch<
     ck_tile::bf16_t,
     true,
+    true,
     false,
     false,
     false,
@@ -60,6 +66,79 @@ extern template void run_batched_forward_dispatch<
 
 extern template void run_batched_forward_dispatch<
     ck_tile::bf16_t,
+    true,
+    false,
+    true,
+    false,
+    false,
+    64>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    true,
+    false,
+    false,
+    false,
+    false,
+    64>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    true,
+    true,
+    false,
+    true,
+    64>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    true,
+    false,
+    false,
+    true,
+    64>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    false,
+    true,
+    false,
+    true,
+    64>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    false,
+    false,
+    false,
+    true,
+    64>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    true,
+    true,
+    false,
+    false,
+    64>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    true,
+    false,
+    false,
+    false,
+    64>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
     false,
     true,
     false,
@@ -72,11 +151,31 @@ extern template void run_batched_forward_dispatch<
     false,
     false,
     false,
+    false,
     64>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
 
 extern template void run_batched_forward_dispatch<
     ck_tile::bf16_t,
     true,
+    true,
+    true,
+    false,
+    true,
+    96>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    true,
+    true,
+    false,
+    false,
+    true,
+    96>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    true,
+    false,
     true,
     false,
     true,
@@ -87,27 +186,13 @@ extern template void run_batched_forward_dispatch<
     true,
     false,
     false,
-    true,
-    96>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
-
-extern template void run_batched_forward_dispatch<
-    ck_tile::bf16_t,
-    false,
-    true,
     false,
     true,
     96>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
 
 extern template void run_batched_forward_dispatch<
     ck_tile::bf16_t,
-    false,
-    false,
-    false,
     true,
-    96>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
-
-extern template void run_batched_forward_dispatch<
-    ck_tile::bf16_t,
     true,
     true,
     false,
@@ -117,7 +202,71 @@ extern template void run_batched_forward_dispatch<
 extern template void run_batched_forward_dispatch<
     ck_tile::bf16_t,
     true,
+    true,
     false,
+    false,
+    false,
+    96>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    true,
+    false,
+    true,
+    false,
+    false,
+    96>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    true,
+    false,
+    false,
+    false,
+    false,
+    96>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    true,
+    true,
+    false,
+    true,
+    96>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    true,
+    false,
+    false,
+    true,
+    96>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    false,
+    true,
+    false,
+    true,
+    96>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    false,
+    false,
+    false,
+    true,
+    96>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    true,
+    true,
     false,
     false,
     96>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
@@ -128,6 +277,16 @@ extern template void run_batched_forward_dispatch<
     true,
     false,
     false,
+    false,
+    96>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    false,
+    true,
+    false,
+    false,
     96>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
 
 extern template void run_batched_forward_dispatch<
@@ -136,12 +295,32 @@ extern template void run_batched_forward_dispatch<
     false,
     false,
     false,
+    false,
     96>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
 
 extern template void run_batched_forward_dispatch<
     ck_tile::bf16_t,
     true,
     true,
+    true,
+    false,
+    true,
+    128>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    true,
+    true,
+    false,
+    false,
+    true,
+    128>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    true,
+    false,
+    true,
     false,
     true,
     128>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
@@ -151,27 +330,13 @@ extern template void run_batched_forward_dispatch<
     true,
     false,
     false,
-    true,
-    128>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
-
-extern template void run_batched_forward_dispatch<
-    ck_tile::bf16_t,
-    false,
-    true,
     false,
     true,
     128>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
 
 extern template void run_batched_forward_dispatch<
     ck_tile::bf16_t,
-    false,
-    false,
-    false,
     true,
-    128>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
-
-extern template void run_batched_forward_dispatch<
-    ck_tile::bf16_t,
     true,
     true,
     false,
@@ -181,6 +346,7 @@ extern template void run_batched_forward_dispatch<
 extern template void run_batched_forward_dispatch<
     ck_tile::bf16_t,
     true,
+    true,
     false,
     false,
     false,
@@ -188,6 +354,79 @@ extern template void run_batched_forward_dispatch<
 
 extern template void run_batched_forward_dispatch<
     ck_tile::bf16_t,
+    true,
+    false,
+    true,
+    false,
+    false,
+    128>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    true,
+    false,
+    false,
+    false,
+    false,
+    128>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    true,
+    true,
+    false,
+    true,
+    128>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    true,
+    false,
+    false,
+    true,
+    128>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    false,
+    true,
+    false,
+    true,
+    128>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    false,
+    false,
+    false,
+    true,
+    128>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    true,
+    true,
+    false,
+    false,
+    128>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    true,
+    false,
+    false,
+    false,
+    128>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
     false,
     true,
     false,
@@ -200,11 +439,31 @@ extern template void run_batched_forward_dispatch<
     false,
     false,
     false,
+    false,
     128>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
 
 extern template void run_batched_forward_dispatch<
     ck_tile::bf16_t,
     true,
+    true,
+    true,
+    false,
+    true,
+    256>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    true,
+    true,
+    false,
+    false,
+    true,
+    256>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    true,
+    false,
     true,
     false,
     true,
@@ -215,27 +474,13 @@ extern template void run_batched_forward_dispatch<
     true,
     false,
     false,
-    true,
-    256>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
-
-extern template void run_batched_forward_dispatch<
-    ck_tile::bf16_t,
-    false,
-    true,
     false,
     true,
     256>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
 
 extern template void run_batched_forward_dispatch<
     ck_tile::bf16_t,
-    false,
-    false,
-    false,
     true,
-    256>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
-
-extern template void run_batched_forward_dispatch<
-    ck_tile::bf16_t,
     true,
     true,
     false,
@@ -245,7 +490,71 @@ extern template void run_batched_forward_dispatch<
 extern template void run_batched_forward_dispatch<
     ck_tile::bf16_t,
     true,
+    true,
     false,
+    false,
+    false,
+    256>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    true,
+    false,
+    true,
+    false,
+    false,
+    256>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    true,
+    false,
+    false,
+    false,
+    false,
+    256>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    true,
+    true,
+    false,
+    true,
+    256>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    true,
+    false,
+    false,
+    true,
+    256>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    false,
+    true,
+    false,
+    true,
+    256>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    false,
+    false,
+    false,
+    true,
+    256>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
+    true,
+    true,
     false,
     false,
     256>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
@@ -256,10 +565,21 @@ extern template void run_batched_forward_dispatch<
     true,
     false,
     false,
+    false,
     256>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
 
 extern template void run_batched_forward_dispatch<
     ck_tile::bf16_t,
+    false,
+    false,
+    true,
+    false,
+    false,
+    256>(HstuAttentionNoGroupFwdParams& param, hipStream_t stream);
+
+extern template void run_batched_forward_dispatch<
+    ck_tile::bf16_t,
+    false,
     false,
     false,
     false,
