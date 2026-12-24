@@ -5,7 +5,12 @@
 
 #include <type_traits>
 
-#include <ck_tile/core.hpp>
+#include <ck_tile/core/config.hpp>
+#include <ck_tile/core/numeric/bfloat16.hpp>
+#include <ck_tile/core/numeric/half.hpp>
+#include <ck_tile/core/numeric/integer.hpp>
+#include <ck_tile/core/utility/type_traits.hpp>
+#include <ck_tile/core/arch/arch.hpp>
 
 #include "hstu_attention_bwd_tile_setting_define.hpp"
 

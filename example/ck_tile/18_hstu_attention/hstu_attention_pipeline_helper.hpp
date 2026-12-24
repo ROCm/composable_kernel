@@ -3,7 +3,18 @@
 
 #pragma once
 
-#include <ck_tile/core.hpp>
+#include <ck_tile/core/config.hpp>
+#include <ck_tile/core/numeric/integer.hpp>
+#include <ck_tile/core/numeric/integral_constant.hpp>
+#include <ck_tile/core/container/container_helper.hpp>
+#include <ck_tile/core/container/statically_indexed_array.hpp>
+#include <ck_tile/core/container/tuple.hpp>
+#include <ck_tile/core/utility/functional.hpp>
+#include <ck_tile/core/utility/type_traits.hpp>
+#include <ck_tile/core/arch/arch.hpp>
+#include <ck_tile/core/arch/utility.hpp>
+#include <ck_tile/core/tensor/buffer_view.hpp>
+#include <ck_tile/core/tensor/tile_distribution.hpp>
 
 namespace ck_tile {
 

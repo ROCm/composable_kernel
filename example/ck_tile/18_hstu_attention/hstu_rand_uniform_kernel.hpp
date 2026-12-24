@@ -3,7 +3,17 @@
 
 #pragma once
 
-#include <ck_tile/core.hpp>
+#include <ck_tile/core/numeric/half.hpp>
+#include <ck_tile/core/numeric/integer.hpp>
+#include <ck_tile/core/numeric/integral_constant.hpp>
+#include <ck_tile/core/numeric/math.hpp>
+#include <ck_tile/core/container/sequence.hpp>
+#include <ck_tile/core/container/tuple.hpp>
+#include <ck_tile/core/arch/arch.hpp>
+#include <ck_tile/core/tensor/buffer_view.hpp>
+#include <ck_tile/core/tensor/tensor_view.hpp>
+#include <ck_tile/core/tensor/tile_window.hpp>
+#include <ck_tile/core/tensor/null_tile_window.hpp>
 #include <ck_tile/ops/gemm/pipeline/tile_gemm_shape.hpp>
 #include <ck_tile/ops/fmha/block/block_dropout.hpp>
 #include <ck_tile/ops/gemm/block/block_gemm_areg_bsmem_creg_v2_custom_policy.hpp>

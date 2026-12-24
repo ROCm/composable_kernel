@@ -3,7 +3,11 @@
 
 #pragma once
 
-#include <ck_tile/core.hpp>
+#include <ck_tile/core/numeric/integer.hpp>
+#include <ck_tile/core/numeric/integral_constant.hpp>
+#include <ck_tile/core/numeric/math.hpp>
+#include <ck_tile/core/container/sequence.hpp>
+#include <ck_tile/core/utility/type_traits.hpp>
 
 namespace ck_tile {
 

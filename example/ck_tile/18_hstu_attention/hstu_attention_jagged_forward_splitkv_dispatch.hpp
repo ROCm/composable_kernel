@@ -9,7 +9,6 @@
 #include <ck_tile/host/kernel_launch.hpp>
 #include <ck_tile/host/stream_config.hpp>
 #include <ck_tile/ops/epilogue.hpp>
-#include <ck_tile/host/hip_check_error.hpp>
 
 #include "hstu_attention_config.hpp"
 #include "hstu_attention_bool_switch.hpp"
@@ -17,20 +16,10 @@
 #include "hstu_attention_fwd_setting.hpp"
 #include "hstu_attention_fwd_splitkv_combine_setting.hpp"
 #include "hstu_attention_params.hpp"
-#include "hstu_attention_hdim_switch.hpp"
 #include "hstu_attention_max_splits_switch.hpp"
 #include "hstu_attention_fwd_pipeline_problem.hpp"
 #include "hstu_attention_fwd_pipeline_traits.hpp"
-#include "hstu_attention_with_softmax_fwd_pipeline.hpp"
-#include "hstu_attention_no_softmax_fwd_pipeline.hpp"
-#include "hstu_attention_with_softmax_fwd_trload_pipeline.hpp"
-#include "hstu_attention_no_softmax_fwd_trload_pipeline.hpp"
-#include "hstu_attention_with_softmax_fwd_direct_lds_trload_pipeline.hpp"
-#include "hstu_attention_no_softmax_fwd_direct_lds_trload_pipeline.hpp"
-#include "hstu_attention_with_softmax_fwd_tdm_trload_pipeline.hpp"
-#include "hstu_attention_no_softmax_fwd_tdm_trload_pipeline.hpp"
-#include "hstu_attention_no_softmax_fwd_splitkv_combine_pipeline.hpp"
-#include "hstu_attention_with_softmax_fwd_splitkv_combine_pipeline.hpp"
+#include "hstu_attention_fwd_pipelines.hpp"
 #include "hstu_attention_fwd_splitkv_kernel.hpp"
 #include "hstu_attention_fwd_splitkv_combine_kernel.hpp"
 #include "hstu_attention_splitkv_helper.hpp"

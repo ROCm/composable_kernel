@@ -3,7 +3,8 @@
 
 #pragma once
 
-#include <ck_tile/core.hpp>
+#include <ck_tile/core/numeric/integer.hpp>
+#include <ck_tile/core/container/sequence.hpp>
 
 #include "hstu_attention_config.hpp"
 #include "hstu_attention_fwd_tile_setting_define.hpp"

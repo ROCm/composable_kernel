@@ -8,6 +8,7 @@
 #include <ck_tile/core/numeric/integer.hpp>
 #include <ck_tile/core/numeric/integral_constant.hpp>
 #include <ck_tile/core/numeric/math.hpp>
+#include <ck_tile/core/container/tuple.hpp>
 
 namespace ck_tile {
 

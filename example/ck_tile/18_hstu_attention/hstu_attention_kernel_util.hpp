@@ -4,7 +4,19 @@
 
 #pragma once
 
-#include <ck_tile/core.hpp>
+#include <ck_tile/core/config.hpp>
+#include <ck_tile/core/numeric/integer.hpp>
+#include <ck_tile/core/numeric/integral_constant.hpp>
+#include <ck_tile/core/numeric/type_convert.hpp>
+#include <ck_tile/core/numeric/vector_type.hpp>
+#include <ck_tile/core/container/sequence.hpp>
+#include <ck_tile/core/container/tuple.hpp>
+#include <ck_tile/core/utility/functional.hpp>
+#include <ck_tile/core/arch/arch.hpp>
+#include <ck_tile/core/algorithm/coordinate_transform.hpp>
+#include <ck_tile/core/tensor/buffer_view.hpp>
+#include <ck_tile/core/tensor/tensor_view.hpp>
+#include <ck_tile/core/tensor/tile_elementwise.hpp>
 
 namespace ck_tile {
 

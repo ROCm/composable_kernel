@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include <ck_tile/core.hpp>
+#include "hstu_attention_pipeline_common_core_headers.hpp"
 
 #include "hstu_attention_fwd_splitkv_combine_pipeline_policy.hpp"
 

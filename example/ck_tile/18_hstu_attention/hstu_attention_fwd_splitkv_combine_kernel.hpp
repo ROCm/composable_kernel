@@ -3,16 +3,22 @@
 
 #pragma once
 
-#include <ck_tile/core.hpp>
+#include <ck_tile/core/config.hpp>
+#include <ck_tile/core/numeric/integer.hpp>
+#include <ck_tile/core/numeric/integral_constant.hpp>
+#include <ck_tile/core/numeric/math.hpp>
+#include <ck_tile/core/container/sequence.hpp>
+#include <ck_tile/core/container/tuple.hpp>
+#include <ck_tile/core/utility/type_traits.hpp>
+#include <ck_tile/core/arch/arch.hpp>
+#include <ck_tile/core/tensor/buffer_view.hpp>
+#include <ck_tile/core/tensor/tensor_descriptor.hpp>
+#include <ck_tile/core/tensor/tensor_view.hpp>
+#include <ck_tile/core/tensor/tile_window.hpp>
+#include <ck_tile/core/tensor/null_tile_window.hpp>
 #include <ck_tile/ops/common.hpp>
-#include <ck_tile/ops/fmha/block/block_dropout.hpp>
 
-#include <string>
 #include <type_traits>
-#include <utility>
-#include <variant>
-
-#include "hstu_block_masking.hpp"
 
 // S[seqlen_q, seqlen_k] = Q[seqlen_q, hdim_q] @ K[seqlen_k, hdim_q]
 // S'[seqlen_q, seqlen_k] = S[seqlen_q, seqlen_k] * Scale[1]

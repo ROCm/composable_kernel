@@ -3,7 +3,18 @@
 
 #pragma once
 
-#include <ck_tile/core.hpp>
+#include <ck_tile/core/config.hpp>
+#include <ck_tile/core/numeric/integer.hpp>
+#include <ck_tile/core/numeric/integral_constant.hpp>
+#include <ck_tile/core/numeric/math.hpp>
+#include <ck_tile/core/container/sequence.hpp>
+#include <ck_tile/core/container/tuple.hpp>
+#include <ck_tile/core/algorithm/coordinate_transform.hpp>
+#include <ck_tile/core/tensor/buffer_view.hpp>
+#include <ck_tile/core/tensor/tensor_descriptor.hpp>
+#include <ck_tile/core/tensor/tile_distribution_encoding.hpp>
+#include <ck_tile/core/tensor/tile_window.hpp>
+#include <ck_tile/core/tensor/load_tile_transpose.hpp>
 
 #include "hstu_attention_config.hpp"
 

@@ -3,7 +3,22 @@
 
 #pragma once
 
-#include <ck_tile/core.hpp>
+#include <ck_tile/core/config.hpp>
+#include <ck_tile/core/numeric/integer.hpp>
+#include <ck_tile/core/numeric/integral_constant.hpp>
+#include <ck_tile/core/container/multi_index.hpp>
+#include <ck_tile/core/container/sequence.hpp>
+#include <ck_tile/core/container/statically_indexed_array.hpp>
+#include <ck_tile/core/container/tuple.hpp>
+#include <ck_tile/core/utility/functional.hpp>
+#include <ck_tile/core/utility/type_traits.hpp>
+#include <ck_tile/core/arch/arch.hpp>
+#include <ck_tile/core/tensor/buffer_view.hpp>
+#include <ck_tile/core/tensor/tile_distribution_encoding.hpp>
+#include <ck_tile/core/tensor/tile_distribution.hpp>
+#include <ck_tile/core/tensor/static_distributed_tensor.hpp>
+#include <ck_tile/core/tensor/tile_window.hpp>
+#include <ck_tile/core/tensor/load_tile.hpp>
 #include <ck_tile/ops/gemm/block/block_gemm_areg_bsmem_creg_v2_default_policy.hpp>
 
 namespace ck_tile {

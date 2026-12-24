@@ -8,7 +8,8 @@
 #include <cmath>
 #include <vector>
 
-#include <ck_tile/core.hpp>
+#include <ck_tile/core/numeric/integer.hpp>
+#include <ck_tile/core/numeric/type_convert.hpp>
 #include <ck_tile/host/host_tensor.hpp>
 
 #include "hstu_attention_bool_switch.hpp"
