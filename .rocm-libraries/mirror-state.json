@@ -2,10 +2,10 @@
   "destination_branch": "develop",
   "destination_repository": "ROCm/composable_kernel",
   "expected_tree": "3a94ca98ff316402ce5c13d65bba48089e35f1ee",
-  "last_attempt_at": "2026-12-24T06:30:04.612050+00:00",
+  "last_attempt_at": "2026-12-25T06:30:51.825921+00:00",
   "last_error": null,
   "last_error_class": null,
-  "last_verified_at": "2026-12-24T06:30:04.612050+00:00",
+  "last_verified_at": "2026-12-25T06:30:51.825921+00:00",
   "mirror_head": "f8d3f0dae030d2eb8ca0b61df5ec4e1f46beed90",
   "observed_tree": "3a94ca98ff316402ce5c13d65bba48089e35f1ee",
   "pending_count": 0,
@@ -14,6 +14,6 @@
   "status": "healthy",
   "subtree": "projects/composablekernel",
   "verified_mirror_head": "f8d3f0dae030d2eb8ca0b61df5ec4e1f46beed90",
-  "verified_source_cursor": "4ebb41fb5fb2917744d45af516e8feaa475618a1",
+  "verified_source_cursor": "c4336f3921389d0b71247701e3e4c0ded122166b",
   "verified_tree": "3a94ca98ff316402ce5c13d65bba48089e35f1ee"
 }
