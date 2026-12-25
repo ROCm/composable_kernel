@@ -19,12 +19,15 @@ void hstu_attention_group_backward_fp16(HstuAttentionGroupBwdParams& param, hipS
                   kHasDropout,
                   [&] {
                       HDIM_SWITCH(param.hdim_qk, param.hdim_v, MaxK, [&] {
-                          run_group_backward_dispatch<ck_tile::fp16_t,
-                                                      kUseCausal,
-                                                      kUseSoftmax,
-                                                      kHasBias,
-                                                      kHasDropout,
-                                                      MaxK>(param, stream);
+                          BOOL_SWITCH(param.is_cross_attention, kIsCrossAttention, [&] {
+                              run_group_backward_dispatch<ck_tile::fp16_t,
+                                                          kIsCrossAttention,
+                                                          kUseCausal,
+                                                          kUseSoftmax,
+                                                          kHasBias,
+                                                          kHasDropout,
+                                                          MaxK>(param, stream);
+                          });
                       });
                   });
 }

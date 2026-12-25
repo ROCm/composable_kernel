@@ -20,20 +20,24 @@ void hstu_attention_no_group_backward_bf16(HstuAttentionNoGroupBwdParams& param,
                   kHasDropout,
                   [&] {
                       HDIM_SWITCH(param.hdim_qk, param.hdim_v, MaxK, [&] {
-                          if(param.is_jagged)
-                              run_jagged_backward_dispatch<ck_tile::bf16_t,
-                                                           kUseCausal,
-                                                           kUseSoftmax,
-                                                           kHasBias,
-                                                           kHasDropout,
-                                                           MaxK>(param, stream);
-                          else
-                              run_batched_backward_dispatch<ck_tile::bf16_t,
-                                                            kUseCausal,
-                                                            kUseSoftmax,
-                                                            kHasBias,
-                                                            kHasDropout,
-                                                            MaxK>(param, stream);
+                          BOOL_SWITCH(param.is_cross_attention, kIsCrossAttention, [&] {
+                              if(param.is_jagged)
+                                  run_jagged_backward_dispatch<ck_tile::bf16_t,
+                                                               kIsCrossAttention,
+                                                               kUseCausal,
+                                                               kUseSoftmax,
+                                                               kHasBias,
+                                                               kHasDropout,
+                                                               MaxK>(param, stream);
+                              else
+                                  run_batched_backward_dispatch<ck_tile::bf16_t,
+                                                                kIsCrossAttention,
+                                                                kUseCausal,
+                                                                kUseSoftmax,
+                                                                kHasBias,
+                                                                kHasDropout,
+                                                                MaxK>(param, stream);
+                          });
                       });
                   });
 }

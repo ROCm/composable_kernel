@@ -29,6 +29,7 @@ HSTU_BACKWARD_INSTANCE_TEMPLATE_INC = """
 HSTU_BACKWARD_INSTANCE_TEMPLATE = """
 {extern}template void run_{mode}_backward_dispatch<
     {dtype},
+    {is_cross_attention},
     {has_causal},
     {use_softmax},
     {has_bias},
@@ -37,13 +38,18 @@ HSTU_BACKWARD_INSTANCE_TEMPLATE = """
 """
 
 HSTU_BACKWARD_INSTANCE_FNAME = (
-    "hstu_attention_{mode}_backward_{dtype_str}_{has_or_no_causal_str}_{use_softmax_or_not_str}_"
-    "{has_or_no_bias_str}_{has_or_no_dropout_str}_{max_k_str}.cpp"
+    "hstu_attention_{mode}_backward_{dtype_str}_{self_or_cross_attention_str}_{has_or_no_causal_str}_"
+    "{use_softmax_or_not_str}_{has_or_no_bias_str}_{max_k_str}.cpp"
 )
 
 HSTU_BACKWARD_INSTANCE_REF_FNAME = "hstu_attention_{mode}_backward_{dtype}_instances_ref.hpp"
 
 BOOL_MAP = {True: "true", False: "false"}
+
+BOOL_MAP_CROSS_ATTENTION = {
+    True: "cross_attention",
+    False: "self_attention",
+}
 
 BOOL_MAP_CAUSAL = {
     True: "has_causal",
@@ -85,51 +91,55 @@ MODE_GROUP_OR_NOT_MAP = {
 
 
 def create_backward_instances(instance_dir: Path, headdims: List) -> None:
+    has_bias = False
     for mode in ["batched", "jagged", "group"]:
         for dtype in ["fp16", "bf16"]:
-            for has_causal in [True, False]:
-                for use_softmax in [True, False]:
-                    for has_bias in [False]:
-                        for has_dropout in [True, False]:
-                            for max_k in headdims:
-                                fname = HSTU_BACKWARD_INSTANCE_FNAME.format(
+            for is_cross_attention in [True, False]:
+                for has_causal in [True, False]:
+                    for use_softmax in [True, False]:
+                        for max_k in headdims:
+                            fname = HSTU_BACKWARD_INSTANCE_FNAME.format(
+                                mode=mode,
+                                dtype_str=dtype,
+                                self_or_cross_attention_str=BOOL_MAP_CROSS_ATTENTION[
+                                    is_cross_attention
+                                ],
+                                has_or_no_causal_str=BOOL_MAP_CAUSAL[has_causal],
+                                use_softmax_or_not_str=BOOL_MAP_SOFTMAX[
+                                    use_softmax
+                                ],
+                                has_or_no_bias_str=BOOL_MAP_BIAS[has_bias],
+                                max_k_str=INT_MAP_MAX_K[max_k],
+                            )
+                            backward_instance_inc = (
+                                HSTU_BACKWARD_INSTANCE_TEMPLATE_INC.format(
                                     mode=mode,
-                                    dtype_str=dtype,
-                                    has_or_no_causal_str=BOOL_MAP_CAUSAL[has_causal],
-                                    use_softmax_or_not_str=BOOL_MAP_SOFTMAX[
-                                        use_softmax
-                                    ],
-                                    has_or_no_bias_str=BOOL_MAP_BIAS[has_bias],
-                                    has_or_no_dropout_str=BOOL_MAP_DROPOUT[has_dropout],
-                                    max_k_str=INT_MAP_MAX_K[max_k],
+                                    dtype_file=TYPE_FNAME_MAP[dtype],
                                 )
-                                backward_instance_inc = (
-                                    HSTU_BACKWARD_INSTANCE_TEMPLATE_INC.format(
-                                        mode=mode,
-                                        dtype_file=TYPE_FNAME_MAP[dtype],
+                            )
+                            with open(instance_dir / fname, "a") as file:
+                                file.write(HSTU_COPYRIGHT_HEADER)
+                                file.write(backward_instance_inc)
+                                for has_dropout in [True, False]:
+                                    backward_instance = (
+                                        HSTU_BACKWARD_INSTANCE_TEMPLATE.format(
+                                            extern="",
+                                            mode=mode,
+                                            dtype=TYPE_CTYPE_MAP[dtype],
+                                            is_cross_attention=BOOL_MAP[is_cross_attention],
+                                            has_causal=BOOL_MAP[has_causal],
+                                            use_softmax=BOOL_MAP[use_softmax],
+                                            has_bias=BOOL_MAP[has_bias],
+                                            has_dropout=BOOL_MAP[has_dropout],
+                                            max_k=max_k,
+                                            group_or_not=MODE_GROUP_OR_NOT_MAP[mode],
+                                        )
                                     )
-                                )
-                                backward_instance = (
-                                    HSTU_BACKWARD_INSTANCE_TEMPLATE.format(
-                                        extern="",
-                                        mode=mode,
-                                        dtype=TYPE_CTYPE_MAP[dtype],
-                                        has_causal=BOOL_MAP[has_causal],
-                                        use_softmax=BOOL_MAP[use_softmax],
-                                        has_bias=BOOL_MAP[has_bias],
-                                        has_dropout=BOOL_MAP[has_dropout],
-                                        max_k=max_k,
-                                        group_or_not=MODE_GROUP_OR_NOT_MAP[mode],
-                                    )
-                                )
-                                (instance_dir / fname).write_text(
-                                    HSTU_COPYRIGHT_HEADER
-                                    + backward_instance_inc
-                                    + backward_instance
-                                )
+                                    file.write(backward_instance)
 
 
 def create_backward_instances_ref(instance_dir: Path, headdims: List) -> None:
+    has_bias = False
     for mode in ["batched", "jagged", "group"]:
         for dtype in ["fp16", "bf16"]:
             ref_fname = HSTU_BACKWARD_INSTANCE_REF_FNAME.format(
@@ -145,7 +155,7 @@ def create_backward_instances_ref(instance_dir: Path, headdims: List) -> None:
                 file.write(HSTU_COPYRIGHT_HEADER)
                 file.write(backward_instance_inc)
                 for max_k in headdims:
-                    for has_bias in [False]:
+                    for is_cross_attention in [True, False]:
                         for has_dropout in [True, False]:
                             for has_causal in [True, False]:
                                 for use_softmax in [True, False]:
@@ -154,6 +164,7 @@ def create_backward_instances_ref(instance_dir: Path, headdims: List) -> None:
                                             extern="extern ",
                                             mode=mode,
                                             dtype=TYPE_CTYPE_MAP[dtype],
+                                            is_cross_attention=BOOL_MAP[is_cross_attention],
                                             has_causal=BOOL_MAP[has_causal],
                                             use_softmax=BOOL_MAP[use_softmax],
                                             has_bias=BOOL_MAP[has_bias],

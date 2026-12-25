@@ -29,6 +29,7 @@
 // Backward never uses split-kv: training always provides sufficient CU coverage.
 
 template <typename InOutDataType,
+          bool kIsCrossAttention,
           bool kUseCausal,
           bool kUseSoftmax,
           bool kHasBias,
@@ -45,8 +46,7 @@ struct jagged_backward_dispatch
     using HstuAttentionTileSettingForKernel2 =
         decltype(GetHstuAttentionBwdKernel2TileSetting<MaxK, kUseSoftmax, kPipelineKind>());
 
-    template <bool kIsCrossAttention>
-    using HstuBwdBaseProblemTemp = ck_tile::HstuAttentionBwdPipelineBaseProblem<
+    using HstuBwdBaseProblem = ck_tile::HstuAttentionBwdPipelineBaseProblem<
         InOutDataType,
         typename HstuAttentionBwdTypeConfig<InOutDataType>::GemmAccDataType,
         typename HstuAttentionBwdTypeConfig<InOutDataType>::CompDataType,
@@ -58,15 +58,13 @@ struct jagged_backward_dispatch
         kUseSoftmax,
         kHasDropout>;
 
-    template <bool kIsCrossAttention>
-    using HstuBwdPipelineProblemForKernel1Temp = ck_tile::HstuAttentionBwdPipelineProblemForKernel1<
-        HstuBwdBaseProblemTemp<kIsCrossAttention>,
-        HstuAttentionTileSettingForKernel1>;
+    using HstuPipelineProblemForKernel1 =
+        ck_tile::HstuAttentionBwdPipelineProblemForKernel1<HstuBwdBaseProblem,
+                                                           HstuAttentionTileSettingForKernel1>;
 
-    template <bool kIsCrossAttention>
-    using HstuBwdPipelineProblemForKernel2Temp = ck_tile::HstuAttentionBwdPipelineProblemForKernel2<
-        HstuBwdBaseProblemTemp<kIsCrossAttention>,
-        HstuAttentionTileSettingForKernel2>;
+    using HstuPipelineProblemForKernel2 =
+        ck_tile::HstuAttentionBwdPipelineProblemForKernel2<HstuBwdBaseProblem,
+                                                           HstuAttentionTileSettingForKernel2>;
 
     static constexpr ck_tile::index_t occupancy_k1 = -1;
     static constexpr ck_tile::index_t occupancy_k2 = -1;
@@ -95,111 +93,103 @@ struct jagged_backward_dispatch
         const bool pad_headdim_v =
             !(param.hdim_v % HstuAttentionTileSettingForKernel1::kVHeaddim == 0);
 
-        BOOL_SWITCH(param.is_cross_attention, kIsCrossAttention, [&] {
-            using HstuPipelineProblemForKernel1 =
-                HstuBwdPipelineProblemForKernel1Temp<kIsCrossAttention>;
-            using HstuPipelineProblemForKernel2 =
-                HstuBwdPipelineProblemForKernel2Temp<kIsCrossAttention>;
+        if constexpr(kPipelineKind == HstuBwdPipelineKind::DirectLdsTrLoad)
+        {
+            using HstuTraits = ck_tile::HstuAttentionBwdTraits<kPadSeqLenQ,
+                                                               kPadSeqLenK,
+                                                               false /*kPadHeadDimQK*/,
+                                                               false /*kPadHeadDimV*/,
+                                                               occupancy_k1,
+                                                               occupancy_k2>;
 
-            if constexpr(kPipelineKind == HstuBwdPipelineKind::DirectLdsTrLoad)
+            using HstuEpilogueQGrad =
+                ck_tile::NRepetitions2DEpilogue<ck_tile::Default2DEpilogueProblem<
+                    typename HstuAttentionBwdTypeConfig<InOutDataType>::GemmAccDataType,
+                    InOutDataType,
+                    kPadSeqLenQ,
+                    false /*kPadHeadDimQK*/>>;
+
+            using HstuEpilogueKGrad =
+                ck_tile::NRepetitions2DEpilogue<ck_tile::Default2DEpilogueProblem<
+                    typename HstuAttentionBwdTypeConfig<InOutDataType>::GemmAccDataType,
+                    InOutDataType,
+                    kPadSeqLenK,
+                    false /*kPadHeadDimQK*/>>;
+
+            using HstuEpilogueVGrad =
+                ck_tile::NRepetitions2DEpilogue<ck_tile::Default2DEpilogueProblem<
+                    typename HstuAttentionBwdTypeConfig<InOutDataType>::GemmAccDataType,
+                    InOutDataType,
+                    kPadSeqLenK,
+                    false /*kPadHeadDimV*/>>;
+
+            // we only use async_load_tile() for K/V/Q/OGrad when its maximum vector_size is
+            //  dwordx4 (ToDO: use dwordx3 when hdim is 96)
+            constexpr ck_tile::index_t k_vector_bytes =
+                HstuPipelineProblemForKernel1::GetKDramTileAccessMaxVectorSize() *
+                sizeof(InOutDataType);
+            constexpr ck_tile::index_t v_vector_bytes =
+                HstuPipelineProblemForKernel1::GetVDramTileAccessMaxVectorSize() *
+                sizeof(InOutDataType);
+            constexpr ck_tile::index_t q_vector_bytes =
+                HstuPipelineProblemForKernel2::GetQDramTileAccessMaxVectorSize() *
+                sizeof(InOutDataType);
+            constexpr ck_tile::index_t do_vector_bytes =
+                HstuPipelineProblemForKernel2::GetOGradDramTileAccessMaxVectorSize() *
+                sizeof(InOutDataType);
+
+            static_assert(k_vector_bytes == 4 * sizeof(int), "Check failed!");
+            static_assert(v_vector_bytes == 4 * sizeof(int), "Check failed!");
+            static_assert(q_vector_bytes == 4 * sizeof(int), "Check failed!");
+            static_assert(do_vector_bytes == 4 * sizeof(int), "Check failed!");
+            static_assert(MaxK != 96, "Check failed!");
+
+            using HstuPipelineKernel1 = std::conditional_t<
+                kUseSoftmax,
+                ck_tile::HstuAttentionWithSoftmaxBwdDirectLdsTrLoadPipelineQRKSVS_dQ_D<
+                    HstuPipelineProblemForKernel1,
+                    HstuTraits>,
+                ck_tile::HstuAttentionNoSoftmaxBwdDirectLdsTrLoadPipelineQRKSVS_dQ<
+                    HstuPipelineProblemForKernel1,
+                    HstuTraits>>;
+
+            using HstuPipelineKernel2 = std::conditional_t<
+                kUseSoftmax,
+                ck_tile::HstuAttentionWithSoftmaxBwdDirectLdsTrLoadPipelineKRVRQS_dK_dV<
+                    HstuPipelineProblemForKernel2,
+                    HstuTraits>,
+                ck_tile::HstuAttentionNoSoftmaxBwdDirectLdsTrLoadPipelineKRVRQS_dK_dV<
+                    HstuPipelineProblemForKernel2,
+                    HstuTraits>>;
+
+            using HstuKernel1 =
+                ck_tile::HstuAttentionBwdKernel1<HstuPipelineKernel1, HstuEpilogueQGrad>;
+            using HstuKernel2 = ck_tile::
+                HstuAttentionBwdKernel2<HstuPipelineKernel2, HstuEpilogueKGrad, HstuEpilogueVGrad>;
+
+            RunWithKernels<HstuKernel1, HstuKernel2>(param, ws, stream);
+        }
+        else
+        {
+            if constexpr(kHdimNeverNeedsPad)
             {
-                using HstuTraits = ck_tile::HstuAttentionBwdTraits<kPadSeqLenQ,
-                                                                   kPadSeqLenK,
-                                                                   false /*kPadHeadDimQK*/,
-                                                                   false /*kPadHeadDimV*/,
-                                                                   occupancy_k1,
-                                                                   occupancy_k2>;
+                assert(!pad_headdim_qk && !pad_headdim_v);
 
-                using HstuEpilogueQGrad =
-                    ck_tile::NRepetitions2DEpilogue<ck_tile::Default2DEpilogueProblem<
-                        typename HstuAttentionBwdTypeConfig<InOutDataType>::GemmAccDataType,
-                        InOutDataType,
-                        kPadSeqLenQ,
-                        false /*kPadHeadDimQK*/>>;
-
-                using HstuEpilogueKGrad =
-                    ck_tile::NRepetitions2DEpilogue<ck_tile::Default2DEpilogueProblem<
-                        typename HstuAttentionBwdTypeConfig<InOutDataType>::GemmAccDataType,
-                        InOutDataType,
-                        kPadSeqLenK,
-                        false /*kPadHeadDimQK*/>>;
-
-                using HstuEpilogueVGrad =
-                    ck_tile::NRepetitions2DEpilogue<ck_tile::Default2DEpilogueProblem<
-                        typename HstuAttentionBwdTypeConfig<InOutDataType>::GemmAccDataType,
-                        InOutDataType,
-                        kPadSeqLenK,
-                        false /*kPadHeadDimV*/>>;
-
-                // we only use async_load_tile() for K/V/Q/OGrad when its maximum vector_size is
-                //  dwordx4 (ToDO: use dwordx3 when hdim is 96)
-                constexpr ck_tile::index_t k_vector_bytes =
-                    HstuPipelineProblemForKernel1::GetKDramTileAccessMaxVectorSize() *
-                    sizeof(InOutDataType);
-                constexpr ck_tile::index_t v_vector_bytes =
-                    HstuPipelineProblemForKernel1::GetVDramTileAccessMaxVectorSize() *
-                    sizeof(InOutDataType);
-                constexpr ck_tile::index_t q_vector_bytes =
-                    HstuPipelineProblemForKernel2::GetQDramTileAccessMaxVectorSize() *
-                    sizeof(InOutDataType);
-                constexpr ck_tile::index_t do_vector_bytes =
-                    HstuPipelineProblemForKernel2::GetOGradDramTileAccessMaxVectorSize() *
-                    sizeof(InOutDataType);
-
-                static_assert(k_vector_bytes == 4 * sizeof(int), "Check failed!");
-                static_assert(v_vector_bytes == 4 * sizeof(int), "Check failed!");
-                static_assert(q_vector_bytes == 4 * sizeof(int), "Check failed!");
-                static_assert(do_vector_bytes == 4 * sizeof(int), "Check failed!");
-                static_assert(MaxK != 96, "Check failed!");
-
-                using HstuPipelineKernel1 = std::conditional_t<
-                    kUseSoftmax,
-                    ck_tile::HstuAttentionWithSoftmaxBwdDirectLdsTrLoadPipelineQRKSVS_dQ_D<
-                        HstuPipelineProblemForKernel1,
-                        HstuTraits>,
-                    ck_tile::HstuAttentionNoSoftmaxBwdDirectLdsTrLoadPipelineQRKSVS_dQ<
-                        HstuPipelineProblemForKernel1,
-                        HstuTraits>>;
-
-                using HstuPipelineKernel2 = std::conditional_t<
-                    kUseSoftmax,
-                    ck_tile::HstuAttentionWithSoftmaxBwdDirectLdsTrLoadPipelineKRVRQS_dK_dV<
-                        HstuPipelineProblemForKernel2,
-                        HstuTraits>,
-                    ck_tile::HstuAttentionNoSoftmaxBwdDirectLdsTrLoadPipelineKRVRQS_dK_dV<
-                        HstuPipelineProblemForKernel2,
-                        HstuTraits>>;
-
-                using HstuKernel1 =
-                    ck_tile::HstuAttentionBwdKernel1<HstuPipelineKernel1, HstuEpilogueQGrad>;
-                using HstuKernel2 = ck_tile::HstuAttentionBwdKernel2<HstuPipelineKernel2,
-                                                                     HstuEpilogueKGrad,
-                                                                     HstuEpilogueVGrad>;
-
-                RunWithKernels<HstuKernel1, HstuKernel2>(param, ws, stream);
+                RunWithTraits<HstuPipelineProblemForKernel1,
+                              HstuPipelineProblemForKernel2,
+                              false,
+                              false>(param, ws, stream);
             }
             else
             {
-                if constexpr(kHdimNeverNeedsPad)
-                {
-                    assert(!pad_headdim_qk && !pad_headdim_v);
-
+                BOOL_SWITCH_2(pad_headdim_qk, kPadHeadDimQK, pad_headdim_v, kPadHeadDimV, [&] {
                     RunWithTraits<HstuPipelineProblemForKernel1,
                                   HstuPipelineProblemForKernel2,
-                                  false,
-                                  false>(param, ws, stream);
-                }
-                else
-                {
-                    BOOL_SWITCH_2(pad_headdim_qk, kPadHeadDimQK, pad_headdim_v, kPadHeadDimV, [&] {
-                        RunWithTraits<HstuPipelineProblemForKernel1,
-                                      HstuPipelineProblemForKernel2,
-                                      kPadHeadDimQK,
-                                      kPadHeadDimV>(param, ws, stream);
-                    });
-                }
+                                  kPadHeadDimQK,
+                                  kPadHeadDimV>(param, ws, stream);
+                });
             }
-        });
+        }
     }
 
     // Instantiates the Default/TdmTrLoad/TrLoad kernels for the given padding flags and runs them
@@ -480,6 +470,7 @@ struct jagged_backward_dispatch
 };
 
 template <typename InOutDataType,
+          bool kIsCrossAttention,
           bool kUseCausal,
           bool kUseSoftmax,
           bool kHasBias,
@@ -491,6 +482,7 @@ void run_jagged_backward_dispatch(HstuAttentionNoGroupBwdParams& param, hipStrea
 
     BOOL_SWITCH(hdim_padded, kHdimPadded, [&] {
         jagged_backward_dispatch<InOutDataType,
+                                 kIsCrossAttention,
                                  kUseCausal,
                                  kUseSoftmax,
                                  kHasBias,
