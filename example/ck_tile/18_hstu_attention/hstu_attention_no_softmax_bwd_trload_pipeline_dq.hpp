@@ -296,6 +296,12 @@ struct HstuAttentionNoSoftmaxBwdTrLoadPipelineQRKSVS_dQ
 
         auto seqlen_k_curr = seqlen_k_start;
 
+        // X(P, Y) = X(P, 0) + X(0, Y) for the P/dP tile: the P-dependent origin X(P, 0) is
+        // computed inside main_loop_func, right where it is used (rather than hoisted out of the
+        // loop) to shorten its live range and save VGPRs; the Y-dependent part is a compile-time
+        // offset of idx0 (row) / idx1 (col) only
+        constexpr auto pcomp_dstr = PcompBlockTileType::get_tile_distribution();
+
         do
         {
             // Ensure the trloading of k in previous itertation completely done by all warps
@@ -424,15 +430,16 @@ struct HstuAttentionNoSoftmaxBwdTrLoadPipelineQRKSVS_dQ
 
             if(need_mask)
             {
+                const auto pcomp_x_origin = pcomp_dstr.calculate_index(partition_index);
+                const index_t row_origin  = q_origin.at(number<0>{}) + pcomp_x_origin[number<0>{}];
+                const index_t col_origin  = seqlen_k_curr + pcomp_x_origin[number<1>{}];
                 sweep_tile_span(ds_spans[number<0>{}], [&](auto idx0) {
+                    const index_t row = row_origin + get_x_index_offset_from_distributed_index(
+                                                         pcomp_dstr, number<0>{}, idx0);
                     sweep_tile_span(ds_spans[number<1>{}], [&](auto idx1) {
-                        constexpr auto ij   = make_tuple(idx0, idx1);
-                        const auto tile_idx = get_x_indices_from_distributed_indices(
-                            dpcomp_tile.get_tile_distribution(),
-                            make_tuple(idx0, idx1),
-                            partition_index);
-                        const auto row = q_origin.at(number<0>{}) + tile_idx.at(number<0>{});
-                        const auto col = seqlen_k_curr + tile_idx.at(number<1>{});
+                        constexpr auto ij = make_tuple(idx0, idx1);
+                        const index_t col = col_origin + get_x_index_offset_from_distributed_index(
+                                                             pcomp_dstr, number<1>{}, idx1);
                         if(!mask.IsTokenPairInsideMask(row, col))
                             dpcomp_tile(ij) = type_convert<CompDataType>(0.0f);
                     });
