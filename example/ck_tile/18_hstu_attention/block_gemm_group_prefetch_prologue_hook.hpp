@@ -364,8 +364,7 @@ struct BlockGemmARegBSmemTrLoadCRegGroupPrefetchSliceGemmKFullGemmNWithPrologueH
                                    const PrologueHook& prologue_hook = {}) const
     {
         auto lds_tiles = lds_prefetch(b_block_window_tmp);
-        __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
-                                       LLVMSchedGroupMask::TRANS);
+        __builtin_amdgcn_sched_barrier(0);
         prologue_hook();
         __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
                                        LLVMSchedGroupMask::TRANS);
@@ -662,8 +661,7 @@ struct BlockGemmARegBSmemCRegGroupPrefetchFullGemmKSliceGemmNWithPrologueHook
                                    const PrologueHook& prologue_hook = {}) const
     {
         auto lds_tiles = lds_prefetch(b_block_window_tmp);
-        __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
-                                       LLVMSchedGroupMask::TRANS);
+        __builtin_amdgcn_sched_barrier(0);
         prologue_hook();
         __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
                                        LLVMSchedGroupMask::TRANS);
@@ -928,8 +926,7 @@ struct BlockGemmASmemBRegCRegGroupPrefetchFullGemmKSliceGemmMWithPrologueHook
                                    const PrologueHook& prologue_hook = {}) const
     {
         auto lds_tiles = lds_prefetch(a_block_window_tmp);
-        __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
-                                       LLVMSchedGroupMask::TRANS);
+        __builtin_amdgcn_sched_barrier(0);
         prologue_hook();
         __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
                                        LLVMSchedGroupMask::TRANS);
