@@ -135,10 +135,6 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ
         constexpr index_t n0_loops = Policy::template GetNumN0Loops<Problem>();
         constexpr index_t k1_loops = Policy::template GetNumK1Loops<Problem>();
 
-        constexpr auto NumVLdsBuffers = Policy::template GetNumKVLdsBuffers<Problem>();
-
-        static_assert(NumVLdsBuffers <= n0_loops, "Check failed!");
-
         // ---- Tile type declarations ----
         using SaccBlockTileType      = decltype(gemm_0.template MakeCBlockTile<kM0, kN0Sub>());
         using PGradaccBlockTileType  = decltype(gemm_2.template MakeCBlockTile<kM0, kN0Sub>());
@@ -234,8 +230,7 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ
             v_lds_ptr + v_smem_size / sizeof(QKVDataType));
 
         static_assert(
-            Policy::template MakeVLdsBlockDescriptor<Problem>().get_lengths()[number<0>{}] ==
-                NumVLdsBuffers * kN0Sub,
+            Policy::template MakeVLdsBlockDescriptor<Problem>().get_lengths()[number<0>{}] == kN0,
             "Check failed!");
         static_assert(
             Policy::template MakeVLdsBlockDescriptor<Problem>().get_lengths()[number<1>{}] ==
@@ -245,9 +240,9 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ
         using v_lds_window_type = decltype(get_slice_tile(
             v_lds_monolithic_window_0, sequence<0, 0>{}, sequence<kN0Sub, kVHeaddim>{}));
 
-        statically_indexed_array<statically_indexed_array<v_lds_window_type, NumVLdsBuffers>, 2>
+        statically_indexed_array<statically_indexed_array<v_lds_window_type, n0_loops>, 2>
             v_lds_windows;
-        static_for<0, NumVLdsBuffers, 1>{}([&](auto i_sub) {
+        static_for<0, n0_loops, 1>{}([&](auto i_sub) {
             v_lds_windows[number<0>{}][i_sub] =
                 get_slice_tile(v_lds_monolithic_window_0,
                                sequence<i_sub * kN0Sub, 0>{},
@@ -313,11 +308,18 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ
         tdm_config_v.pad_config.pad_amount   = pad_cfg_v[number<1>{}];
         tdm_config_v.pad_config.pad_interval = pad_cfg_v[number<2>{}];
 
-        load_tile_tdm(tdm_config_k, k_lds_windows[number<0>{}][number<0>{}], k_dram_window);
-        move_tile_window(k_dram_window, {kN0Sub, 0});
+        // Issue the Tdm loads of all K/V sub-tiles of one kN0 tile into LDS buffer i_buf
+        const auto issue_kv_tile_loads = [&](auto i_buf) {
+            static_for<0, n0_loops, 1>{}([&](auto i_sub) {
+                load_tile_tdm(tdm_config_k, k_lds_windows[i_buf][i_sub], k_dram_window);
+                move_tile_window(k_dram_window, {kN0Sub, 0});
 
-        load_tile_tdm(tdm_config_v, v_lds_windows[number<0>{}][number<0>{}], v_dram_window);
-        move_tile_window(v_dram_window, {kN0Sub, 0});
+                load_tile_tdm(tdm_config_v, v_lds_windows[i_buf][i_sub], v_dram_window);
+                move_tile_window(v_dram_window, {kN0Sub, 0});
+            });
+        };
+
+        issue_kv_tile_loads(number<0>{});
 
         // SiLU derivative, written in terms of h = x / 2 (x = scaled S) and t = tanh(h):
         //   dsilu(x) = sig + sig * (1 - sig) * x = 0.5 * (1 + w),  w = t + h * (1 - t * t)
@@ -346,72 +348,43 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ
         constexpr auto pcomp_dstr = PcompBlockTileType::get_tile_distribution();
 
         auto main_loop_func = [&](auto i_buf, auto is_last_tile) {
+            constexpr auto next_buf = number<1 - i_buf>{};
+
+            // One Tdm wait + barrier per kN0 tile (not per kN0Sub sub-tile). The K/V of the
+            // current tile were all issued one full iteration earlier. The barrier also makes
+            // it safe to overwrite next_buf below: it was last read (Gemm0/Gemm2/Gemm4) in the
+            // previous iteration, which every wave has finished before passing the barrier.
+            s_wait_tensorcnt_barrier<0>();
+
+            __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
+                                           LLVMSchedGroupMask::TRANS);
+
             // === STAGE 1: Gemm0 (S = Q@K) ===
             // === STAGE 2: Gemm2 (dP = dO@V) ===
             static_for<0, n0_loops, 1>{}([&](auto i_n0) {
-                constexpr auto i_lds_buf_0 = number<i_n0 % NumVLdsBuffers>{};
-                constexpr auto i_lds_buf_1 = number<(i_n0 + 1) % NumVLdsBuffers>{};
-
-                s_wait_tensorcnt_barrier<0>();
-
-                __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
-                                               LLVMSchedGroupMask::TRANS);
-
                 // Gemm0: sacc_tile = Q @ K_sub
                 // Gemm2: dpacc_tile = dO @ V_sub
-                // The K and V Tdm prefetches of the next sub-tile are both issued in the Gemm0
-                // prologue hook (as Kernel 2 does with Q/dO), so V gets a full sub-tile of lead
-                // time before the s_wait_tensorcnt at the top of the next sub-tile. Writing the
-                // V buffer this early is safe: it was last read by the Gemm2 of the previous
-                // sub-tile (or of the previous main_loop_func call), which every wave has
-                // completed before passing the barrier above.
+                // The Tdm prefetch of all K/V sub-tiles of the next kN0 tile is issued in the
+                // prologue hook of the first Gemm0, giving it a full iteration of lead time.
+                const auto gemm_0_hook = [&]() {
+                    if constexpr(i_n0 == 0 && !is_last_tile)
+                        issue_kv_tile_loads(next_buf);
+                };
+
+                gemm_0(sacc_tile, q_tile, k_lds_windows[i_buf][i_n0], gemm_0_hook);
+
+                auto s_tmp = cast_tile<CompDataType>(sacc_tile);
+                set_slice_tile(pcomp_tile,
+                               s_tmp,
+                               sequence<0, i_n0 * kN0Sub>{},
+                               sequence<kM0, (i_n0 + 1) * kN0Sub>{});
+
                 if constexpr(i_n0 < n0_loops - 1)
                 {
-                    const auto gemm_0_hook = [&]() {
-                        load_tile_tdm(
-                            tdm_config_k, k_lds_windows[i_buf][number<i_n0 + 1>{}], k_dram_window);
-                        move_tile_window(k_dram_window, {kN0Sub, 0});
-
-                        load_tile_tdm(
-                            tdm_config_v, v_lds_windows[i_buf][i_lds_buf_1], v_dram_window);
-                        move_tile_window(v_dram_window, {kN0Sub, 0});
-                    };
-
-                    gemm_0(sacc_tile, q_tile, k_lds_windows[i_buf][i_n0], gemm_0_hook);
-
-                    auto s_tmp = cast_tile<CompDataType>(sacc_tile);
-                    set_slice_tile(pcomp_tile,
-                                   s_tmp,
-                                   sequence<0, i_n0 * kN0Sub>{},
-                                   sequence<kM0, (i_n0 + 1) * kN0Sub>{});
-
-                    gemm_2(dpacc_tile, do_tile, v_lds_windows[i_buf][i_lds_buf_0]);
+                    gemm_2(dpacc_tile, do_tile, v_lds_windows[i_buf][i_n0]);
                 }
                 else
                 {
-                    constexpr auto next_buf = number<1 - i_buf>{};
-
-                    const auto gemm_0_hook = [&]() {
-                        if constexpr(!is_last_tile)
-                        {
-                            load_tile_tdm(
-                                tdm_config_k, k_lds_windows[next_buf][number<0>{}], k_dram_window);
-                            move_tile_window(k_dram_window, {kN0Sub, 0});
-
-                            load_tile_tdm(
-                                tdm_config_v, v_lds_windows[next_buf][number<0>{}], v_dram_window);
-                            move_tile_window(v_dram_window, {kN0Sub, 0});
-                        }
-                    };
-
-                    gemm_0(sacc_tile, q_tile, k_lds_windows[i_buf][i_n0], gemm_0_hook);
-
-                    auto s_tmp = cast_tile<CompDataType>(sacc_tile);
-                    set_slice_tile(pcomp_tile,
-                                   s_tmp,
-                                   sequence<0, i_n0 * kN0Sub>{},
-                                   sequence<kM0, (i_n0 + 1) * kN0Sub>{});
-
                     const auto gemm_2_hook = [&]() {
                         // dsilu(S) only depends on S, not on dP, so it is computed here, in the
                         // prologue hook of the last Gemm2, rather than after Gemm2. The sched
@@ -441,7 +414,7 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ
                         }
                     };
 
-                    gemm_2(dpacc_tile, do_tile, v_lds_windows[i_buf][i_lds_buf_0], gemm_2_hook);
+                    gemm_2(dpacc_tile, do_tile, v_lds_windows[i_buf][i_n0], gemm_2_hook);
                 }
 
                 auto dp_tmp = cast_tile<CompDataType>(dpacc_tile);

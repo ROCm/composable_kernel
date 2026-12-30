@@ -747,7 +747,7 @@ struct HstuAttentionBwdKernel1PipelinePolicy
     template <typename Problem>
     CK_TILE_HOST_DEVICE static constexpr auto MakeVLdsBlockDescriptor()
     {
-        constexpr index_t NumBuffers = GetNumKVLdsBuffers<Problem>();
+        constexpr index_t NumBuffers = GetNumN0Loops<Problem>();
         constexpr index_t kNPerBlock = Problem::HstuAttentionTileSetting::kN0Sub;
         constexpr index_t kKPerBlock = Problem::HstuAttentionTileSetting::kVHeaddim;
 

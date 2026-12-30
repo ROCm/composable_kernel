@@ -140,10 +140,6 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ_D
         constexpr index_t n0_loops = Policy::template GetNumN0Loops<Problem>();
         constexpr index_t k1_loops = Policy::template GetNumK1Loops<Problem>();
 
-        constexpr auto NumVLdsBuffers = Policy::template GetNumKVLdsBuffers<Problem>();
-
-        static_assert(NumVLdsBuffers <= n0_loops, "Check failed!");
-
         // ---- Tile type declarations ----
         using SaccBlockTileType      = decltype(gemm_0.template MakeCBlockTile<kM0, kN0Sub>());
         using PGradaccBlockTileType  = decltype(gemm_2.template MakeCBlockTile<kM0, kN0Sub>());
@@ -246,8 +242,7 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ_D
             v_lds_ptr + v_smem_size / sizeof(QKVDataType));
 
         static_assert(
-            Policy::template MakeVLdsBlockDescriptor<Problem>().get_lengths()[number<0>{}] ==
-                NumVLdsBuffers * kN0Sub,
+            Policy::template MakeVLdsBlockDescriptor<Problem>().get_lengths()[number<0>{}] == kN0,
             "Check failed!");
         static_assert(
             Policy::template MakeVLdsBlockDescriptor<Problem>().get_lengths()[number<1>{}] ==
@@ -257,9 +252,9 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ_D
         using v_lds_window_type = decltype(get_slice_tile(
             v_lds_monolithic_window_0, sequence<0, 0>{}, sequence<kN0Sub, kVHeaddim>{}));
 
-        statically_indexed_array<statically_indexed_array<v_lds_window_type, NumVLdsBuffers>, 2>
+        statically_indexed_array<statically_indexed_array<v_lds_window_type, n0_loops>, 2>
             v_lds_windows;
-        static_for<0, NumVLdsBuffers, 1>{}([&](auto i_sub) {
+        static_for<0, n0_loops, 1>{}([&](auto i_sub) {
             v_lds_windows[number<0>{}][i_sub] =
                 get_slice_tile(v_lds_monolithic_window_0,
                                sequence<i_sub * kN0Sub, 0>{},
@@ -408,9 +403,6 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ_D
             // === STAGE 1: Gemm0 (S = Q@K) ===
             // === STAGE 2: Gemm2 (dP = dO@V) ===
             static_for<0, n0_loops, 1>{}([&](auto i_n0) {
-                constexpr auto i_lds_buf_0 = number<i_n0 % NumVLdsBuffers>{};
-                constexpr auto i_lds_buf_1 = number<(i_n0 + 1) % NumVLdsBuffers>{};
-
                 s_wait_tensorcnt_barrier<0>();
 
                 __builtin_amdgcn_sched_barrier(LLVMSchedGroupMask::VALU | LLVMSchedGroupMask::SALU |
@@ -432,7 +424,7 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ_D
                         move_tile_window(k_dram_window, {kN0Sub, 0});
 
                         load_tile_tdm(
-                            tdm_config_v, v_lds_windows[i_buf][i_lds_buf_1], v_dram_window);
+                            tdm_config_v, v_lds_windows[i_buf][number<i_n0 + 1>{}], v_dram_window);
                         move_tile_window(v_dram_window, {kN0Sub, 0});
                     };
                     gemm_0(sacc_tile, q_tile, k_lds_windows[i_buf][i_n0], gemm_0_hook);
@@ -443,7 +435,7 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ_D
                                    sequence<0, i_n0 * kN0Sub>{},
                                    sequence<kM0, (i_n0 + 1) * kN0Sub>{});
 
-                    gemm_2(dpacc_tile, do_tile, v_lds_windows[i_buf][i_lds_buf_0]);
+                    gemm_2(dpacc_tile, do_tile, v_lds_windows[i_buf][i_n0]);
                 }
                 else
                 {
@@ -487,7 +479,7 @@ struct HstuAttentionWithSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ_D
                                                    pcomp_tile);
                         }
                     };
-                    gemm_2(dpacc_tile, do_tile, v_lds_windows[i_buf][i_lds_buf_0], gemm_2_hook);
+                    gemm_2(dpacc_tile, do_tile, v_lds_windows[i_buf][i_n0], gemm_2_hook);
                 }
 
                 auto dp_tmp = cast_tile<CompDataType>(dpacc_tile);
