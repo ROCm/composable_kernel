@@ -3298,7 +3298,6 @@ struct BlockFmhaPipelineQRKSVSTdmGdpa
                         }
                         end_tile(i_q);
                         StoreOverQ(o_acc, x_region(i_q), arena, team);
-                        store_o(o_acc, i_q + first_q_tile, static_cast<void*>(x_region(i_q)), true);
                         if(next)
                         {
                             s_wait_tensorcnt<0>(); // this wave's next Q rows
@@ -3313,6 +3312,9 @@ struct BlockFmhaPipelineQRKSVSTdmGdpa
                                        o_factor,
                                        tile_norm());
                         }
+                        // (the staged O leaves behind the next tile's start, which reads its own
+                        // Q region: the flush ahead of the copy then has little left to wait for)
+                        store_o(o_acc, i_q + first_q_tile, static_cast<void*>(x_region(i_q)), true);
                     }
                     s_wait_tensorcnt<0>();
                     s_wait_asynccnt<0>();
