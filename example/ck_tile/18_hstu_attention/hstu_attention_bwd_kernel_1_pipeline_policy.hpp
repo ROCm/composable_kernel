@@ -214,12 +214,15 @@ struct HstuAttentionBwdKernel1PipelinePolicy
         }
     }
 #else
-    // K : [kN0Sub, kQKHeaddim], B operand loaded from DRAM into LDS through TDM
-    template <typename Problem>
+    // K : [kN0Sub, kQKHeaddim] (or [kN0, kQKHeaddim] when kWholeN0Tile is true), B operand loaded
+    // from DRAM into LDS through TDM. With kWholeN0Tile, one Tdm load covers the whole kN0 tile
+    // (each warp loads kN0 / NumWarps rows) instead of one Tdm load per kN0Sub sub-tile.
+    template <typename Problem, bool kWholeN0Tile = false>
     CK_TILE_DEVICE static constexpr auto MakeKDramTileDistribution()
     {
         constexpr index_t kBlockSize = Problem::kBlockSize;
-        constexpr index_t kNPerBlock = Problem::HstuAttentionTileSetting::kN0Sub;
+        constexpr index_t kNPerBlock = kWholeN0Tile ? Problem::HstuAttentionTileSetting::kN0
+                                                    : Problem::HstuAttentionTileSetting::kN0Sub;
         constexpr index_t kKPerBlock = Problem::HstuAttentionTileSetting::kQKHeaddim;
 
         constexpr index_t NumWarps = kBlockSize / get_warp_size();
@@ -294,12 +297,15 @@ struct HstuAttentionBwdKernel1PipelinePolicy
         }
     }
 #else
-    // V : [kN0Sub, kVHeaddim], B operand loaded from DRAM into LDS through TDM
-    template <typename Problem>
+    // V : [kN0Sub, kVHeaddim] (or [kN0, kVHeaddim] when kWholeN0Tile is true), B operand loaded
+    // from DRAM into LDS through TDM. With kWholeN0Tile, one Tdm load covers the whole kN0 tile
+    // (each warp loads kN0 / NumWarps rows) instead of one Tdm load per kN0Sub sub-tile.
+    template <typename Problem, bool kWholeN0Tile = false>
     CK_TILE_DEVICE static constexpr auto MakeVDramTileDistribution()
     {
         constexpr index_t kBlockSize = Problem::kBlockSize;
-        constexpr index_t kNPerBlock = Problem::HstuAttentionTileSetting::kN0Sub;
+        constexpr index_t kNPerBlock = kWholeN0Tile ? Problem::HstuAttentionTileSetting::kN0
+                                                    : Problem::HstuAttentionTileSetting::kN0Sub;
         constexpr index_t kKPerBlock = Problem::HstuAttentionTileSetting::kVHeaddim;
 
         constexpr index_t NumWarps = kBlockSize / get_warp_size();

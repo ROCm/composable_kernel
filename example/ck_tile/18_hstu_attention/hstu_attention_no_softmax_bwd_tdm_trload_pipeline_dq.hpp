@@ -271,19 +271,22 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ
 
         const auto q_origin = q_dram_window.get_window_origin();
 
-        // ---- K DRAM window (per-iteration tile [kN0Sub, kQKHeaddim]) ----
-        auto k_dram_window =
-            make_tile_window(k_dram_block_window_tmp.get_bottom_tensor_view(),
-                             make_tuple(number<kN0Sub>{}, number<kQKHeaddim>{}),
-                             {seqlen_k_start, 0},
-                             Policy::template MakeKDramTileDistribution<Problem>());
+        // ---- K DRAM window (per-iteration tile [kN0, kQKHeaddim]) ----
+        // The whole kN0 tile is loaded by one Tdm load per wave (each wave covers kN0 / NumWarps
+        // rows), rather than one Tdm load per kN0Sub sub-tile. Fewer tensor_load_to_lds means
+        // fewer descriptor rebuilds and fewer compiler-inserted s_wait_tensorcnt before them.
+        auto k_dram_window = make_tile_window(
+            k_dram_block_window_tmp.get_bottom_tensor_view(),
+            make_tuple(number<kN0>{}, number<kQKHeaddim>{}),
+            {seqlen_k_start, 0},
+            Policy::template MakeKDramTileDistribution<Problem, true /*kWholeN0Tile*/>());
 
-        // ---- V DRAM window (per-iteration tile [kN0Sub, kVHeaddim], mirrors K) ----
-        auto v_dram_window =
-            make_tile_window(v_dram_block_window_tmp.get_bottom_tensor_view(),
-                             make_tuple(number<kN0Sub>{}, number<kVHeaddim>{}),
-                             {seqlen_k_start, 0},
-                             Policy::template MakeVDramTileDistribution<Problem>());
+        // ---- V DRAM window (per-iteration tile [kN0, kVHeaddim], mirrors K) ----
+        auto v_dram_window = make_tile_window(
+            v_dram_block_window_tmp.get_bottom_tensor_view(),
+            make_tuple(number<kN0>{}, number<kVHeaddim>{}),
+            {seqlen_k_start, 0},
+            Policy::template MakeVDramTileDistribution<Problem, true /*kWholeN0Tile*/>());
 
         // ---- Bias DRAM window ----
         const auto bias_origin = bias_dram_block_window_tmp.get_window_origin();
@@ -308,15 +311,25 @@ struct HstuAttentionNoSoftmaxBwdTdmTrLoadPipelineQRKSVS_dQ
         tdm_config_v.pad_config.pad_amount   = pad_cfg_v[number<1>{}];
         tdm_config_v.pad_config.pad_interval = pad_cfg_v[number<2>{}];
 
-        // Issue the Tdm loads of all K/V sub-tiles of one kN0 tile into LDS buffer i_buf
-        const auto issue_kv_tile_loads = [&](auto i_buf) {
-            static_for<0, n0_loops, 1>{}([&](auto i_sub) {
-                load_tile_tdm(tdm_config_k, k_lds_windows[i_buf][i_sub], k_dram_window);
-                move_tile_window(k_dram_window, {kN0Sub, 0});
+        // The [kN0, Headdim] Lds layouts are one continuous padded row-major region per buffer
+        // (each kN0Sub sub-buffer starts exactly where the pad pattern of the previous one
+        // ends), so one Tdm load into the monolithic window writes the same bytes as n0_loops
+        // Tdm loads into the kN0Sub sub-tile windows.
+        statically_indexed_array<decltype(k_lds_monolithic_window_0), 2> k_lds_tile_windows;
+        k_lds_tile_windows[number<0>{}] = k_lds_monolithic_window_0;
+        k_lds_tile_windows[number<1>{}] = k_lds_monolithic_window_1;
 
-                load_tile_tdm(tdm_config_v, v_lds_windows[i_buf][i_sub], v_dram_window);
-                move_tile_window(v_dram_window, {kN0Sub, 0});
-            });
+        statically_indexed_array<decltype(v_lds_monolithic_window_0), 2> v_lds_tile_windows;
+        v_lds_tile_windows[number<0>{}] = v_lds_monolithic_window_0;
+        v_lds_tile_windows[number<1>{}] = v_lds_monolithic_window_1;
+
+        // Issue the Tdm loads of the whole kN0 K/V tile into LDS buffer i_buf
+        const auto issue_kv_tile_loads = [&](auto i_buf) {
+            load_tile_tdm(tdm_config_k, k_lds_tile_windows[i_buf], k_dram_window);
+            move_tile_window(k_dram_window, {kN0, 0});
+
+            load_tile_tdm(tdm_config_v, v_lds_tile_windows[i_buf], v_dram_window);
+            move_tile_window(v_dram_window, {kN0, 0});
         };
 
         issue_kv_tile_loads(number<0>{});
