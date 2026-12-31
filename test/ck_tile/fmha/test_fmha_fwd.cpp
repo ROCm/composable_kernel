@@ -7825,13 +7825,14 @@ TEST(TestCkTileFmhaFwd, QrTdmSchedM128N128HeadCluster)
              false,
              "b128x128"},
             // Unclustered batch-mode MHA (R=1) unaligned Q dense without LSE -> b128x128 _o2 hc1
-            // (BH=15 stays below pingpong 2*num_cus on both 96-CU and 256-CU).
+            // (BH=15 stays below pingpong 2*num_cus on both 96-CU and 256-CU, and 800 rows are
+            // past its grids with a CU for each query block).
             {"BatchDenseMhaR1UnalignedQNoLse",
              false,
              5,
              5,
-             {300, 300, 300},
-             {300, 300, 300},
+             {800, 800, 800},
+             {800, 800, 800},
              mask_enum::no_mask,
              -1,
              -1,

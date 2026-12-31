@@ -4897,7 +4897,8 @@ TEST_F(QrTdmSchedWgpL2AndDualQ, MaxClusterDowngradeR4R8MakeKargsAndIsSupportedAr
     if(ck_tile::get_max_cluster_size() >= 2 &&
        ck_tile::get_device_name().compare(0, 7, "gfx1250") == 0)
     {
-        constexpr int b = 1, hq = 8, hk = 2, sq = 256, sk = 256, d = 128;
+        // (640 rows: shorter queries on a grid this small are qr_tdm_pingpong's)
+        constexpr int b = 1, hq = 8, hk = 2, sq = 640, sk = 640, d = 128;
         const size_t q_elems = static_cast<size_t>(b) * sq * hq * d;
         const size_t k_elems = static_cast<size_t>(b) * sk * hk * d;
         auto make_nonconst   = [](std::uint64_t seed, float step) -> Data {
