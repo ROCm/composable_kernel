@@ -446,7 +446,6 @@ struct BlockFmhaPipelineQRKSVSTdmGdpa
                                                        o_acc_tile.get_tile_distribution());
             store_tile(o_lds_write_window, cast_tile<ODataType>(o_acc_tile));
         }
-        s_wait_dscnt<0>();
         const auto& o_view  = o_dram_window.get_bottom_tensor_view();
         const auto& o_desc  = o_view.get_tensor_descriptor();
         const auto o_origin = o_dram_window.get_window_origin();

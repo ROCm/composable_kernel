@@ -49,9 +49,11 @@ CK_TILE_DEVICE void fmha_copy_o_tile_async_from_lds(void* o_lds,
     static_assert(kMIter * kMWarp * kWarpM == M && N % kVec == 0 && LdsRowElems >= N);
     static_assert(kLanes % kChunks == 0 && kWarpM % kRowsPerStore == 0);
 
-    lds_flush(o_lds);
+    const index_t i_wave = amd_wave_read_first_lane(static_cast<index_t>(get_warp_id()));
+    // (a dword a wave, in a bank of its own: with one for all, the waves would queue at its bank)
+    static_assert(kMWarp * sizeof(uint32_t) <= N * sizeof(ODataType));
+    lds_flush_issue(static_cast<const uint32_t*>(o_lds) + i_wave);
 
-    const index_t i_wave = get_warp_id();
     const index_t i_lane = get_lane_id();
     index_t last_row     = -1;
     static_for<0, kMIter, 1>{}([&](auto i_m) {
@@ -82,9 +84,14 @@ CK_TILE_DEVICE void fmha_copy_o_tile_async_from_lds(void* o_lds,
                 lds_addr[i_store] =
                     lds_base + static_cast<uint32_t>((row * LdsRowElems + col) * sizeof(ODataType));
             });
+            // the flush's round trip passes under the first burst's addresses
+            if constexpr(decltype(i_group)::value == 0)
+                lds_flush_wait(global_offset, lds_addr);
             amd_async_global_store_from_lds_b128_x8(o_tile_ptr, global_offset, lds_addr);
         });
     }
+    else
+        lds_flush_wait();
 }
 
 // Stores an O tile through LDS: o_acc_tile, cast to ODataType, is staged at o_lds in rows of
@@ -113,7 +120,6 @@ CK_TILE_DEVICE void fmha_store_o_tile_async_from_lds(void* o_lds,
                                          {0, 0},
                                          o_acc_tile.get_tile_distribution());
     store_tile(o_lds_window, cast_tile<ODataType>(o_acc_tile));
-    s_wait_dscnt<0>();
     fmha_copy_o_tile_async_from_lds<M,
                                     N,
                                     LdsRowElems,
