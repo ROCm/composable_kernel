@@ -286,17 +286,11 @@ struct TDMDescriptorPack
     int32x8_t g4;
 };
 
-template <typename DataType, index_t TensorRank>
-__device__ TDMDescriptorPack MakeTDMDescriptorPack(const void* global_address,
-                                                   void* local_address,
-                                                   const uint32_t* tensor_dims,
-                                                   const uint64_t* global_strides,
-                                                   const uint16_t* box_dims,
-                                                   const TDMConfig& tdm_config)
+// Group 1 fields that do not depend on the shape of the tensor: data size, atomic barrier and LDS
+// padding. The dimensions, strides and tile sizes are set by the caller.
+template <typename DataType>
+__device__ TDM_GROUP1 MakeTDMGroup1(const TDMConfig& tdm_config)
 {
-    TDM_GROUP0 group0{reinterpret_cast<uintptr_t>(local_address),
-                      reinterpret_cast<uintptr_t>(global_address)};
-
     TDM_GROUP1 group1;
     group1.workgroup_mask = 0; // no cluster multicast
     group1.data_size =
@@ -308,6 +302,21 @@ __device__ TDMDescriptorPack MakeTDMDescriptorPack(const void* global_address,
     group1.early_timeout          = 0;
     group1.pad_interval           = tdm_config.pad_config.pad_interval;
     group1.pad_amount             = tdm_config.pad_config.pad_amount;
+    return group1;
+}
+
+template <typename DataType, index_t TensorRank>
+__device__ TDMDescriptorPack MakeTDMDescriptorPack(const void* global_address,
+                                                   void* local_address,
+                                                   const uint32_t* tensor_dims,
+                                                   const uint64_t* global_strides,
+                                                   const uint16_t* box_dims,
+                                                   const TDMConfig& tdm_config)
+{
+    TDM_GROUP0 group0{reinterpret_cast<uintptr_t>(local_address),
+                      reinterpret_cast<uintptr_t>(global_address)};
+
+    TDM_GROUP1 group1 = MakeTDMGroup1<DataType>(tdm_config);
 
     static_for<0, 2, 1>{}([&](auto i) {
         if constexpr(i < TensorRank)
@@ -346,6 +355,50 @@ __device__ TDMDescriptorPack MakeTDMDescriptorPack(const void* global_address,
         group3.tensorDim4(tensor_dims[4]);
         group3.tile_dim4 = box_dims[4];
     }
+
+    int32x8_t zeros = {};
+    return TDMDescriptorPack{
+        group0.bitfield, group1.bitfield, group2.bitfield, group3.bitfield, zeros};
+}
+
+// Gather mode (32-bit row indices): loads 8 rows of a 2D tensor [tensor_dim1 rows][tensor_dim0
+// elements] whose row pitch is `row_pitch` elements. `tile_dim0` elements are loaded from each row,
+// starting at `global_address`. The 8 row indices are taken from `row_idx`; a row whose index is >=
+// tensor_dim1 is out of bounds and the instruction zero fills it. The LDS padding of `tdm_config`
+// applies to the stream of loaded rows exactly as for a box load (verified on gfx1250).
+template <typename DataType>
+__device__ TDMDescriptorPack MakeTDMGatherDescriptorPack(const void* global_address,
+                                                         void* local_address,
+                                                         uint32_t tensor_dim0,
+                                                         uint32_t tensor_dim1,
+                                                         uint64_t row_pitch,
+                                                         uint16_t tile_dim0,
+                                                         const uint32_t (&row_idx)[8],
+                                                         const TDMConfig& tdm_config)
+{
+    // gather mode with 32-bit indices
+    TDM_GROUP0 group0{reinterpret_cast<uintptr_t>(local_address),
+                      reinterpret_cast<uintptr_t>(global_address)};
+    group0.gather_mode       = 1;
+    group0.gather_index_size = 1;
+
+    TDM_GROUP1 group1 = MakeTDMGroup1<DataType>(tdm_config);
+    group1.tensorDim0(tensor_dim0);
+    group1.tensorDim1(tensor_dim1);
+    group1.tensorDim0Stride(row_pitch);
+    group1.tileDim(0, tile_dim0);
+    group1.tileDim(1, 8); // number of valid row indices
+
+    TDM_GROUP2 group2;
+    group2.bitfield = int32x4_t{static_cast<int>(row_idx[0]),
+                                static_cast<int>(row_idx[1]),
+                                static_cast<int>(row_idx[2]),
+                                static_cast<int>(row_idx[3])};
+    TDM_GROUP3 group3;
+    group3.bitfield = int32x4_t{static_cast<int>(row_idx[4]),
+                                static_cast<int>(row_idx[5]),
+                                static_cast<int>(row_idx[6]),
+                                static_cast<int>(row_idx[7])};
 
     int32x8_t zeros = {};
     return TDMDescriptorPack{

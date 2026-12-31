@@ -450,6 +450,36 @@ class TestDispatch(unittest.TestCase):
         self.assertIsNone(self.select(norms=65536 + 131072 + 262144))
         self.assertIsNone(self.select(norms=131072))
 
+    def test_every_instance_is_selected(self):
+        # Every generated instance takes some call: none sits behind the instances the
+        # dispatcher tries first, and the dispatcher names no instance outside the inventory.
+        calls = dict(
+            resident=dict(),
+            rotating=dict(seqlen_k=385),
+            prenorm=dict(norms=1, seqlen_k=128),
+            prenorm_qkept=dict(norms=1, seqlen_k=64),
+        )
+        selected = set()
+        for dtype in ("fp16", "bf16"):
+            for group in (0, 1):
+                for path, call in calls.items():
+                    r = self.select(dtype=dtype, group=group, **call)
+                    self.assertIsNotNone(r, (dtype, group, path))
+                    self.assertEqual(r[2], path, (dtype, group))
+                    selected.add(r)
+        generated = {
+            (
+                f"GdpaFwd{k.dtype.capitalize()}",
+                k.mode == "group",
+                k.path + ("_qkept" if k.kept else ""),
+                k.mode == "group",  # (group mode's instances pad both lengths,
+                k.mode == "group",  # batch mode's neither: _EXPECTED_BLOBS)
+            )
+            for k in gdpa_fwd.get_gdpa_fwd_blobs(["gfx1250"], None)
+        }
+        self.assertEqual(len(generated), len(_EXPECTED_BLOBS))
+        self.assertEqual(selected, generated)
+
     def test_unsupported_select_nothing(self):
         self.assertIsNone(self.select(hdim=64))
         self.assertIsNone(self.select(dtype="fp8"))

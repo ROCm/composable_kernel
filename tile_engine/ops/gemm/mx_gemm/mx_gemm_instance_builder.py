@@ -45,6 +45,15 @@ def pipeline_tuning_config(config):
             raise ValueError(
                 'a sweep sets "tuning_config" or "pipeline_tuning_config", not both'
             )
+        # A flat section tunes FLAT_TUNING_PIPELINE only: without it in the sweep, every other
+        # pipeline would be built with its defaults and the section ignored.
+        pipelines = (config.get("trait_config") or {}).get("pipeline", {}).get("values")
+        if pipelines is not None and FLAT_TUNING_PIPELINE not in pipelines:
+            raise ValueError(
+                f'"tuning_config" tunes {FLAT_TUNING_PIPELINE}, which the sweep does not '
+                f'build ({list(pipelines)}): give a "pipeline_tuning_config" section per '
+                "pipeline"
+            )
         return {FLAT_TUNING_PIPELINE: config["tuning_config"] or {}}
     sections = config.get("pipeline_tuning_config") or {}
     if not isinstance(sections, dict):

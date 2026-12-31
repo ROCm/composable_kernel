@@ -2038,6 +2038,16 @@ struct BlockFmhaPipelineQRKSVSTdmGdpa
         });
     }
 
+    // amd_tdm_load of built groups with a 64-bit instruction directly behind the tensor load
+    // (PingPong::IssueTileTdm).
+    CK_TILE_DEVICE static void IssueTdmGroups(const TDMGroups& load)
+    {
+        __builtin_amdgcn_sched_barrier(0);
+        amd_tdm_load(load.g0, load.g1, load.g2);
+        asm volatile("v_nop_e64" : : :);
+        __builtin_amdgcn_sched_barrier(0);
+    }
+
     // The workgroup's query tiles, one trip per (query tile, key tile) pair: a trip's head (a
     // barrier) waits for the transfers issued before the last head (its V and K, and the next
     // trip's K) and issues V two trips ahead and K three (three V and four K buffers, rotating),
@@ -2634,7 +2644,7 @@ struct BlockFmhaPipelineQRKSVSTdmGdpa
             k_lds_write_window.set_bottom_tensor_view_data_ptr(buf);
             const TDMGroups k_load =
                 k_dram_window.make_tdm_groups(tdm_config_k, k_lds_write_window);
-            amd_tdm_load(k_load.g0, k_load.g1, k_load.g2);
+            IssueTdmGroups(k_load);
             if constexpr(ranged_issue)
             {
                 k_step = issue_step(k_tile_next, k_issue_q, k_issue_hi);
@@ -2651,7 +2661,7 @@ struct BlockFmhaPipelineQRKSVSTdmGdpa
             v_lds_write_window.set_bottom_tensor_view_data_ptr(buf);
             const TDMGroups v_load =
                 v_dram_window.make_tdm_groups(tdm_config_v, v_lds_write_window);
-            amd_tdm_load(v_load.g0, v_load.g1, v_load.g2);
+            IssueTdmGroups(v_load);
             // (ranged_issue: a key tile's V is issued after its K and ahead of the next tile's
             // K, and goes on as K did: no cursor of its own held over the trips)
             if constexpr(ranged_issue)
@@ -2704,13 +2714,13 @@ struct BlockFmhaPipelineQRKSVSTdmGdpa
                                          {m * kQBand, 0});
                     if(region != nullptr)
                         q_band_lds.set_bottom_tensor_view_data_ptr(region);
-                    load_tile_tdm(tdm_config_q, q_band_lds, q_band_window);
+                    PingPong::IssueTileTdm(tdm_config_q, q_band_lds, q_band_window);
                     move_tile_window(q_band_window, {kQBand, 0});
                 });
             }
             else
             {
-                load_tile_tdm(tdm_config_q, q_lds_store_window, q_dram_window);
+                PingPong::IssueTileTdm(tdm_config_q, q_lds_store_window, q_dram_window);
                 move_tile_window(q_dram_window, {kM0, 0});
             }
         };

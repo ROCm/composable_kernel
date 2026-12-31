@@ -618,6 +618,10 @@ struct BlockFmhaPipelineQRKSVSTdmPingPongPolicyFor : BlockFmhaPipelineQRKSVSTdmP
     // (BlockFmhaPipelineQRKSVSTdmPingPong::PersistentBalance, FmhaFwdKernel::run_persistent_)
     static constexpr index_t kBalanceMinKeys  = 128;
     static constexpr index_t kBalanceItemKeys = 64;
+    // The largest device, in CUs, whose persistent runs take uneven batch counts (by cost, or by
+    // launch generation): a 256-CU device is faster on equal counts, and the sizes between are
+    // not timed.
+    static constexpr index_t kUnevenRunsMaxCus = 96;
 
     template <typename Problem>
     using LdsPaddingConfigQ = typename detail::QrTdmPingPongPadding<Problem>::Q;

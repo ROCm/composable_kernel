@@ -3823,15 +3823,17 @@ fwd_result fmha_fwd_run(mode_enum mode,
             // most min(p, 2^-16 of the row's largest), times |V| for each kept key (dropout's
             // 1/(1 - p) included; floor_ref, in absmag_ref's units). Bounded by the row's tail
             // mass, it stays far under u_p * (P|V|) where the row keeps its largest P, and not
-            // where dropout drops the large ones.
+            // where dropout drops the large ones. p_host_ref_f32 is P after dropout, a kept P
+            // times 1/(1 - p), and p_row_max is taken before it: the row's largest P is scaled
+            // the same way to compare the two.
             ck_tile::HostTensor<SMPLComputeDataType> p_floor(p_host_ref_f32.get_lengths());
             {
                 const float kept_scale = p_drop > 0 ? rp_undrop : 1.f;
                 p_floor.ForEach([&](auto& self, auto i) {
                     const float p     = p_host_ref_f32(i);
-                    const float p_max = p_row_max(i[0], i[1]);
+                    const float p_max = p_row_max(i[0], i[1]) * kept_scale;
                     self(i)           = p != 0 && p < std::ldexp(p_max, -13)
-                                            ? std::min(p, std::ldexp(p_max, -16)) * kept_scale
+                                            ? std::min(p, std::ldexp(p_max, -16))
                                             : 0;
                 });
             }

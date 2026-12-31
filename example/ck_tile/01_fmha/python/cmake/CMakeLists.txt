@@ -24,10 +24,10 @@ foreach(target IN LISTS GPU_TARGETS)
 endforeach()
 list(JOIN target_ids , target_ids_arg)
 add_compile_definitions(CK_CMAKE_GPU_TARGET_IDS=${target_ids_arg})
-if(GPU_TARGETS MATCHES "gfx1250")
+if(GPU_TARGETS MATCHES "gfx125")
   # Match CK's top-level CMakeLists: the unified MMA framework is not yet
-  # supported on gfx1250, including in the host compilation pass; CK_USE_GFX1250 gives the
-  # host pass the gfx1250 launch helpers (make_cluster_kernel, CK_TILE_ENABLE_CLUSTER_LAUNCH).
+  # supported on gfx125x, including in the host compilation pass; CK_USE_GFX1250 gives the
+  # host pass the gfx125x launch helpers (make_cluster_kernel, CK_TILE_ENABLE_CLUSTER_LAUNCH).
   add_compile_definitions(USE_NEW_UNIFIED_FRAMEWORK=0 CK_USE_GFX1250)
 endif()
 set(BUILD_TESTING OFF)

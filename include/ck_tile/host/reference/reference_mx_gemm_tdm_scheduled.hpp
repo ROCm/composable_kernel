@@ -135,8 +135,8 @@ CK_TILE_HOST void set_element_code(uint8_t* row, long_index_t k, uint8_t code)
 }
 
 /// Bytes of an A or B row of K elements of T, rounded up to a whole byte, at sizeof(T) * 8 /
-/// PackedSize bits per value. Where K * bits is a whole number of bytes (every K the pipeline
-/// takes) it is the policy's mx_tdm_scheduled::k_bytes.
+/// PackedSize bits per value. Where K * bits is a whole number of bytes (every K the MX TDM
+/// pipelines take) it is mx_tdm::k_bytes (mx_gemm_tdm_problem.hpp).
 template <typename T>
 CK_TILE_HOST long_index_t row_bytes(long_index_t K)
 {

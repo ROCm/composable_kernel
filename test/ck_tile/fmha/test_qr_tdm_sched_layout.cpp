@@ -76,11 +76,13 @@ struct OperandProblem : Problem
     using PDataType = P;
 };
 
-template <int Dim, int N = 128, int ValueDim = 128>
+template <int Dim, int N = 128, int ValueDim = 128, int M = 128>
 constexpr bool CheckDtypeEncoding()
 {
-    using B = typename ck_tile::test::Model<Dim, false, false, false, bf16_t, N, ValueDim>::Problem;
-    using F = typename ck_tile::test::Model<Dim, false, false, false, half_t, N, ValueDim>::Problem;
+    using B =
+        typename ck_tile::test::Model<Dim, false, false, false, bf16_t, N, ValueDim, M>::Problem;
+    using F =
+        typename ck_tile::test::Model<Dim, false, false, false, half_t, N, ValueDim, M>::Problem;
     using BP     = ck_tile::test::Policy<B>;
     using FP     = ck_tile::test::Policy<F>;
     using BQK    = remove_cvref_t<decltype(BP::template GetQKBlockGemmSu<B>())>;
@@ -109,12 +111,15 @@ constexpr bool CheckDtypeEncoding()
 }
 static_assert(CheckDtypeEncoding<128>() && CheckDtypeEncoding<192>());
 static_assert(CheckDtypeEncoding<64, 64, 64>() && CheckDtypeEncoding<192, 64, 128>());
+static_assert(CheckDtypeEncoding<64, 256, 64, 64>() && CheckDtypeEncoding<128, 256, 128, 64>());
+static_assert(CheckDtypeEncoding<192, 96, 128, 128>() && CheckDtypeEncoding<192, 64, 128, 64>() &&
+              CheckDtypeEncoding<192, 128, 128, 64>());
 
-template <int Dim, int N = 128, int ValueDim = 128>
+template <int Dim, int N = 128, int ValueDim = 128, int M = 128>
 struct LayoutProbe
 {
     using Problem =
-        typename ck_tile::test::Model<Dim, false, false, false, Data, N, ValueDim>::Problem;
+        typename ck_tile::test::Model<Dim, false, false, false, Data, N, ValueDim, M>::Problem;
     using Policy                        = ck_tile::test::Policy<Problem>;
     using Geometry                      = typename Policy::Geometry;
     using Pipeline                      = BlockFmhaPipelineQRKSVSTdmSched<Problem, Policy>;
@@ -122,11 +127,11 @@ struct LayoutProbe
     static constexpr index_t kInputQKStride =
         Geometry::kHeadDimQK + 2 * Geometry::kLdsReadBytes / sizeof(Data);
     static_assert(Policy::template GetSmemSizeQ<Problem>() <= 2 * Policy::kKFootprintBytes);
-    static_assert(Geometry::kN != 64 ||
+    static_assert(!(Geometry::kM == 128 && Geometry::kN == 64) ||
                   Policy::template GetSmemSizeQ<Problem>() > Policy::kKFootprintBytes);
-    static_assert(Geometry::kN != 128 ||
+    static_assert(Geometry::kN < 128 ||
                   Policy::template GetSmemSizeQ<Problem>() <= Policy::kKFootprintBytes);
-    static_assert(Dim != 128 || N != 128 || !std::is_same_v<Data, bf16_t> ||
+    static_assert(Dim != 128 || N != 128 || M != 128 || !std::is_same_v<Data, bf16_t> ||
                   Policy::template GetSmemSizeQ<Problem>() == 34800);
 
     CK_TILE_DEVICE void operator()(Args args) const
@@ -180,9 +185,12 @@ struct LayoutProbe
             errors += static_cast<std::uint8_t>(arena[i]) != 0xa5;
         block_sync_lds<0>();
 
-        static_for<0, 2, 1>{}([&](auto buffer) {
-            constexpr int base = buffer == 0 ? Policy::kLdsOffsetK0 : Policy::kLdsOffsetK1;
-            auto view          = make_tensor_view<address_space_enum::lds>(
+        // Keep stage/buffer loops un-unrolled in this test probe so device LTO links in < 15 s.
+#pragma nounroll
+        for(int buffer = 0; buffer < 2; ++buffer)
+        {
+            const int base = buffer == 0 ? Policy::kLdsOffsetK0 : Policy::kLdsOffsetK1;
+            auto view      = make_tensor_view<address_space_enum::lds>(
                 reinterpret_cast<Data*>(arena + base),
                 Policy::template MakeKLdsWriteBlockDescriptor<Problem>());
             auto write = make_tile_window(
@@ -196,7 +204,9 @@ struct LayoutProbe
                 Policy::template MakeKDramTileDistribution<Problem>());
             load_tile_tdm(TDMConfig{}, write, global);
             s_wait_tensorcnt_barrier<0>();
-            static_for<0, Geometry::kQkStages, 1>{}([&](auto su) {
+#pragma nounroll
+            for(int su = 0; su < Geometry::kQkStages; ++su)
+            {
                 auto window = make_tile_window(
                     view,
                     make_tuple(number<Geometry::kQkSuColumns>{}, number<Geometry::kHeadDimQK>{}),
@@ -217,14 +227,16 @@ struct LayoutProbe
                     errors += bit_cast<std::uint16_t>(value) !=
                               (row < args.kv_rows ? Tag(row, col, Geometry::kHeadDimQK) : 0);
                 });
-            });
+            }
             block_sync_lds<0>();
-        });
+        }
 
         using Pv = remove_cvref_t<decltype(Policy::template GetPVBlockGemm<Problem>())>;
-        static_for<0, 2, 1>{}([&](auto buffer) {
-            constexpr int base = buffer == 0 ? Policy::kLdsOffsetV0 : Policy::kLdsOffsetV1;
-            auto view          = make_tensor_view<address_space_enum::lds>(
+#pragma nounroll
+        for(int buffer = 0; buffer < 2; ++buffer)
+        {
+            const int base = buffer == 0 ? Policy::kLdsOffsetV0 : Policy::kLdsOffsetV1;
+            auto view      = make_tensor_view<address_space_enum::lds>(
                 reinterpret_cast<Data*>(arena + base),
                 Policy::template MakeVLdsWriteBlockDescriptor<Problem>());
             auto write = make_tile_window(
@@ -240,7 +252,9 @@ struct LayoutProbe
             config.pad_config.pad_amount   = Policy::kVPadAmount;
             load_tile_tdm(config, write, global);
             s_wait_tensorcnt_barrier<0>();
-            static_for<0, Geometry::kPvStages, 1>{}([&](auto stage) {
+#pragma nounroll
+            for(int stage = 0; stage < Geometry::kPvStages; ++stage)
+            {
                 auto window = make_tile_window(
                     view,
                     make_tuple(number<Geometry::kPvStageK>{}, number<Geometry::kDv>{}),
@@ -261,9 +275,9 @@ struct LayoutProbe
                     errors += bit_cast<std::uint16_t>(value) !=
                               (row < args.kv_rows ? Tag(row, col, Geometry::kDv) : 0);
                 });
-            });
+            }
             block_sync_lds<0>();
-        });
+        }
 
         using ScoreGemm = remove_cvref_t<decltype(Policy::template GetQKBlockGemm<Problem>())>;
         auto score      = ScoreGemm::MakeCBlockTile();
@@ -290,10 +304,10 @@ struct LayoutProbe
     }
 };
 
-template <int Dim, int N = 128, int ValueDim = 128>
+template <int Dim, int N = 128, int ValueDim = 128, int M = 128>
 bool CheckLayout(int q_rows, int kv_rows)
 {
-    using Probe    = LayoutProbe<Dim, N, ValueDim>;
+    using Probe    = LayoutProbe<Dim, N, ValueDim, M>;
     using Policy   = typename Probe::Policy;
     using Geometry = typename Probe::Geometry;
     std::vector<std::uint16_t> q(Geometry::kM * Probe::kInputQKStride, 0x7fff),
@@ -392,4 +406,17 @@ TEST_F(QrTdmSchedLayout, D192N64V128PackedArenaAndIndependentTails)
     EXPECT_TRUE((CheckLayout<192, 64, 128>(127, 64)));
     EXPECT_TRUE((CheckLayout<192, 64, 128>(128, 63)));
     EXPECT_TRUE((CheckLayout<192, 64, 128>(127, 63)));
+}
+TEST_F(QrTdmSchedLayout, NewM64N96AndN256GeometriesArenaAndTails)
+{
+    EXPECT_TRUE((CheckLayout<64, 256, 64, 64>(64, 256)));
+    EXPECT_TRUE((CheckLayout<64, 256, 64, 64>(63, 255)));
+    EXPECT_TRUE((CheckLayout<128, 256, 128, 64>(64, 256)));
+    EXPECT_TRUE((CheckLayout<128, 256, 128, 64>(63, 255)));
+    EXPECT_TRUE((CheckLayout<192, 96, 128, 128>(128, 96)));
+    EXPECT_TRUE((CheckLayout<192, 96, 128, 128>(127, 95)));
+    EXPECT_TRUE((CheckLayout<192, 64, 128, 64>(64, 64)));
+    EXPECT_TRUE((CheckLayout<192, 64, 128, 64>(63, 63)));
+    EXPECT_TRUE((CheckLayout<192, 128, 128, 64>(64, 128)));
+    EXPECT_TRUE((CheckLayout<192, 128, 128, 64>(63, 127)));
 }

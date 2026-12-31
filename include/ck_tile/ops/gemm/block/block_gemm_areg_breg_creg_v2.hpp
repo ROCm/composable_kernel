@@ -47,12 +47,14 @@ struct BlockGemmARegBRegCRegV2
         static constexpr index_t NIterPerWarp = NPerBlock / (NWarp * WarpGemm::kN);
         static constexpr index_t KIterPerWarp = KPerBlock / (KWarp * WarpGemm::kK);
         // In the general layouts the block's warps past MWarp * NWarp * KWarp repeat the gemm
-        // (replicas, outermost). The warp size is that of the target the build configures
-        // (CK_TILE_GPU_TARGET_IDS), which the host pass of a translation unit reads too; the
-        // general layouts need a build that configures one.
+        // (replicas, outermost). The warp size is that of the target the device pass compiles
+        // for, in a build for targets of several wave sizes too. The host pass has none: it
+        // takes the gemm as filling the block, one replica (it builds the types and runs none).
         static constexpr bool kGeneralWarps = Policy::kWarpsOnK || kNWarpMajor;
         static constexpr index_t kWarpSize =
-            static_cast<index_t>(core::arch::getCMakeCompilerTarget().WAVE_SIZE_ID);
+            core::amdgcn_compiler_target_state::CK_TILE_HOST_COMPILE
+                ? kBlockSize / (MWarp * NWarp * KWarp)
+                : get_warp_size();
         static constexpr index_t RWarp =
             kGeneralWarps ? kBlockSize / kWarpSize / (MWarp * NWarp * KWarp) : index_t{1};
         static_assert(RWarp * MWarp * NWarp * KWarp * kWarpSize == kBlockSize || !kGeneralWarps,

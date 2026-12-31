@@ -725,6 +725,25 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
         __builtin_amdgcn_sched_barrier(0);
     }
 
+    // load_tile_tdm with a 64-bit instruction directly behind the tensor load. A context
+    // save landing behind a tensor load needs a v_nop there that the trap handler recognizes;
+    // with another 32-bit instruction behind, the wave cannot resume. Compilers with
+    // llvm/llvm-project#246001 place that v_nop behind every tensor load of every pipeline,
+    // ahead of the instruction here. With an older compiler this guard makes the hazard rarer
+    // and does not remove it: the sched_barriers keep the scheduler from moving another
+    // instruction between the two, but not the register allocator, whose copies can still
+    // land there.
+    template <typename TDMConfig_, typename LdsTileWindow_, typename TileWindow_>
+    CK_TILE_DEVICE static void IssueTileTdm(const TDMConfig_& tdm_config,
+                                            LdsTileWindow_& lds_tile,
+                                            const TileWindow_& tile_window)
+    {
+        __builtin_amdgcn_sched_barrier(0);
+        load_tile_tdm(tdm_config, lds_tile, tile_window);
+        asm volatile("v_nop_e64" : : :);
+        __builtin_amdgcn_sched_barrier(0);
+    }
+
     // A finite sink's score in the row max's domain.
     CK_TILE_DEVICE static SMPLComputeDataType SinkRowMax(float sink_v, float scale_s)
     {
@@ -732,6 +751,18 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
             return sink_v * scale_s * C_LOG2E;
         else
             return sink_v * C_LOG2E;
+    }
+
+    // The scale the exponents take. A scale of 0 (a zero descale, or a product of descales
+    // that underflows) makes every score 0, but 0 times a masked score or the initial row max
+    // (-inf) would be NaN: the smallest normal number keeps those -inf and the scores at 0.
+    // Scores that carry the scale (kScaledScores) are never multiplied by it in the exponent.
+    CK_TILE_DEVICE static float ExponentScale(float scale_s)
+    {
+        if constexpr(kScaledScores)
+            return scale_s;
+        else
+            return max(scale_s, numeric<float>::min());
     }
 
     // Initial row max: the scores' alone (a sink logit joins the row sums after the main
@@ -1763,6 +1794,8 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
                           kM0 == BiasDramBlockWindowTmp{}.get_window_lengths()[I0] &&
                           kN0 == BiasDramBlockWindowTmp{}.get_window_lengths()[I1],
                       "wrong!");
+        scale_s = ExponentScale(scale_s);
+
         // Block GEMM
         constexpr auto gemm_0 = Policy::template GetQKBlockGemm<Problem>();
         constexpr auto gemm_1 = Policy::template GetPVBlockGemm<Problem>();
@@ -1879,8 +1912,14 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
                              {0, 0},
                              Policy::template MakeQRegTileDistribution<Problem>());
 
+        // The LDS may hold queued writes of the workgroup that had it before: they must be in
+        // the LDS banks ahead of the wave's first transfer (see lds_flush). RunItems does it
+        // for the carried transfers.
         if constexpr(!Carry::kEnabled)
-            load_tile_tdm(tdm_config_q, q_lds_store_window, q_dram_window);
+        {
+            lds_flush(smem_arena);
+            IssueTileTdm(tdm_config_q, q_lds_store_window, q_dram_window);
+        }
 
         // K tile in LDS
         // For sink: kv_load_start is 0 when there are sink tokens (we start
@@ -1922,7 +1961,7 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
 
         // issued while Q is still in flight
         if constexpr(!Carry::kEnabled)
-            load_tile_tdm(tdm_config_k, k_lds_write_window, k_dram_window);
+            IssueTileTdm(tdm_config_k, k_lds_write_window, k_dram_window);
 
         // S tile in LDS, only used where gemm_0's warps on N exchange S (kExchangeS)
         auto s_lds = make_tensor_view<address_space_enum::lds>(
@@ -1969,7 +2008,7 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
             }
             else
             {
-                load_tile_tdm(tdm_config_v, v_lds_write_window, v_dram_window);
+                IssueTileTdm(tdm_config_v, v_lds_write_window, v_dram_window);
                 move_tile_window(v_dram_window, multi_index<2>{kN0, 0});
                 s_wait_tensorcnt_barrier<2>();
             }
@@ -1989,7 +2028,7 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
         {
             // Q spans both V buffers: V0 goes out once every wave holds its Q
             block_sync_lds();
-            load_tile_tdm(tdm_config_v, v_lds_write_window, v_dram_window);
+            IssueTileTdm(tdm_config_v, v_lds_write_window, v_dram_window);
             move_tile_window(v_dram_window, multi_index<2>{kN0, 0});
         }
 
@@ -2156,7 +2195,7 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
                 {
                     v_lds_write_window.set_bottom_tensor_view_data_ptr(k_buf_is_even ? v_smem_buf1
                                                                                      : v_smem_buf0);
-                    load_tile_tdm(tdm_config_v, v_lds_write_window, v_dram_window);
+                    IssueTileTdm(tdm_config_v, v_lds_write_window, v_dram_window);
                     move_tile_window(v_dram_window, multi_index<2>{kN0, 0});
                 }
                 else if constexpr(Carry::kEnabled)
@@ -2166,7 +2205,7 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
             }
             else
             {
-                load_tile_tdm(tdm_config_v, v_lds_write_window, v_dram_window);
+                IssueTileTdm(tdm_config_v, v_lds_write_window, v_dram_window);
                 move_tile_window(v_dram_window, multi_index<2>{kN0, 0});
             }
 
@@ -2184,7 +2223,7 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
                 if(has_next_tile)
                 {
                     k_lds_write_window.set_bottom_tensor_view_data_ptr(k_write_ptr);
-                    load_tile_tdm(tdm_config_k, k_lds_write_window, k_dram_window);
+                    IssueTileTdm(tdm_config_k, k_lds_write_window, k_dram_window);
                 }
                 else if constexpr(Carry::kEnabled)
                     carry.issue_next_k(k_write_ptr);
@@ -2465,17 +2504,27 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
         char* const arena = static_cast<char*>(smem_arena);
         void* const o_lds = arena + Layout::kOOffset;
 
-        const auto seqlen_k_of = [&](index_t item) { return item_views(item).at(number<1>{}); };
+        scale_s = ExponentScale(scale_s);
 
-        // items without keys: O 0, LSE -inf (log of an empty sum)
-        bool any_keys = false;
+        const auto has_rows = [&](index_t item) { return item_views(item).at(number<0>{}) > 0; };
+        // the items to run: with query rows and keys
+        const auto runs = [&](index_t item) {
+            return has_rows(item) && item_views(item).at(number<1>{}) > 0;
+        };
+
+        // Items without keys: O 0, LSE -inf (log of an empty sum). An item without query rows
+        // stores nothing: its O and LSE views have no rows, and their buffer range, taken from
+        // the row count, would not bound a store.
+        bool any_runs = false;
         for(index_t item = 0; item < num_items; ++item)
         {
-            if(seqlen_k_of(item) > 0)
+            if(runs(item))
             {
-                any_keys = true;
+                any_runs = true;
                 continue;
             }
+            if(!has_rows(item))
+                continue;
             auto views = item_views(item);
             StoreZeroOTile<OAccTile>(views.at(number<5>{}));
             if constexpr(kStoreLSE)
@@ -2487,14 +2536,14 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
                 StoreLse(views.at(number<6>{}), m, l, scale_s, lse_log2);
             }
         }
-        if(!any_keys)
+        if(!any_runs)
             return;
-        // the next item with keys after `item`, num_items past the last
+        // the next item to run after `item`, num_items past the last
         const auto next_item = [&](index_t item) {
             do
             {
                 ++item;
-            } while(item < num_items && seqlen_k_of(item) <= 0);
+            } while(item < num_items && !runs(item));
             return min(item, num_items);
         };
 
@@ -2531,7 +2580,7 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
                 auto window =
                     make_tile_window(item_views(next).at(number<2>{}),
                                      Policy::template MakeQDramTileDistribution<Problem>());
-                load_tile_tdm(tdm_config_q, q_lds_window, window);
+                IssueTileTdm(tdm_config_q, q_lds_window, window);
             }
         };
         const auto issue_k = [&](KDataType* buf) {
@@ -2542,7 +2591,7 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
                                      {0, 0},
                                      Policy::template MakeKDramTileDistribution<Problem, true>());
                 k_lds_window.set_bottom_tensor_view_data_ptr(buf);
-                load_tile_tdm(tdm_config_k, k_lds_window, window);
+                IssueTileTdm(tdm_config_k, k_lds_window, window);
             }
         };
         const auto issue_v = [&](VDataType* buf) {
@@ -2553,13 +2602,15 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
                                      multi_index<2>{0, 0},
                                      Policy::template MakeVDramTileDistribution<Problem>());
                 v_lds_window.set_bottom_tensor_view_data_ptr(buf);
-                load_tile_tdm(tdm_config_v, v_lds_window, window);
+                IssueTileTdm(tdm_config_v, v_lds_window, window);
             }
         };
 
-        // the first item's transfers, into K and V buffer 0
-        index_t item = seqlen_k_of(0) > 0 ? 0 : next_item(0);
+        // the first item's transfers, into K and V buffer 0, behind the LDS writes still queued
+        // (see operator())
+        index_t item = runs(0) ? 0 : next_item(0);
         next         = item;
+        lds_flush(smem_arena);
         issue_q();
         issue_k(reinterpret_cast<KDataType*>(arena + Layout::kK0Offset));
         issue_v(reinterpret_cast<VDataType*>(arena + Layout::kV0Offset));

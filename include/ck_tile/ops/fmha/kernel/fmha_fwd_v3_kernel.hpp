@@ -8,6 +8,7 @@
 #include "ck_tile/ops/fmha/block/block_masking.hpp"
 #include "ck_tile/ops/fmha/block/variants.hpp"
 
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -365,7 +366,10 @@ struct FmhaFwdV3Kernel
     }
 
     // The generated launcher calls this for every kernel type; this one rejects nothing.
-    CK_TILE_HOST static bool IsSupportedArgument(const Kargs&) { return true; }
+    CK_TILE_HOST static bool IsSupportedArgument(const Kargs&, std::optional<dim3> = std::nullopt)
+    {
+        return true;
+    }
 
     CK_TILE_HOST static constexpr auto GridSize(ck_tile::index_t batch_size,
                                                 ck_tile::index_t nhead,

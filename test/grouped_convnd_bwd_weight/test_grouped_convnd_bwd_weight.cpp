@@ -221,6 +221,22 @@ TYPED_TEST(TestGroupedConvndBwdWeight2d, Test2D)
     this->conv_params.push_back({2, 1, 1, 1, 1, {3, 3}, {32, 32}, {1, 1}, {1, 1}, {1, 1}, {1, 1}});
     this->conv_params.push_back(
         {2, 16, 16, 1, 1, {3, 3}, {28, 28}, {2, 2}, {1, 1}, {1, 1}, {1, 1}});
+
+    // Shapes for the direct load / TDM gather wavelet instances (the input channels C are a
+    // multiple of NPerBlock, 64, 128 or 256): stride, dilation, groups with asymmetric padding,
+    // several K tiles (large N * Ho * Wo), non square filters
+    this->conv_params.push_back(
+        {2, 1, 4, 128, 256, {3, 3}, {12, 12}, {2, 2}, {1, 1}, {1, 1}, {1, 1}});
+    this->conv_params.push_back(
+        {2, 1, 2, 128, 256, {3, 3}, {14, 14}, {1, 1}, {2, 2}, {2, 2}, {2, 2}});
+    this->conv_params.push_back(
+        {2, 3, 2, 128, 256, {3, 3}, {9, 11}, {1, 1}, {1, 1}, {0, 1}, {1, 0}});
+    this->conv_params.push_back(
+        {2, 1, 8, 128, 256, {1, 1}, {16, 16}, {1, 1}, {1, 1}, {0, 0}, {0, 0}});
+    this->conv_params.push_back(
+        {2, 1, 2, 256, 128, {3, 3}, {10, 10}, {1, 1}, {1, 1}, {1, 1}, {1, 1}});
+    this->conv_params.push_back(
+        {2, 1, 4, 128, 256, {1, 3}, {16, 16}, {1, 2}, {1, 1}, {0, 1}, {0, 1}});
     this->Run();
 }
 

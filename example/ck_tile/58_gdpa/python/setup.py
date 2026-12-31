@@ -117,7 +117,7 @@ class GdpaBuildExtension(BuildExtension):
 
         # the gfx12 rounding the instances are built with (58_gdpa/CMakeLists.txt)
         definitions = ["-DCK_TILE_FLOAT_TO_BFLOAT16_DEFAULT=5"]
-        if "gfx1250" in targets:
+        if any(target.startswith("gfx125") for target in targets):
             definitions.append("-DUSE_NEW_UNIFIED_FRAMEWORK=0")
         definitions.append(
             "-DCK_CMAKE_GPU_TARGET_IDS=" + ",".join("0x" + target[3:] for target in targets)

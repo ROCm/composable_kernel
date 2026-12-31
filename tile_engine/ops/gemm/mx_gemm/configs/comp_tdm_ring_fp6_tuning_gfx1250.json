@@ -1,0 +1,30 @@
+{
+    "tile_config": {
+        "tile_m": {"values": [128, 256]},
+        "tile_n": {"values": [128, 256]},
+        "tile_k": {"values": [256]},
+        "warp_m": {"values": [2]},
+        "warp_n": {"values": [2]},
+        "warp_k": {"values": [1]},
+        "warp_tile_m": {"values": [16]},
+        "warp_tile_n": {"values": [16]},
+        "warp_tile_k": {"values": [128]}
+    },
+    "trait_config": {
+        "pipeline": {"values": ["comp_tdm_ring"]},
+        "scheduler": {"values": ["intrawave"]},
+        "epilogue": {"values": ["tdm"]},
+        "pad_m": {"values": [false]},
+        "pad_n": {"values": [false]},
+        "pad_k": {"values": [false]},
+        "persistent": {"values": [false]}
+    },
+    "pipeline_tuning_config": {
+        "comp_tdm_ring": {
+            "cluster_dim": {"values": [[1, 1], [2, 1], [4, 1], [8, 1], [1, 2], [2, 2], [4, 2], [8, 2], [1, 4], [2, 4], [4, 4]]},
+            "gl2_prefetch_distance": {"values": [0, 2, 4]},
+            "tail_steps": {"values": [1]}
+        }
+    },
+    "k_block_per_cu": 1
+}

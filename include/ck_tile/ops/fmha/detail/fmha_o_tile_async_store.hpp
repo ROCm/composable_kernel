@@ -13,12 +13,13 @@ inline constexpr index_t kFmhaOTileAsyncStoreBytes = 16;
 // Copies an O tile (M x N, of a block of BlockSize threads) staged at o_lds in rows of
 // LdsRowElems elements, in a tile distribution of encoding OEncoding, to o_tile_ptr (rows
 // stride_o elements apart): each wave copies the rows it staged with 16-byte async stores, so
-// no barrier follows the staging. The stores have no bounds check: rows past num_valid_rows
+// no barrier follows the staging (the staged rows are flushed to the LDS banks ahead of the
+// stores: see lds_flush). The stores have no bounds check: rows past num_valid_rows
 // are clamped to the wave's last valid row (a wave without a valid row stores nothing), and a
-// row's byte offset from o_tile_ptr is an unsigned 32-bit one
-// (FmhaFwdKernel::OTileFitsAsyncLdsStore refuses other O tensors on the host). The copies are
-// in flight on return: amd_async_global_store_from_lds_wait() comes before the LDS is written
-// again or released.
+// row's byte offset from o_tile_ptr is an unsigned 32-bit one. o_tile_ptr and the rows are
+// 16-byte aligned, as the stores are (FmhaFwdKernel::OTileFitsAsyncLdsStore refuses other O
+// tensors on the host). The copies are in flight on return:
+// amd_async_global_store_from_lds_wait() comes before the LDS is written again or released.
 template <index_t M,
           index_t N,
           index_t LdsRowElems,
@@ -47,6 +48,8 @@ CK_TILE_DEVICE void fmha_copy_o_tile_async_from_lds(void* o_lds,
                   "the wave index must select the M warp of the O tile");
     static_assert(kMIter * kMWarp * kWarpM == M && N % kVec == 0 && LdsRowElems >= N);
     static_assert(kLanes % kChunks == 0 && kWarpM % kRowsPerStore == 0);
+
+    lds_flush(o_lds);
 
     const index_t i_wave = get_warp_id();
     const index_t i_lane = get_lane_id();

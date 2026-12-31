@@ -105,15 +105,20 @@ __global__ void test_tdm_epilogue_lds_reuse_kernel(
         using fill_t                 = ext_vector_t<ODataType, kFillElems>;
         constexpr index_t kNumFills =
             Epilogue::GetSmemSize() / static_cast<index_t>(sizeof(fill_t));
-        static_assert(kNumFills % Problem::kBlockSize == 0, "fill must split evenly");
+        static_assert(Epilogue::GetSmemSize() % static_cast<index_t>(sizeof(fill_t)) == 0,
+                      "LDS must be whole 16-byte fills");
         const fill_t fill = sentinel;
         // LDS cast by hand: CK_TILE_LDS_ADDR is empty; volatile blocks address-space inference.
         auto* lds = reinterpret_cast<volatile fill_t __attribute__((address_space(3)))*>(
             reinterpret_cast<uintptr_t>(smem));
         // volatile keeps the unread stores in order; on LDS it costs no s_wait.
         const index_t last_slice = kNumFills - 1 - static_cast<index_t>(threadIdx.x);
-        static_for<0, kNumFills / Problem::kBlockSize, 1>{}(
-            [&](auto k) { lds[last_slice - k.value * Problem::kBlockSize] = fill; });
+        // (padded slab rows need not split evenly over the block: the last pass is guarded)
+        static_for<0, integer_divide_ceil(kNumFills, Problem::kBlockSize), 1>{}([&](auto k) {
+            const index_t i = last_slice - k.value * Problem::kBlockSize;
+            if(i >= 0)
+                lds[i] = fill;
+        });
     }
     else
     {
@@ -368,6 +373,11 @@ static_assert(TdmEpilogueStaged<StagedProblem<true>, 2, 2>::GetBarrierCount() ==
 // More buffers than stages: the ring is cut to the stage count.
 static_assert(TdmEpilogueStaged<StagedProblem<true>, 4, 2>::GetSmemSize() == 128 * 64 * 2);
 static_assert(TdmEpilogueStaged<StagedProblem<true>, 4, 2>::GetBarrierCount() == 1 + 1 + 0);
+// Padded slab rows: kNPerBlock + LdsRowPad elements each
+static_assert(TdmEpilogueStaged<StagedProblem<true>, 1, 2, element_wise::PassThrough, false, 8>::
+                  GetSmemSize() == 2 * 32 * (64 + 8) * 2);
+static_assert(TdmEpilogueStaged<StagedProblem<true>, 2, 2, element_wise::PassThrough, false, 8>::
+                  GetBarrierCount() == 1 + 2 + 0);
 static_assert(tdm_stage_buffers_for_lds<StagedProblem<true>, 1>(0) == 1);
 static_assert(tdm_stage_buffers_for_lds<StagedProblem<true>, 1>(2 * 32 * 64 * 2) == 2);
 static_assert(tdm_stage_buffers_for_lds<StagedProblem<true>, 1>(128 * 64 * 2) == 4);
@@ -395,6 +405,13 @@ class TdmEpilogueStagedTest : public ::testing::Test
     using Problem                             = std::tuple_element_t<0, Tuple>;
     static constexpr index_t kMIterPerStage   = std::tuple_element_t<1, Tuple>::value;
     static constexpr index_t kNumStageBuffers = std::tuple_element_t<2, Tuple>::value;
+    // LdsRowPad: the optional fourth element, 0 when absent
+    static constexpr index_t kLdsRowPad = [] {
+        if constexpr(std::tuple_size_v<Tuple> > 3)
+            return std::tuple_element_t<3, Tuple>::value;
+        else
+            return index_t{0};
+    }();
 
     // Same device check as OverwritingLdsAfterReturnKeepsC.
     void SetUp() override
@@ -441,7 +458,12 @@ class TdmEpilogueStagedTest : public ::testing::Test
         const dim3 block_size(Problem::MWave * Problem::NWave * warp_size, 1, 1);
 
         // No D tensors, so d_data is never read.
-        using Epilogue = TdmEpilogueStaged<Problem, kMIterPerStage, kNumStageBuffers>;
+        using Epilogue = TdmEpilogueStaged<Problem,
+                                           kMIterPerStage,
+                                           kNumStageBuffers,
+                                           element_wise::PassThrough,
+                                           false,
+                                           kLdsRowPad>;
         test_tdm_epilogue_lds_reuse_kernel<Epilogue, kValidRows, kTileCols>
             <<<grid_size, block_size>>>(static_cast<const float*>(input_buf.GetDeviceBuffer()),
                                         static_cast<half_t*>(output_buf.GetDeviceBuffer()),
@@ -476,16 +498,23 @@ class TdmEpilogueStagedTest : public ::testing::Test
     }
 };
 
-// Problem, MIterPerStage and NumStageBuffers of each TdmEpilogueStaged; 0 and 2 are the defaults.
-using StagedEpilogues = ::testing::Types<std::tuple<StagedProblem<true>, number<0>, number<2>>,
-                                         std::tuple<StagedProblem<true>, number<1>, number<1>>,
-                                         std::tuple<StagedProblem<true>, number<1>, number<2>>,
-                                         std::tuple<StagedProblem<true>, number<1>, number<4>>,
-                                         std::tuple<StagedProblem<true>, number<2>, number<2>>,
-                                         std::tuple<StagedProblem<true>, number<4>, number<2>>,
-                                         std::tuple<StagedProblem<false>, number<0>, number<2>>,
-                                         std::tuple<StagedProblem<false>, number<1>, number<2>>,
-                                         std::tuple<StagedProblem<false>, number<2>, number<1>>>;
+// Problem, MIterPerStage, NumStageBuffers and (optional, default 0) LdsRowPad of each
+// TdmEpilogueStaged; 0 and 2 are the defaults. The output is exactly one tile wide, so a pad
+// column that the TDM store failed to clip would land in the next row.
+using StagedEpilogues =
+    ::testing::Types<std::tuple<StagedProblem<true>, number<0>, number<2>>,
+                     std::tuple<StagedProblem<true>, number<1>, number<1>>,
+                     std::tuple<StagedProblem<true>, number<1>, number<2>>,
+                     std::tuple<StagedProblem<true>, number<1>, number<4>>,
+                     std::tuple<StagedProblem<true>, number<2>, number<2>>,
+                     std::tuple<StagedProblem<true>, number<4>, number<2>>,
+                     std::tuple<StagedProblem<false>, number<0>, number<2>>,
+                     std::tuple<StagedProblem<false>, number<1>, number<2>>,
+                     std::tuple<StagedProblem<false>, number<2>, number<1>>,
+                     std::tuple<StagedProblem<true>, number<1>, number<2>, number<8>>,
+                     std::tuple<StagedProblem<true>, number<2>, number<1>, number<8>>,
+                     std::tuple<StagedProblem<true>, number<2>, number<2>, number<8>>,
+                     std::tuple<StagedProblem<false>, number<1>, number<4>, number<8>>>;
 TYPED_TEST_SUITE(TdmEpilogueStagedTest, StagedEpilogues);
 
 TYPED_TEST(TdmEpilogueStagedTest, FullTilesKeepC) { this->template Run<128 * kStagedBlocks>(); }

@@ -8,7 +8,7 @@ MX-GEMM dispatcher utilities (TileEngine -> Dispatcher bridge).
 
 Three-layer Python bridge for the dispatcher's microscaling-GEMM path
 (fp4/fp8 A.B with per-32-K e8m0 block scales, gfx950 and gfx1250; fp6 on the
-gfx1250 TDM pipelines comp_tdm, comp_tdm_v2 and comp_tdm_scheduled):
+gfx1250 TDM pipelines comp_tdm, comp_tdm_v2, comp_tdm_scheduled and comp_tdm_ring):
 
   MxGemmKernelConfig       -- describes one kernel; .name is byte-exact with the
                               codegen KERNEL_NAME (obtained by shelling the codegen
@@ -31,13 +31,14 @@ Data types (verified against ck_tile headers / example/ck_tile/42_mx_gemm):
         fp4, a multiple of 16 for fp6), the last e8m0 scale covering the K % 32 values
         left. TDM V1/V2 run every such K; comp_tdm_scheduled the K its shape traits allow
         (fp6 a multiple of 16, fp4/fp8 a multiple of 32 and at least the tile K, with the
-        instance's K tail); the other pipelines K a multiple of the tile K (and of 128 on
-        gfx1250). A kernel that does not run a K returns unsupported (rc -2).
+        instance's K tail); comp_tdm_ring (fp6 only) a multiple of 2048, or of 16 with a K
+        tail; the other pipelines K a multiple of the tile K (and of 128 on gfx1250). A
+        kernel that does not run a K returns unsupported (rc -2).
         MxGemmProblem.run_k pads K with zero A and B values (storage_k, or the
         library's run_k: the smallest K the kernel runs); C stays the K product.
   C   : ck_tile::fp16_t by default; c_datatype bf16 (ck_tile::bf16_t) or fp8 (OCP e4m3,
         saturating at 448) for the pipelines that write them (every C type for
-        comp_tdm_scheduled, bf16 from fp6 for TDM V1/V2)
+        comp_tdm_scheduled and comp_tdm_ring, bf16 from fp6 for TDM V1/V2)
   scale: ck_tile::e8m0_t (biased exponent, byte e decodes to 2^(e-127); 127 == 1.0)
 """
 
@@ -503,7 +504,8 @@ class MxGemmKernelConfig:
             self.epilogue
             or (
                 "tdm"
-                if pipeline in ("comp_tdm", "comp_tdm_v2", "comp_tdm_scheduled")
+                if pipeline
+                in ("comp_tdm", "comp_tdm_v2", "comp_tdm_scheduled", "comp_tdm_ring")
                 else "cshuffle"
             ),
             self.scheduler,

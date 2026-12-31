@@ -31,7 +31,7 @@ The additional accumulator uses double precision; it does not change the FP32
 O/LSE calculation. Let `r` be FP32 reference O, `K` the number of valid keys,
 `Td = ceil(key_length / key_tile_size)`,
 `Tr = ceil(key_length / reference.key_chunk_size)`, and `u32 = 2^-24`.
-The contract accepts N64/N128. `Compute` records its actual key chunk size so
+The contract accepts N64, N96, N128, and N256. `Compute` records its actual key chunk size so
 the budget counts both device and reference online reductions, including host
 tests that use smaller chunks. The double A accumulator
 uses the FP32 oracle probabilities; it is not an independent FP64 softmax.
@@ -101,24 +101,35 @@ property of signed attention inputs. Deterministic rounding may be correlated
 across identical rows. Those metrics remain diagnostics and are compared with
 same-input stock `qr_tdm` controls in the PR evidence.
 
-The formal generated-dispatch tests run each of their 72 shape configurations
-with signed, constant and nonnegative V, with LSE off/on, for FP16 and BF16:
-432 tests per dtype, 864 total. The corpus covers batch/group modes, BSHD/BHSD
+The parameterized generated-dispatch tests (`test_qr_tdm_sched_fwd.cpp`) run
+each of their 109 shape configurations (89 pre-followup configurations plus 20
+follow-up D192 causal, D64/D128/D192 wide-tile, and long-K selector
+configurations) with signed, constant and nonnegative V, with LSE off/on, for
+FP16 and BF16: 654 tests per dtype, 1308 total. The corpus covers batch/group modes, BSHD/BHSD
 layouts, padded row/head/batch strides, rectangular and partial queries, key
 tails, per-sequence and cumulative Q/K metadata (including Q-only and K-only
 batch metadata), virtual sinks and selector boundaries. Mask cases include
 full causal, square finite-left windows and a rectangular right-window case;
-the D64 cases check both eligible N128 selection and retained N64 fallbacks.
-Each run compares every logical O component and requested LSE against the
-independent FP32 reference. Physical layouts with gaps are exercised, but
-unused output slots do not have sentinel-preservation assertions.
+the D64, D128, and D192 cases check wide-tile selection (N96/N128/N256) and
+retained fallbacks. On all 89 pre-followup configurations and on follow-up
+configurations up to 50,000,000 logical `(query_row, key)` pairs, each run
+compares every logical O component and requested LSE against the independent
+FP32 reference. On the follow-up multi-thousand-token wave-threshold
+configurations above 50,000,000 logical `(query_row, key)` pairs
+(`sample_tile_boundary_rows`), and in the sampled generic-mask suites
+(`GeneratedGroupCausalD128N128AndD192N96SampledReference`,
+`GeneratedCausalD128M256SampledReference`, and `GeneratedM64SampledReference`
+when `K > 4096`), `Compare` scans every logical O and LSE element for
+finiteness while checking values against the FP32 reference on the sampled
+tile/WMMA boundary and tail query rows (`sampled_query_rows`). Physical layouts
+with gaps are exercised and non-logical output slots are checked for NaN
+sentinel preservation in `test_qr_tdm_sched_fwd.cpp` (`stray_o == 0`).
 
 The dedicated BHSD finite-left fixture is counted separately: nine direct
 kernel variants, three square sequence/window pairs, two LSE states and two
 seeds give 108 tests per dtype, 216 total. It validates the square BHSD strides
 and finite-left/right-zero causal conditions before launch, then compares all
-logical O components and requested LSE. Together with the generated fixture,
-these are 1080 full forward reference checks. Other component/sink suites are
+logical O components and requested LSE. Other component, generic-mask, paged, and sink suites are
 separate checks and are not included in that count. The direct fixtures use
 simplified masks; they do not establish generic `mc` finite-left API support
 or N128 production selection for every narrow window.

@@ -98,8 +98,8 @@ static_assert(FmhaTdmSchedOutputFragmentsFor<2, 1>::kNumFragments == 4 &&
 static_assert(FmhaTdmSchedOutputFragmentsFor<4, 1>::kNumFragments == 8 &&
               FmhaTdmSchedOutputFragmentsFor<4, 1>::ValidateMapping());
 
-// The O tile through the K0 slot (fmha_store_o_tile_async_from_lds), its stores waited for:
-// the workgroup's LDS must not be released while the stores still read the LDS.
+// The O tile through the K0 and K1 slots (fmha_store_o_tile_async_from_lds), the stores
+// waited for: the workgroup's LDS must not be released while the stores still read the LDS.
 template <typename FmhaPipeline, typename ODataType, typename OAccTile>
 CK_TILE_DEVICE void fmha_tdm_sched_store_o_tile_async_from_lds(void* o_lds,
                                                                ODataType* o_tile_ptr,
@@ -111,12 +111,16 @@ CK_TILE_DEVICE void fmha_tdm_sched_store_o_tile_async_from_lds(void* o_lds,
     constexpr index_t kN           = FmhaPipeline::kN1;
     constexpr index_t kStoreBytes  = kFmhaOTileAsyncStoreBytes;
     constexpr index_t kLdsRowElems = kN + kStoreBytes / sizeof(ODataType);
-    static_assert(kM * kLdsRowElems * sizeof(ODataType) <= FmhaPipeline::Policy::kKFootprintBytes,
-                  "O staging must fit in the K0 slot");
+    static_assert(FmhaPipeline::Policy::kLdsOffsetK1 ==
+                      FmhaPipeline::Policy::kLdsOffsetK0 + FmhaPipeline::Policy::kKFootprintBytes,
+                  "K1 must immediately follow K0 in LDS for contiguous O staging");
+    static_assert(kM * kLdsRowElems * sizeof(ODataType) <=
+                      2 * FmhaPipeline::Policy::kKFootprintBytes,
+                  "O staging must fit in the dead K0+K1 LDS slots");
     static_assert(kLdsRowElems * sizeof(ODataType) % kStoreBytes == 0);
     static_assert(FmhaPipeline::Policy::GetLdsOffsetK0() % kStoreBytes == 0);
 
-    // K0 is reused: wait for every wave's TDM writes and LDS reads of it.
+    // K0 and K1 are reused: wait for every wave's TDM writes and LDS reads of them.
     s_wait_tensorcnt<0>();
     block_sync_lds<0>();
     fmha_store_o_tile_async_from_lds<kM, kN, kLdsRowElems, FmhaPipeline::kBlockSize>(

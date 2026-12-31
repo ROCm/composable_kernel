@@ -57,6 +57,7 @@
         "comp_tdm",
         "comp_tdm_v2",
         "comp_tdm_scheduled",
+        "comp_tdm_ring",
         "comp_async",
         "comp_async_eight_waves",
         "weight_preshuffle"

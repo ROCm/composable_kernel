@@ -425,8 +425,9 @@ struct QrTdmPingPongQuantScales
 
     // gemm_1 on PV slice i_k1 of trip `trip`. With block scales o_acc is held in units of the
     // current v block descale (O takes it at the end, see GetOScale()); the slice's block takes it
-    // over, and a zero descale's keys add nothing (the P of such keys stays in l). A slice whose
-    // 32-key chunks lie in blocks of different descales takes a gemm a chunk, P zeroed past it.
+    // over, and the keys of a descale of zero, or under kMinVDescale, add nothing (the P of such
+    // keys stays in l). A slice whose 32-key chunks lie in blocks of different descales takes a
+    // gemm a chunk, P zeroed past it.
     template <typename Gemm, typename OAcc, typename PSlice, typename VSlice, typename IK1>
     CK_TILE_DEVICE void RunPvGemm(const Gemm& gemm,
                                   OAcc& o_acc,
@@ -445,7 +446,7 @@ struct QrTdmPingPongQuantScales
                 return bit_cast<uint32_t>(a) == bit_cast<uint32_t>(b);
             };
             const auto block_gemm = [&](float v_block, const auto& p) {
-                if(v_block == 0.f)
+                if(__builtin_fabsf(v_block) < kMinVDescale)
                     return;
                 if(!same(v_block, v_block_))
                 {
@@ -509,6 +510,11 @@ struct QrTdmPingPongQuantScales
     }
 
     private:
+    // The smallest v block descale o_acc is rescaled to: from a block of a descale up to 2^31,
+    // whose FP8 values reach 2^16, o_acc stays finite. A smaller one (a quantizer's floor for a
+    // block of zeros) scales V to under 2^-64.
+    static constexpr float kMinVDescale = 0x1p-80f;
+
     // the copies' thread slots (rows of K, columns of V)
     static constexpr index_t kKSlots = integer_divide_ceil(kN0, kThreads);
     static constexpr index_t kVSlots = integer_divide_ceil(kN1, kThreads);

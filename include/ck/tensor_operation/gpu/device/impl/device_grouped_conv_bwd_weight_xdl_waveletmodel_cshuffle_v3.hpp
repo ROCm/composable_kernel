@@ -285,8 +285,12 @@ template <ck::index_t NDimSpatial,
           typename ComputeTypeB    = ComputeTypeA,
           index_t NumGroupsToMerge = 1,
           bool DirectLoad          = false,
-          bool UseTdm              = false,
-          bool UseNamedBarrier     = false>
+          bool UseTdmA             = false, // matrix A (output gradient) is loaded with TDM
+          bool UseNamedBarrier     = false,
+          bool UseTdmB        = false, // matrix B (im2col of the input) is loaded with TDM gather
+          bool MergeLoadWaves = false> // no wave specialization, one loop for all the waves: the
+                                       // first TileLoad threads of the TileMath threads also issue
+                                       // the loads (block = TileMath threads)
 struct DeviceGroupedConvBwdWeight_Xdl_WaveletModel_CShuffleV3
     : public DeviceGroupedConvBwdWeight<NDimSpatial,
                                         InLayout,
@@ -305,7 +309,11 @@ struct DeviceGroupedConvBwdWeight_Xdl_WaveletModel_CShuffleV3
     static_assert(is_same_v<WeiElementwiseOperation, element_wise::PassThrough>);
     static_assert(is_same_v<OutElementwiseOperation, element_wise::PassThrough>);
 
-    static_assert(!(UseTdm && NumGroupsToMerge > 1), "NumGroupsToMerge must be 1 when using TDM");
+    static_assert(!(UseTdmA && NumGroupsToMerge > 1), "NumGroupsToMerge must be 1 when using TDM");
+    static_assert(!UseTdmB || DirectLoad, "TDM for matrix B (im2col gather) requires DirectLoad");
+    static_assert(!UseTdmB || NumGroupsToMerge == 1, "NumGroupsToMerge must be 1 when using TDM");
+    static_assert(!MergeLoadWaves || DirectLoad,
+                  "Merging the load and the math waves is part of the direct load pipeline");
 
     // AK0PerBlock = K0PerBlock / K1. Transfer cluster K0 dim must not exceed it,
     // otherwise thread_slice_k0 = AK0PerBlock / K0_cluster truncates to 0.
@@ -358,7 +366,9 @@ struct DeviceGroupedConvBwdWeight_Xdl_WaveletModel_CShuffleV3
     static constexpr auto K1Number               = Number<K1>{};
 
     // Launch block size = load + math thread groups
-    static constexpr index_t LaunchBlockSize = TileLoadThreadGroupSize + TileMathThreadGroupSize;
+    static constexpr index_t LaunchBlockSize =
+        MergeLoadWaves ? TileMathThreadGroupSize
+                       : TileLoadThreadGroupSize + TileMathThreadGroupSize;
 
     static constexpr auto conv_to_gemm_transformer =
         TransformConvBwdWeightToGemmV2<NDimSpatial,
@@ -369,8 +379,9 @@ struct DeviceGroupedConvBwdWeight_Xdl_WaveletModel_CShuffleV3
                                        NumGroupsToMerge,
                                        ConvBackwardWeightSpecialization,
                                        index_t,
-                                       UseTdm,
-                                       DirectLoad>{};
+                                       UseTdmA,
+                                       DirectLoad,
+                                       UseTdmB>{};
 
     template <ck::index_t NDim, typename ck::enable_if<NDim == 1, bool>::type = false>
     static auto GetABCGridDesc()
@@ -456,6 +467,31 @@ struct DeviceGroupedConvBwdWeight_Xdl_WaveletModel_CShuffleV3
     // In case of double buffer direct load pipeline we always use LDS transpose for bwd weight
     static constexpr bool UseLdsTranspose = DirectLoad;
 
+    // GEMM sizes from the grid descriptors: A is [AK0, M, AK1] (or [M, K] with TDM), B is [BK0, N,
+    // BK1] (or [N, K] with the TDM gather)
+    template <typename Desc>
+    static index_t GetAGemmM(const Desc& desc)
+    {
+        return UseTdmA ? desc.GetLength(I0) : desc.GetLength(I1);
+    }
+    template <typename Desc>
+    static index_t GetBGemmN(const Desc& desc)
+    {
+        return UseTdmB ? desc.GetLength(I0) : desc.GetLength(I1);
+    }
+    template <typename Desc>
+    static index_t GetBGemmK(const Desc& desc)
+    {
+        if constexpr(UseTdmB)
+        {
+            return desc.GetLength(I1);
+        }
+        else
+        {
+            return desc.GetLength(I0) * desc.GetLength(I2);
+        }
+    }
+
     template <index_t NXdlPerWave_>
     using GridwiseGemmBase = GridwiseGemm_xdl_waveletmodel_cshuffle_conv_v3<
         tensor_layout::gemm::ColumnMajor,
@@ -504,10 +540,11 @@ struct DeviceGroupedConvBwdWeight_Xdl_WaveletModel_CShuffleV3
         ComputeTypeA,
         ComputeTypeB,
         DirectLoad,
-        UseTdm,          // UseTdmA
-        false,           // UseTdmB
+        UseTdmA,         // UseTdmA
+        UseTdmB,         // UseTdmB
         UseNamedBarrier, // UseNamedBarrier
-        UseLdsTranspose>;
+        UseLdsTranspose,
+        MergeLoadWaves>;
     using GridwiseGemm64 = GridwiseGemmBase<math::max(NXdlPerWave64, 1)>;
     using GridwiseGemm32 = GridwiseGemmBase<NXdlPerWave32>;
 
@@ -693,7 +730,7 @@ struct DeviceGroupedConvBwdWeight_Xdl_WaveletModel_CShuffleV3
 
             // Calculate stride using GetElementSpaceSize for accurate stride
             split_k_stride_a_ = a_grid_desc_k0_m_k1_.GetElementSpaceSize();
-            if(split_k_offset_hack_ && !UseTdm)
+            if(split_k_offset_hack_ && !UseTdmA)
                 split_k_stride_a_ /= this->k_batch_;
 
             split_k_stride_b_ = b_grid_desc_k0_n_k1_.GetElementSpaceSize();
@@ -711,8 +748,8 @@ struct DeviceGroupedConvBwdWeight_Xdl_WaveletModel_CShuffleV3
                                 std::multiplies<>{}) *
                 NumGroupsToMerge;
 
-            const index_t GemmM = a_grid_desc_k0_m_k1_.GetLength(I1);
-            const index_t GemmN = b_grid_desc_k0_n_k1_.GetLength(I1);
+            const index_t GemmM = GetAGemmM(a_grid_desc_k0_m_k1_);
+            const index_t GemmN = GetBGemmN(b_grid_desc_k0_n_k1_);
 
             c_grid_desc_mblock_mperblock_nblock_nperblock_ =
                 GridwiseGemm64::MakeCGridDescriptor_MBlock_MPerBlock_NBlock_NPerBlock(
@@ -810,11 +847,9 @@ struct DeviceGroupedConvBwdWeight_Xdl_WaveletModel_CShuffleV3
         template <typename GridwiseGemm>
         float RunImp(const Argument& arg, const StreamConfig& stream_config = StreamConfig{})
         {
-            const index_t GemmM = UseTdm ? arg.a_grid_desc_k0_m_k1_.GetLength(I0)
-                                         : arg.a_grid_desc_k0_m_k1_.GetLength(I1);
-            const index_t GemmN = arg.b_grid_desc_k0_n_k1_.GetLength(I1);
-            const index_t GemmK =
-                arg.b_grid_desc_k0_n_k1_.GetLength(I0) * arg.b_grid_desc_k0_n_k1_.GetLength(I2);
+            const index_t GemmM = GetAGemmM(arg.a_grid_desc_k0_m_k1_);
+            const index_t GemmN = GetBGemmN(arg.b_grid_desc_k0_n_k1_);
+            const index_t GemmK = GetBGemmK(arg.b_grid_desc_k0_n_k1_);
 
             const ADataType* p_a_grid = arg.p_a_grid_;
             const BDataType* p_b_grid = arg.p_b_grid_;
@@ -831,8 +866,7 @@ struct DeviceGroupedConvBwdWeight_Xdl_WaveletModel_CShuffleV3
             index_t K_split                  = (gemm_arg.K + k_grain - 1) / k_grain * K0PerBlock;
             const bool has_main_k_block_loop = GridwiseGemm::CalculateHasMainKBlockLoop(K_split);
 
-            const auto num_k_per_block =
-                arg.b_grid_desc_k0_n_k1_.GetLength(Number<0>{}) / gemm_arg.KBatch;
+            const auto num_k_per_block = GemmK / K1 / gemm_arg.KBatch;
 
             const auto clear_workspace = [&]() {
                 if(arg.k_batch_ > 1)
@@ -1040,7 +1074,7 @@ struct DeviceGroupedConvBwdWeight_Xdl_WaveletModel_CShuffleV3
             }
         }
 
-        if constexpr(UseNamedBarrier || UseTdm)
+        if constexpr(UseNamedBarrier || UseTdmA || UseTdmB)
         {
             if(!is_gfx125_supported())
             {
@@ -1152,8 +1186,8 @@ struct DeviceGroupedConvBwdWeight_Xdl_WaveletModel_CShuffleV3
                    arg.conv_filter_strides_,
                    arg.conv_filter_dilations_,
                    arg.input_left_pads_,
-                   arg.b_grid_desc_k0_n_k1_.GetLength(I0) * arg.b_grid_desc_k0_n_k1_.GetLength(I2),
-                   arg.b_grid_desc_k0_n_k1_.GetLength(I1),
+                   GetBGemmK(arg.b_grid_desc_k0_n_k1_),
+                   GetBGemmN(arg.b_grid_desc_k0_n_k1_),
                    arg.split_k_offset_hack_ ? arg.k_batch_ : 1))
             {
                 if(ck::EnvIsEnabled(CK_ENV(CK_LOGGING)))
@@ -1162,6 +1196,24 @@ struct DeviceGroupedConvBwdWeight_Xdl_WaveletModel_CShuffleV3
                                  "the custom transform!"
                               << " In " << __FILE__ << ":" << __LINE__
                               << ", in function: " << __func__ << std::endl;
+                }
+                return false;
+            }
+        }
+
+        // TDM gather of B (im2col of the input): a gathered row is NPerBlock contiguous channels of
+        // one input pixel (the row index is the element offset), so the channels must be contiguous
+        // and an N tile must stay inside the channels of one filter tap.
+        if constexpr(UseTdmB)
+        {
+            if(!(arg.Conv_C_ % NPerBlock == 0 && arg.b_g_n_c_wis_strides_[2] == 1))
+            {
+                if(ck::EnvIsEnabled(CK_ENV(CK_LOGGING)))
+                {
+                    std::cout
+                        << "[TDM B] the input channels must be contiguous with C % NPerBlock == 0"
+                        << " In " << __FILE__ << ":" << __LINE__ << ", in function: " << __func__
+                        << std::endl;
                 }
                 return false;
             }
@@ -1420,9 +1472,17 @@ struct DeviceGroupedConvBwdWeight_Xdl_WaveletModel_CShuffleV3
         {
             str << "_DirectLoad";
         }
-        if constexpr(UseTdm)
+        if constexpr(UseTdmA)
         {
             str << "_Tdm";
+        }
+        if constexpr(UseTdmB)
+        {
+            str << "_Tdm_Gather";
+        }
+        if constexpr(MergeLoadWaves)
+        {
+            str << "_MergedWaves";
         }
         if constexpr(UseNamedBarrier)
         {

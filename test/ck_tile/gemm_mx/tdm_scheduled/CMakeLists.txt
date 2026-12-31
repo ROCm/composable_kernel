@@ -18,6 +18,7 @@ if(TARGET test_ck_tile_mx_gemm_tdm_scheduled_host)
                 --output ${MX_TDM_SCHEDULED_PARITY_INC}
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/parity_cases.py
                 ${PROJECT_SOURCE_DIR}/tile_engine/ops/gemm/mx_gemm/mx_tdm_scheduled.py
+                ${PROJECT_SOURCE_DIR}/tile_engine/ops/gemm/mx_gemm/mx_tdm_common.py
         COMMENT "Generating comp_tdm_scheduled parity_cases.inc")
     target_sources(test_ck_tile_mx_gemm_tdm_scheduled_host PRIVATE ${MX_TDM_SCHEDULED_PARITY_INC})
     target_include_directories(test_ck_tile_mx_gemm_tdm_scheduled_host

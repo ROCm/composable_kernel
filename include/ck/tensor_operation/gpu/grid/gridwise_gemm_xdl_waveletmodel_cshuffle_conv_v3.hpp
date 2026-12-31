@@ -84,7 +84,10 @@ template <typename ALayout,
           bool UseTdmA          = false,
           bool UseTdmB          = false,
           bool UseNamedBarrier  = false,
-          bool UseLdsTranspose  = false>
+          bool UseLdsTranspose  = false,
+          bool MergeLoadWaves =
+              false> // no wave specialization: one loop for all the waves, the first TileLoad
+                     // threads of the TileMath threads also load (behind a wave uniform branch)
 struct GridwiseGemm_xdl_waveletmodel_cshuffle_conv_v3
     : public GridwiseGemm_xdl_cshuffle_base<
           ALayout,
@@ -199,13 +202,28 @@ struct GridwiseGemm_xdl_waveletmodel_cshuffle_conv_v3
     using Base::I2;
 
     static constexpr auto BlockSize       = TileMathThreadGroupSize;
-    static constexpr auto LaunchBlockSize = TileLoadThreadGroupSize + TileMathThreadGroupSize;
+    static constexpr auto LaunchBlockSize = MergeLoadWaves
+                                                ? TileMathThreadGroupSize
+                                                : TileLoadThreadGroupSize + TileMathThreadGroupSize;
+    static_assert(
+        !MergeLoadWaves || (DirectLoad && TileLoadThreadGroupSize <= TileMathThreadGroupSize),
+        "Merged load / math waves need the direct load pipeline and TileLoad <= TileMath");
 
     // DirectLoad is not supported, wavelet model requires LDS as the sync boundary
     static constexpr bool DirectLoadEnabled = false;
 
     static constexpr index_t MWaves = MPerBlock / (MPerXdl * MXdlPerWave);
     static constexpr index_t NWaves = NPerBlock / (NPerXdl * NXdlPerWave);
+    // wave size of the instantiation, from the geometry of the math waves (known on the host too).
+    // The device ops also name the instantiation for the wave size that the tile does not support
+    // (MXdlPerWave or NXdlPerWave == 0): it is never used, but its types are formed, so the wave
+    // size must not divide by zero. The tile geometry is written out here (instead of using MWaves
+    // and NWaves) so that their initializers are not instantiated for such an instantiation.
+    static constexpr index_t WaveSize =
+        (MXdlPerWave > 0 && NXdlPerWave > 0)
+            ? TileMathThreadGroupSize /
+                  ((MPerBlock / (MPerXdl * MXdlPerWave)) * (NPerBlock / (NPerXdl * NXdlPerWave)))
+            : 1;
 
     static_assert(!(UseTdmA && ABlockLdsExtraMCustom == 0), "TDM doesn't support LDS swizzling");
     static_assert(!(UseTdmB && BBlockLdsExtraNCustom == 0), "TDM doesn't support LDS swizzling");
@@ -236,7 +254,7 @@ struct GridwiseGemm_xdl_waveletmodel_cshuffle_conv_v3
 
         __device__ static constexpr index_t GetNumWaves()
         {
-            return TileMathThreadGroupSize / get_warp_size();
+            return TileMathThreadGroupSize / WaveSize;
         }
     };
 
@@ -245,25 +263,100 @@ struct GridwiseGemm_xdl_waveletmodel_cshuffle_conv_v3
     {
         __device__ static constexpr index_t GetNumOfThread() { return TileLoadThreadGroupSize; }
 
+        // Merged waves: the load threads are the first TileLoad threads of the math threads
         __device__ static constexpr bool IsBelong()
         {
-            return get_thread_local_1d_id() >= TileMathThreadGroupSize;
+            if constexpr(MergeLoadWaves)
+                return get_thread_local_1d_id() < TileLoadThreadGroupSize;
+            else
+                return get_thread_local_1d_id() >= TileMathThreadGroupSize;
         }
 
         __device__ static index_t GetThreadId()
         {
-            return get_thread_local_1d_id() - TileMathThreadGroupSize;
+            if constexpr(MergeLoadWaves)
+                return get_thread_local_1d_id();
+            else
+                return get_thread_local_1d_id() - TileMathThreadGroupSize;
         }
 
         __device__ static index_t GetWaveId() { return GetThreadId() / get_warp_size(); }
 
         __device__ static constexpr index_t GetNumWaves()
         {
-            return TileLoadThreadGroupSize / get_warp_size();
+            return TileLoadThreadGroupSize / WaveSize;
         }
     };
 
-    using NamedBarrierType = NamedBarrier<TileMathThreadGroup, UseNamedBarrier>;
+    // Merged waves: the compute only waves are the math threads that do not load (the ones after
+    // the load threads)
+    struct TileComputeOnlyThreadGroup
+    {
+        __device__ static constexpr index_t GetNumWaves()
+        {
+            return (TileMathThreadGroupSize - TileLoadThreadGroupSize) / WaveSize;
+        }
+    };
+
+    // =========================================================================
+    // Supported wave configurations
+    // =========================================================================
+    // The waves of the workgroup are organized by MergeLoadWaves and UseNamedBarrier (the named
+    // barrier is the ping-pong of the GEMM of the math waves, it needs gfx125). TileLoad and
+    // TileMath are the sizes of the load and math thread groups.
+    //
+    // MergeLoadWaves = false: wave specialization, the workgroup has TileLoad + TileMath threads.
+    //   The math threads are the first TileMath threads and run RunMathWavePipeline, the load
+    //   threads are the last TileLoad threads and run RunLoadWavePipeline.
+    //   1. UseNamedBarrier = false:
+    //        no ping-pong.
+    //   2. UseNamedBarrier = true:
+    //        ping-pong of the math waves with one barrier. The load waves never use a barrier.
+    //
+    // MergeLoadWaves = true: no wave specialization, the workgroup has TileMath threads (needs
+    //   DirectLoad and TileLoad <= TileMath): the first TileLoad threads also issue the loads of
+    //   the next tile, in the same loop as their GEMM (RunLoadAndMathWave).
+    //   3. UseNamedBarrier = false, TileLoad <= TileMath:
+    //        one loop for all the waves, the load work is behind a wave uniform branch
+    //        (is_load_wave, always true if TileLoad == TileMath but the compiler does not know
+    //        it). No ping-pong.
+    //   4. UseNamedBarrier = true, TileLoad == TileMath:
+    //        as 3., with ping-pong of all the waves with one barrier (if the waves can use it, see
+    //        NamedBarrierPossible, otherwise as 3.).
+    //   5. UseNamedBarrier = true, TileLoad < TileMath (UsePerGroupNamedBarrier):
+    //        two loops, selected once by the wave outside of the loop (no branch on the group in
+    //        the loop): the load waves (first TileLoad threads) run RunLoadAndMathWave with the
+    //        barrier of the load group, the other waves (compute only) run RunMathWavePipeline
+    //        with the barrier of the compute group. Each group ping-pongs inside itself with its
+    //        own barrier (see below).
+    //
+    // With merged waves, the ping-pong named barrier of a group of waves is enabled only if the
+    // group has an even number of waves per SIMD (see NamedBarrierPossible); a group that cannot
+    // use it runs without ping-pong (the same GEMM with a disabled barrier). In configuration 5 the
+    // barrier ids are compile time constants (no branch per barrier wait) and are assigned in
+    // declaration order to the barriers that are used: the load barrier is first, so the compute
+    // barrier has id 2 only if the load barrier is enabled. See NamedBarrier.
+    static constexpr bool UsePerGroupNamedBarrier =
+        MergeLoadWaves && UseNamedBarrier && TileLoadThreadGroupSize < TileMathThreadGroupSize;
+    // The barriers of the groups of configuration 5: the load waves are the first ones of the
+    // block.
+    static constexpr bool UseLoadBarrier = NamedBarrierPossible(TileLoadThreadGroup::GetNumWaves());
+    using LoadBarrierType                = NamedBarrier<TileLoadThreadGroup, UseLoadBarrier, 1, 0>;
+    using ComputeBarrierType =
+        NamedBarrier<TileComputeOnlyThreadGroup,
+                     NamedBarrierPossible(TileComputeOnlyThreadGroup::GetNumWaves()),
+                     UseLoadBarrier ? 2 : 1,
+                     TileLoadThreadGroup::GetNumWaves()>;
+    using PerGroupNamedBarrierType = Tuple<LoadBarrierType, ComputeBarrierType>;
+    // configurations 1 - 4: one barrier for all the math waves, if it is requested (with merged
+    // waves, only if the math waves can use it)
+    static constexpr bool UseSingleNamedBarrier =
+        UseNamedBarrier &&
+        (!MergeLoadWaves || NamedBarrierPossible(TileMathThreadGroup::GetNumWaves()));
+    using NamedBarrierType =
+        std::conditional_t<UsePerGroupNamedBarrier,
+                           PerGroupNamedBarrierType,
+                           NamedBarrier<TileMathThreadGroup, UseSingleNamedBarrier>>;
 
     using CShuffleBlockTransferThreadGroup = ThisThreadBlock<TileMathThreadGroupSize>;
 
@@ -271,8 +364,9 @@ struct GridwiseGemm_xdl_waveletmodel_cshuffle_conv_v3
     // Wave pipelines (from gridwise_gemm_waveletmodel.hpp)
     // =========================================================================
 
-    using GridwiseGemmLoad = GridwiseGemmLoadWave<TileLoadThreadGroup, NumGemmKPrefetchStage>;
-    using GridwiseGemmMath = GridwiseGemmMathWave<TileMathThreadGroup, NumGemmKPrefetchStage>;
+    using GridwiseGemmLoad   = GridwiseGemmLoadWave<TileLoadThreadGroup, NumGemmKPrefetchStage>;
+    using GridwiseGemmMath   = GridwiseGemmMathWave<TileMathThreadGroup, NumGemmKPrefetchStage>;
+    using GridwiseGemmMerged = GridwiseGemmMergedWave<TileLoadThreadGroup, NumGemmKPrefetchStage>;
 
     // =========================================================================
     // MFMA instruction selection
@@ -580,7 +674,8 @@ struct GridwiseGemm_xdl_waveletmodel_cshuffle_conv_v3
         {
             return false;
         }
-        if constexpr(UseNamedBarrier && !is_named_barrier_supported(get_device_arch()))
+        if constexpr((UseSingleNamedBarrier || UsePerGroupNamedBarrier) && UseNamedBarrier &&
+                     !is_named_barrier_supported(get_device_arch()))
         {
             return false;
         }
@@ -1024,7 +1119,15 @@ struct GridwiseGemm_xdl_waveletmodel_cshuffle_conv_v3
                                 const index_t k_batch     = 1,
                                 const index_t block_idx_x = static_cast<index_t>(blockIdx.x))
     {
-        barrier.Init();
+        if constexpr(UsePerGroupNamedBarrier)
+        {
+            barrier.At(I0).Init();
+            barrier.At(I1).Init();
+        }
+        else
+        {
+            barrier.Init();
+        }
 
         const long_index_t a_space_size_divisor = SplitKOffsetHack ? k_batch : 1;
         const long_index_t b_space_size_divisor = SplitKOffsetHack ? k_batch : 1;
@@ -1124,7 +1227,21 @@ struct GridwiseGemm_xdl_waveletmodel_cshuffle_conv_v3
         constexpr auto b_block_slice_copy_step = get_b_slice_copy_step();
 
         const auto get_k_block_main_loop = [&]() {
-            if constexpr(UseTdmA && !UseTdmB)
+            if constexpr(UseTdmA && UseTdmB &&
+                         !is_plain_tdm_descriptor_v<decltype(b_grid_desc_bk0_n_bk1)>)
+            {
+                // [N, K] descriptor of B (gather mode) with the K padded by the custom transform
+                return __builtin_amdgcn_readfirstlane(b_grid_desc_bk0_n_bk1.GetLength(I1) /
+                                                      (KPerBlock * problem.KBatch));
+            }
+            else if constexpr(UseTdmA && UseTdmB)
+            {
+                // both operands are 2D [M, K] / [N, K] descriptors with real (padded by the custom
+                // transform) K
+                return __builtin_amdgcn_readfirstlane(a_grid_desc_ak0_m_ak1.GetLength(I1) /
+                                                      (KPerBlock * problem.KBatch));
+            }
+            else if constexpr(UseTdmA && !UseTdmB)
             {
                 return __builtin_amdgcn_readfirstlane(
                     (b_grid_desc_bk0_n_bk1.GetLength(I0) * b_grid_desc_bk0_n_bk1.GetLength(I2)) /
@@ -1145,170 +1262,160 @@ struct GridwiseGemm_xdl_waveletmodel_cshuffle_conv_v3
         const index_t num_k_block_main_loop = get_k_block_main_loop();
 
         // =====================================================================
-        // Wave specialization
+        // Load side setup shared by the wave specialization and the merged waves: the transfers of
+        // A and B from global memory to LDS of the load waves, and the sync of the load waves.
         // =====================================================================
-        if(TileLoadThreadGroup::IsBelong())
+        constexpr index_t VectorDimA = UseLdsTransposeA ? 1 : 2;
+
+        using a_thread_cluster_length =
+            decltype(MakeAThreadClusterLength_DirectLoad(get_device_arch()));
+
+        const auto get_a_blockwise_copy = [&]() {
+            if constexpr(!UseTdmA)
+            {
+                return ThreadGroupTensorSliceTransfer_DirectLoad<
+                    TileLoadThreadGroup,
+                    Sequence<AK0Number, MPerBlock, AK1Number>,
+                    a_thread_cluster_length,
+                    ABlockTransferThreadClusterArrangeOrder,
+                    ADataType,
+                    ADataType,
+                    decltype(a_grid_desc_ak0_m_ak1),
+                    decltype(a_block_desc_transfer),
+                    ABlockTransferSrcAccessOrder,
+                    ABlockTransferSrcVectorDim,
+                    VectorDimA,
+                    ABlockTransferSrcScalarPerVector,
+                    true>(
+                    a_grid_desc_ak0_m_ak1,
+                    make_multi_index(SplitKOffsetHack ? 0 : k_id, m_block_data_idx_on_grid, 0),
+                    a_block_desc_transfer,
+                    make_multi_index(0, 0, 0));
+            }
+            else
+            {
+                using access_length_seq =
+                    std::conditional_t<UseLdsTransposeA, Sequence<1, 0>, Sequence<0, 1>>;
+                constexpr index_t NumKPerLdsBlock = get_n_lds_banks(get_device_arch()) * 4 /
+                                                    (Base::MLdsRowSize * sizeof(ADataType));
+                constexpr index_t padding_interval_m =
+                    NumKPerLdsBlock <= 1 ? Base::MLdsRowSize : NumKPerLdsBlock * Base::MLdsRowSize;
+                constexpr index_t padding_interval =
+                    UseLdsTransposeA ? padding_interval_m : KPerBlock;
+                constexpr index_t padding_amount =
+                    UseLdsTransposeA ? MPerXdl * sizeof(ADataType) : 16;
+
+                // the descriptors that are not plain are loaded in gather mode: the rows are along
+                // the first dimension of A
+                static_assert(is_plain_tdm_descriptor_v<decltype(a_grid_desc_ak0_m_ak1)> ||
+                                  !UseLdsTransposeA,
+                              "TDM gather of A does not support the LDS transpose");
+                return ThreadGroupTensorSliceTransfer_TDM<
+                    TileLoadThreadGroup,
+                    Sequence<UseLdsTransposeA ? Base::MLdsRowSize : MPerBlock, KPerBlock>,
+                    access_length_seq,
+                    ADataType,
+                    ADataType,
+                    decltype(a_grid_desc_ak0_m_ak1),
+                    decltype(a_block_desc_transfer),
+                    padding_interval * sizeof(ADataType),
+                    padding_amount>(a_grid_desc_ak0_m_ak1,
+                                    make_multi_index(m_block_data_idx_on_grid,
+                                                     SplitKOffsetHack ? 0 : k_id * AK1Value),
+                                    a_block_desc_transfer,
+                                    make_multi_index(0, 0));
+            }
+        };
+
+        constexpr index_t VectorDimB = UseLdsTransposeB ? 1 : 2;
+
+        using b_thread_cluster_length =
+            decltype(MakeBThreadClusterLength_DirectLoad(get_device_arch()));
+
+        const auto get_b_blockwise_copy = [&]() {
+            if constexpr(!UseTdmB)
+            {
+                return ThreadGroupTensorSliceTransfer_DirectLoad<
+                    TileLoadThreadGroup,
+                    Sequence<BK0Number, NPerBlock, BK1Number>,
+                    b_thread_cluster_length,
+                    BBlockTransferThreadClusterArrangeOrder,
+                    BDataType,
+                    BDataType,
+                    decltype(b_grid_desc_bk0_n_bk1),
+                    decltype(b_block_desc_transfer),
+                    BBlockTransferSrcAccessOrder,
+                    BBlockTransferSrcVectorDim,
+                    VectorDimB,
+                    BBlockTransferSrcScalarPerVector,
+                    true>(
+                    b_grid_desc_bk0_n_bk1,
+                    make_multi_index(SplitKOffsetHack ? 0 : k_id, n_block_data_idx_on_grid, 0),
+                    b_block_desc_transfer,
+                    make_multi_index(0, 0, 0));
+            }
+            else
+            {
+                using access_length_seq =
+                    std::conditional_t<UseLdsTransposeB, Sequence<1, 0>, Sequence<0, 1>>;
+                constexpr index_t NumKPerLdsBlock = get_n_lds_banks(get_device_arch()) * 4 /
+                                                    (Base::NLdsRowSize * sizeof(BDataType));
+                constexpr index_t padding_interval_n =
+                    NumKPerLdsBlock <= 1 ? Base::NLdsRowSize : NumKPerLdsBlock * Base::NLdsRowSize;
+                constexpr index_t padding_interval =
+                    UseLdsTransposeB ? padding_interval_n : KPerBlock;
+                constexpr index_t padding_amount =
+                    UseLdsTransposeB ? NPerXdl * sizeof(BDataType) : 16;
+                // the descriptors that are not plain are loaded in gather mode: the rows are along
+                // the second dimension of B
+                static_assert(is_plain_tdm_descriptor_v<decltype(b_grid_desc_bk0_n_bk1)> ||
+                                  UseLdsTransposeB,
+                              "TDM gather of B needs the LDS transpose (N contiguous)");
+                // the gather transfer loads exactly the rows of the tile: no padded LDS row size
+                static_assert(is_plain_tdm_descriptor_v<decltype(b_grid_desc_bk0_n_bk1)> ||
+                                  Base::NLdsRowSize == NPerBlock,
+                              "TDM gather of B needs a power of two NPerBlock");
+                return ThreadGroupTensorSliceTransfer_TDM<
+                    TileLoadThreadGroup,
+                    Sequence<UseLdsTransposeB ? Base::NLdsRowSize : NPerBlock, KPerBlock>,
+                    access_length_seq,
+                    BDataType,
+                    BDataType,
+                    decltype(b_grid_desc_bk0_n_bk1),
+                    decltype(b_block_desc_transfer),
+                    padding_interval * sizeof(BDataType),
+                    padding_amount>(b_grid_desc_bk0_n_bk1,
+                                    make_multi_index(n_block_data_idx_on_grid,
+                                                     SplitKOffsetHack ? 0 : k_id * BK1Value),
+                                    b_block_desc_transfer,
+                                    make_multi_index(0, 0));
+            }
+        };
+
+        const auto load_wave_sync = [&]() {
+            wait_dscnt();
+            if constexpr(UseTdmB || UseTdmA)
+            {
+                __builtin_amdgcn_s_wait_tensorcnt(0);
+            }
+            block_sync_lds_direct_load();
+        };
+
+        if constexpr(MergeLoadWaves)
         {
-            constexpr index_t VectorDimA = UseLdsTransposeA ? 1 : 2;
+            // =====================================================================
+            // Load side setup: the transfers of the load waves.
+            // pipeline(a_blockwise_copy, b_blockwise_copy) runs what the load waves do with them
+            // (with the sync of the load waves, load_wave_sync).
+            // =====================================================================
+            const auto run_with_load_transfers = [&](auto&& pipeline) {
+                auto a_blockwise_copy = get_a_blockwise_copy();
+                auto b_blockwise_copy = get_b_blockwise_copy();
 
-            using a_thread_cluster_length =
-                decltype(MakeAThreadClusterLength_DirectLoad(get_device_arch()));
-
-            const auto get_a_blockwise_copy = [&]() {
-                if constexpr(!UseTdmA)
-                {
-                    return ThreadGroupTensorSliceTransfer_DirectLoad<
-                        TileLoadThreadGroup,
-                        Sequence<AK0Number, MPerBlock, AK1Number>,
-                        a_thread_cluster_length,
-                        ABlockTransferThreadClusterArrangeOrder,
-                        ADataType,
-                        ADataType,
-                        decltype(a_grid_desc_ak0_m_ak1),
-                        decltype(a_block_desc_transfer),
-                        ABlockTransferSrcAccessOrder,
-                        ABlockTransferSrcVectorDim,
-                        VectorDimA,
-                        ABlockTransferSrcScalarPerVector,
-                        true>(
-                        a_grid_desc_ak0_m_ak1,
-                        make_multi_index(SplitKOffsetHack ? 0 : k_id, m_block_data_idx_on_grid, 0),
-                        a_block_desc_transfer,
-                        make_multi_index(0, 0, 0));
-                }
-                else
-                {
-                    using access_length_seq =
-                        std::conditional_t<UseLdsTransposeA, Sequence<1, 0>, Sequence<0, 1>>;
-                    constexpr index_t NumKPerLdsBlock = get_n_lds_banks(get_device_arch()) * 4 /
-                                                        (Base::MLdsRowSize * sizeof(ADataType));
-                    constexpr index_t padding_interval_m =
-                        NumKPerLdsBlock <= 1 ? Base::MLdsRowSize
-                                             : NumKPerLdsBlock * Base::MLdsRowSize;
-                    constexpr index_t padding_interval =
-                        UseLdsTransposeA ? padding_interval_m : KPerBlock;
-                    constexpr index_t padding_amount =
-                        UseLdsTransposeA ? MPerXdl * sizeof(ADataType) : 16;
-
-                    return ThreadGroupTensorSliceTransfer_TDM<
-                        TileLoadThreadGroup,
-                        Sequence<UseLdsTransposeA ? Base::MLdsRowSize : MPerBlock, KPerBlock>,
-                        access_length_seq,
-                        ADataType,
-                        ADataType,
-                        decltype(a_grid_desc_ak0_m_ak1),
-                        decltype(a_block_desc_transfer),
-                        padding_interval * sizeof(ADataType),
-                        padding_amount>(a_grid_desc_ak0_m_ak1,
-                                        make_multi_index(m_block_data_idx_on_grid,
-                                                         SplitKOffsetHack ? 0 : k_id * AK1Value),
-                                        a_block_desc_transfer,
-                                        make_multi_index(0, 0));
-                }
+                pipeline(a_blockwise_copy, b_blockwise_copy);
             };
 
-            auto a_blockwise_copy = get_a_blockwise_copy();
-
-            constexpr index_t VectorDimB = UseLdsTransposeB ? 1 : 2;
-
-            using b_thread_cluster_length =
-                decltype(MakeBThreadClusterLength_DirectLoad(get_device_arch()));
-
-            const auto get_b_blockwise_copy = [&]() {
-                if constexpr(!UseTdmB)
-                {
-                    return ThreadGroupTensorSliceTransfer_DirectLoad<
-                        TileLoadThreadGroup,
-                        Sequence<BK0Number, NPerBlock, BK1Number>,
-                        b_thread_cluster_length,
-                        BBlockTransferThreadClusterArrangeOrder,
-                        BDataType,
-                        BDataType,
-                        decltype(b_grid_desc_bk0_n_bk1),
-                        decltype(b_block_desc_transfer),
-                        BBlockTransferSrcAccessOrder,
-                        BBlockTransferSrcVectorDim,
-                        VectorDimB,
-                        BBlockTransferSrcScalarPerVector,
-                        true>(
-                        b_grid_desc_bk0_n_bk1,
-                        make_multi_index(SplitKOffsetHack ? 0 : k_id, n_block_data_idx_on_grid, 0),
-                        b_block_desc_transfer,
-                        make_multi_index(0, 0, 0));
-                }
-                else
-                {
-                    using access_length_seq =
-                        std::conditional_t<UseLdsTransposeB, Sequence<1, 0>, Sequence<0, 1>>;
-                    constexpr index_t NumKPerLdsBlock = get_n_lds_banks(get_device_arch()) * 4 /
-                                                        (Base::NLdsRowSize * sizeof(BDataType));
-                    constexpr index_t padding_interval_n =
-                        NumKPerLdsBlock <= 1 ? Base::NLdsRowSize
-                                             : NumKPerLdsBlock * Base::NLdsRowSize;
-                    constexpr index_t padding_interval =
-                        UseLdsTransposeB ? padding_interval_n : KPerBlock;
-                    constexpr index_t padding_amount =
-                        UseLdsTransposeB ? NPerXdl * sizeof(BDataType) : 16;
-                    return ThreadGroupTensorSliceTransfer_TDM<
-                        TileLoadThreadGroup,
-                        Sequence<UseLdsTransposeB ? Base::NLdsRowSize : NPerBlock, KPerBlock>,
-                        access_length_seq,
-                        BDataType,
-                        BDataType,
-                        decltype(b_grid_desc_bk0_n_bk1),
-                        decltype(b_block_desc_transfer),
-                        padding_interval * sizeof(BDataType),
-                        padding_amount>(b_grid_desc_bk0_n_bk1,
-                                        make_multi_index(n_block_data_idx_on_grid,
-                                                         SplitKOffsetHack ? 0 : k_id * BK1Value),
-                                        b_block_desc_transfer,
-                                        make_multi_index(0, 0));
-                }
-            };
-
-            auto b_blockwise_copy = get_b_blockwise_copy();
-
-            auto block_sync_func = [&]() {
-                wait_dscnt();
-                if constexpr(UseTdmB || UseTdmA)
-                {
-                    __builtin_amdgcn_s_wait_tensorcnt(0);
-                }
-                block_sync_lds_direct_load();
-            };
-
-            GridwiseGemmLoad::template RunLoadWavePipeline<HasMainKBlockLoop, TailNum>(
-                a_grid_desc_ak0_m_ak1,
-                a_block_desc_transfer,
-                a_blockwise_copy,
-                a_grid_buf,
-                a_block_bufs,
-                a_block_slice_copy_step,
-                b_grid_desc_bk0_n_bk1,
-                b_block_desc_transfer,
-                b_blockwise_copy,
-                b_grid_buf,
-                b_block_bufs,
-                b_block_slice_copy_step,
-                num_k_block_main_loop,
-                block_sync_func);
-
-            // Match epilogue LDS syncs: RunEpilogue calls block_sync_lds() twice per
-            // SFC access iteration (once before VGPR->LDS, once before LDS->global).
-            // For !IsMxGemm, the SFC access count equals
-            // (MXdlPerWave / CShuffleMXdlPerWavePerShuffle) * (NXdlPerWave /
-            // CShuffleNXdlPerWavePerShuffle) because the M2/M4/N2 SFC dimensions have equal
-            // total and per-access lengths. See Base::GetCThreadWiseSpaceFillingCurve and
-            // RunEpilogue in gridwise_gemm_xdl_cshuffle_common.hpp.
-            static_assert(MXdlPerWave % CShuffleMXdlPerWavePerShuffle == 0 &&
-                              NXdlPerWave % CShuffleNXdlPerWavePerShuffle == 0,
-                          "CShuffle XdlPerWave must divide MXdlPerWave/NXdlPerWave");
-            constexpr index_t num_access = (MXdlPerWave / CShuffleMXdlPerWavePerShuffle) *
-                                           (NXdlPerWave / CShuffleNXdlPerWavePerShuffle);
-            static_for<0, 2 * num_access, 1>{}([&](auto) { block_sync_lds(); });
-        }
-        else if(TileMathThreadGroup::IsBelong())
-        {
+            // MFMA objects of the math waves
             auto blockwise_gemm = BlockwiseGemmXdlops_k0mk1_k0nk1_m0n0m1n1m2m3m4n2_loop_knm_v1<
                 TileMathThreadGroupSize,
                 ADataType,
@@ -1330,13 +1437,77 @@ struct GridwiseGemm_xdl_waveletmodel_cshuffle_conv_v3
 
             auto c_thread_buf = blockwise_gemm.GetCThreadBuffer();
 
-            GridwiseGemmMath::template RunMathWavePipeline<HasMainKBlockLoop, TailNum>(
-                a_block_bufs,
-                b_block_bufs,
-                blockwise_gemm,
-                c_thread_buf,
-                num_k_block_main_loop,
-                barrier);
+            // =================================================================
+            // No wave specialization: all the threads are math threads, the first TileLoad of them
+            // also issue the loads
+            // =================================================================
+            if constexpr(UsePerGroupNamedBarrier)
+            {
+                // the group of the wave is wave uniform: select the GEMM instantiation of the group
+                // once, outside the loop
+                if(TileLoadThreadGroup::IsBelong())
+                {
+                    run_with_load_transfers([&](auto& a_blockwise_copy, auto& b_blockwise_copy) {
+                        GridwiseGemmMerged::template RunLoadAndMathWave<HasMainKBlockLoop, TailNum>(
+                            a_grid_desc_ak0_m_ak1,
+                            a_block_desc_transfer,
+                            a_blockwise_copy,
+                            a_grid_buf,
+                            a_block_bufs,
+                            a_block_slice_copy_step,
+                            b_grid_desc_bk0_n_bk1,
+                            b_block_desc_transfer,
+                            b_blockwise_copy,
+                            b_grid_buf,
+                            b_block_bufs,
+                            b_block_slice_copy_step,
+                            blockwise_gemm,
+                            c_thread_buf,
+                            num_k_block_main_loop,
+                            load_wave_sync,
+                            barrier.At(I0),
+                            true);
+                    });
+                }
+                else
+                {
+                    GridwiseGemmMath::template RunMathWavePipeline<HasMainKBlockLoop, TailNum>(
+                        a_block_bufs,
+                        b_block_bufs,
+                        blockwise_gemm,
+                        c_thread_buf,
+                        num_k_block_main_loop,
+                        barrier.At(I1));
+                }
+            }
+            else
+            {
+                // One loop for every wave: the transfers exist in all the waves (only the load
+                // waves use them) and the load work of the pipeline is behind a wave uniform branch
+                const bool is_load_wave =
+                    __builtin_amdgcn_readfirstlane(TileLoadThreadGroup::IsBelong());
+                run_with_load_transfers([&](auto& a_blockwise_copy, auto& b_blockwise_copy) {
+                    GridwiseGemmMerged::template RunLoadAndMathWave<HasMainKBlockLoop, TailNum>(
+                        a_grid_desc_ak0_m_ak1,
+                        a_block_desc_transfer,
+                        a_blockwise_copy,
+                        a_grid_buf,
+                        a_block_bufs,
+                        a_block_slice_copy_step,
+                        b_grid_desc_bk0_n_bk1,
+                        b_block_desc_transfer,
+                        b_blockwise_copy,
+                        b_grid_buf,
+                        b_block_bufs,
+                        b_block_slice_copy_step,
+                        blockwise_gemm,
+                        c_thread_buf,
+                        num_k_block_main_loop,
+                        load_wave_sync,
+                        barrier,
+                        is_load_wave);
+                });
+            }
 
             Base::template RunEpilogue<CGlobalMemoryDataOperation, false, true>(
                 blockwise_gemm,
@@ -1347,6 +1518,88 @@ struct GridwiseGemm_xdl_waveletmodel_cshuffle_conv_v3
                 p_shared_0,
                 p_c_grid,
                 c_element_op);
+        }
+        else
+        {
+            // =====================================================================
+            // Wave specialization
+            // =====================================================================
+            if(TileLoadThreadGroup::IsBelong())
+            {
+                auto a_blockwise_copy = get_a_blockwise_copy();
+                auto b_blockwise_copy = get_b_blockwise_copy();
+
+                GridwiseGemmLoad::template RunLoadWavePipeline<HasMainKBlockLoop, TailNum>(
+                    a_grid_desc_ak0_m_ak1,
+                    a_block_desc_transfer,
+                    a_blockwise_copy,
+                    a_grid_buf,
+                    a_block_bufs,
+                    a_block_slice_copy_step,
+                    b_grid_desc_bk0_n_bk1,
+                    b_block_desc_transfer,
+                    b_blockwise_copy,
+                    b_grid_buf,
+                    b_block_bufs,
+                    b_block_slice_copy_step,
+                    num_k_block_main_loop,
+                    load_wave_sync);
+
+                // Match epilogue LDS syncs: RunEpilogue calls block_sync_lds() twice per
+                // SFC access iteration (once before VGPR->LDS, once before LDS->global).
+                // For !IsMxGemm, the SFC access count equals
+                // (MXdlPerWave / CShuffleMXdlPerWavePerShuffle) * (NXdlPerWave /
+                // CShuffleNXdlPerWavePerShuffle) because the M2/M4/N2 SFC dimensions have equal
+                // total and per-access lengths. See Base::GetCThreadWiseSpaceFillingCurve and
+                // RunEpilogue in gridwise_gemm_xdl_cshuffle_common.hpp.
+                static_assert(MXdlPerWave % CShuffleMXdlPerWavePerShuffle == 0 &&
+                                  NXdlPerWave % CShuffleNXdlPerWavePerShuffle == 0,
+                              "CShuffle XdlPerWave must divide MXdlPerWave/NXdlPerWave");
+                constexpr index_t num_access = (MXdlPerWave / CShuffleMXdlPerWavePerShuffle) *
+                                               (NXdlPerWave / CShuffleNXdlPerWavePerShuffle);
+                static_for<0, 2 * num_access, 1>{}([&](auto) { block_sync_lds(); });
+            }
+            else if(TileMathThreadGroup::IsBelong())
+            {
+                auto blockwise_gemm = BlockwiseGemmXdlops_k0mk1_k0nk1_m0n0m1n1m2m3m4n2_loop_knm_v1<
+                    TileMathThreadGroupSize,
+                    ADataType,
+                    BDataType,
+                    AccDataType,
+                    decltype(a_block_desc_ak0_m_ak1),
+                    decltype(b_block_desc_bk0_n_bk1),
+                    MPerXdl,
+                    NPerXdl,
+                    MXdlPerWave,
+                    NXdlPerWave,
+                    KPack,
+                    ComputeTypeA,
+                    ComputeTypeB,
+                    true,
+                    true,
+                    UseLdsTransposeA,
+                    UseLdsTransposeB>{};
+
+                auto c_thread_buf = blockwise_gemm.GetCThreadBuffer();
+
+                GridwiseGemmMath::template RunMathWavePipeline<HasMainKBlockLoop, TailNum>(
+                    a_block_bufs,
+                    b_block_bufs,
+                    blockwise_gemm,
+                    c_thread_buf,
+                    num_k_block_main_loop,
+                    barrier);
+
+                Base::template RunEpilogue<CGlobalMemoryDataOperation, false, true>(
+                    blockwise_gemm,
+                    c_grid_desc_mblock_mperblock_nblock_nperblock,
+                    c_thread_buf,
+                    block_m_id,
+                    block_n_id,
+                    p_shared_0,
+                    p_c_grid,
+                    c_element_op);
+            }
         }
     }
 
@@ -1371,7 +1624,29 @@ struct GridwiseGemm_xdl_waveletmodel_cshuffle_conv_v3
                                const index_t k_batch     = 1,
                                const index_t block_idx_x = static_cast<index_t>(blockIdx.x))
     {
-        if constexpr(UseNamedBarrier)
+        if constexpr(UsePerGroupNamedBarrier)
+        {
+            __shared__ typename LoadBarrierType::barrier_t barrier_lds_load;
+            __shared__ typename ComputeBarrierType::barrier_t barrier_lds_compute;
+            const NamedBarrierType barrier = make_tuple(LoadBarrierType(&barrier_lds_load),
+                                                        ComputeBarrierType(&barrier_lds_compute));
+
+            Run_<HasMainKBlockLoop, CGlobalMemoryDataOperation, TailNum, SplitKOffsetHack>(
+                p_a_grid,
+                p_b_grid,
+                p_c_grid,
+                p_shared_0,
+                p_shared_1,
+                problem,
+                a_grid_desc_ak0_m_ak1,
+                b_grid_desc_bk0_n_bk1,
+                c_grid_desc_mblock_mperblock_nblock_nperblock,
+                barrier,
+                k_id,
+                k_batch,
+                block_idx_x);
+        }
+        else if constexpr(UseSingleNamedBarrier)
         {
             __shared__ typename NamedBarrierType::barrier_t barrier_lds;
             NamedBarrierType barrier(&barrier_lds);

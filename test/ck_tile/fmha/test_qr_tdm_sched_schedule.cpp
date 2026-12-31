@@ -423,10 +423,30 @@ constexpr bool CheckSplitSoftmax()
             ++part2;
             ++phase;
         });
-    valid &= part01 == 1 && part2 == 1 && wait_v == static_cast<int>(Mode::kDeferTensorReady);
+    valid &= part01 == 1 && part2 == 1 &&
+             wait_v == static_cast<int>(Mode::kDeferTensorReady && !Mode::kFuseNextKBarrier);
     for(int count : rescale)
         valid &= count ==
                  static_cast<int>(Mode::kEarlyOutputRescale || Mode::kPostSoftmaxFragmentRescale);
+
+    int next_k_phase  = 0;
+    int next_k_wait_v = 0;
+    int next_k_sync   = 0;
+    Schedule::template RunNextK<Mode>(
+        [&] {
+            valid &= next_k_phase++ == 0 && next_k_sync == 0;
+            ++next_k_wait_v;
+        },
+        [&] {
+            valid &= next_k_wait_v ==
+                     static_cast<int>(Mode::kDeferTensorReady && Mode::kFuseNextKBarrier);
+            ++next_k_sync;
+            ++next_k_phase;
+        });
+    valid &=
+        next_k_sync == 1 &&
+        next_k_wait_v == static_cast<int>(Mode::kDeferTensorReady && Mode::kFuseNextKBarrier) &&
+        (wait_v + next_k_wait_v) == static_cast<int>(Mode::kDeferTensorReady);
     return valid;
 }
 
@@ -516,12 +536,13 @@ constexpr bool CheckRows()
 template <typename Mode>
 constexpr bool CheckPlacementOrder()
 {
-    using Schedule            = typename Mode::SelectedPolicy::Schedule;
-    using Geometry            = typename Mode::Geometry;
-    using Executor            = ck_tile::FmhaTdmSchedPlacementExecutor<Schedule, Mode>;
-    using Point               = ck_tile::FmhaTdmSchedSchedulePoint;
-    bool valid                = true;
-    constexpr bool read_first = Geometry::kHeadDimQK == 64;
+    using Schedule = typename Mode::SelectedPolicy::Schedule;
+    using Geometry = typename Mode::Geometry;
+    using Executor = ck_tile::FmhaTdmSchedPlacementExecutor<Schedule, Mode>;
+    using Point    = ck_tile::FmhaTdmSchedSchedulePoint;
+    bool valid     = true;
+    constexpr bool read_first =
+        Geometry::kM == 128 && Geometry::kHeadDimQK == 64 && Geometry::kN == 64;
 
     ck_tile::static_for<0, Geometry::kQkStages, 1>{}([&](auto stage) {
         constexpr int s = decltype(stage)::value;
@@ -665,7 +686,17 @@ using Configs = ::testing::Types<
     ScheduleConfig<
         typename ck_tile::test::Model<192, false, false, true, ck_tile::bf16_t, 64>::Problem>,
     ScheduleConfig<
+        typename ck_tile::test::Model<64, true, true, true, ck_tile::bf16_t, 256, 64, 64>::Problem>,
+    ScheduleConfig<typename ck_tile::test::
+                       Model<128, true, true, true, ck_tile::bf16_t, 256, 128, 64>::Problem>,
+    ScheduleConfig<
         typename ck_tile::test::Model<192, true, true, true, ck_tile::half_t, 64>::Problem>,
+    ScheduleConfig<typename ck_tile::test::
+                       Model<192, true, true, true, ck_tile::bf16_t, 64, 128, 64>::Problem>,
+    ScheduleConfig<typename ck_tile::test::
+                       Model<192, true, true, true, ck_tile::bf16_t, 128, 128, 64>::Problem>,
+    ScheduleConfig<
+        typename ck_tile::test::Model<192, true, true, true, ck_tile::bf16_t, 96>::Problem>,
     ScheduleConfig<typename ck_tile::test::Model<192, false, false, true>::Problem>,
     ScheduleConfig<typename ck_tile::test::Model<192, true, true, true, ck_tile::half_t>::Problem>>;
 
@@ -683,6 +714,55 @@ TYPED_TEST(QrTdmSchedSchedule, SoftmaxAndRescaleOwnership)
 {
     EXPECT_TRUE(CheckSplitSoftmax<typename TypeParam::Mode>());
 }
+
+template <typename BasePolicy>
+struct UnfusedNextKBarrierPolicy : BasePolicy
+{
+    template <typename>
+    static constexpr bool FuseNextKBarrier()
+    {
+        return false;
+    }
+};
+
+template <typename BasePolicy>
+struct ForcedFuseNextKBarrierPolicy : BasePolicy
+{
+    template <typename>
+    static constexpr bool FuseNextKBarrier()
+    {
+        return true;
+    }
+};
+
+TEST(QrTdmSchedSplitSoftmaxBarrier, DeferredWaitVRunsOnlyWhenNextKBarrierIsNotFused)
+{
+    using D128Problem = typename ck_tile::test::Model<128>::Problem;
+    using D128Policy  = ck_tile::FmhaTdmSchedPolicyFor<D128Problem>;
+    using FusedMode   = ck_tile::FmhaTdmSchedMode<D128Problem, D128Policy>;
+    using UnfusedMode =
+        ck_tile::FmhaTdmSchedMode<D128Problem, UnfusedNextKBarrierPolicy<D128Policy>>;
+    using D64N64Problem =
+        typename ck_tile::test::Model<64, false, false, true, ck_tile::bf16_t, 64, 64>::Problem;
+    using D64N64Policy  = ck_tile::FmhaTdmSchedPolicyFor<D64N64Problem>;
+    using ReadFirstMode = ck_tile::FmhaTdmSchedMode<D64N64Problem, D64N64Policy>;
+    using IllegalReadFirstFuseMode =
+        ck_tile::FmhaTdmSchedMode<D64N64Problem, ForcedFuseNextKBarrierPolicy<D64N64Policy>>;
+
+    static_assert(FusedMode::kDeferTensorReady && FusedMode::kFuseNextKBarrier);
+    static_assert(UnfusedMode::kDeferTensorReady && !UnfusedMode::kFuseNextKBarrier);
+    static_assert(!ReadFirstMode::kDeferTensorReady && !ReadFirstMode::kFuseNextKBarrier);
+    static_assert(!IllegalReadFirstFuseMode::kDeferTensorReady &&
+                  IllegalReadFirstFuseMode::kFuseNextKBarrier &&
+                  !IllegalReadFirstFuseMode::kIsLegal);
+    static_assert(CheckSplitSoftmax<FusedMode>());
+    static_assert(CheckSplitSoftmax<UnfusedMode>());
+    static_assert(CheckSplitSoftmax<ReadFirstMode>());
+    EXPECT_TRUE(CheckSplitSoftmax<FusedMode>());
+    EXPECT_TRUE(CheckSplitSoftmax<UnfusedMode>());
+    EXPECT_TRUE(CheckSplitSoftmax<ReadFirstMode>());
+}
+
 TYPED_TEST(QrTdmSchedSchedule, EveryReadWmmaAndFenceExecutesOnce)
 {
     EXPECT_TRUE(CheckRows<typename TypeParam::Mode>());
@@ -697,6 +777,8 @@ using D192Configs = ::testing::Types<
         typename ck_tile::test::Model<192, false, false, true, ck_tile::bf16_t, 64>::Problem>,
     ScheduleConfig<
         typename ck_tile::test::Model<192, true, true, true, ck_tile::half_t, 64>::Problem>,
+    ScheduleConfig<
+        typename ck_tile::test::Model<192, true, true, true, ck_tile::bf16_t, 96>::Problem>,
     ScheduleConfig<typename ck_tile::test::Model<192, false, false, true>::Problem>,
     ScheduleConfig<typename ck_tile::test::Model<192, true, true, true, ck_tile::half_t>::Problem>>;
 

@@ -33,16 +33,16 @@
  * Layout is fixed by the compiled-in ALayout/BLayout/CLayout (rcr: A row-major
  * [M,K], B col-major [K,N] == [N,K] storage, C row-major [M,N]). K is a whole
  * number of storage elements (any K for fp8, even for fp4, a multiple of 16 for fp6);
- * the last E8M0 scale covers the K % 32 values left. TDM V1/V2 and comp_tdm_scheduled
- * check the K they run themselves; the other pipelines take K a multiple of the tile K
- * (and of 128 on gfx1250).
+ * the last E8M0 scale covers the K % 32 values left. TDM V1/V2, comp_tdm_scheduled and
+ * comp_tdm_ring check the K they run themselves; the other pipelines take K a multiple of the
+ * tile K (and of 128 on gfx1250).
  * v1 scope: k_batch == 1 (no split-K).
  *
  * The scale pre-shuffle mirrors mx_gemm_profiler.hpp: pack params are derived
  * from SelectedKernel tile dims at compile time (not hardcoded). On gfx1250 it
  * also pads each row to whole int32 scale packs, every padding scale 0x00, for the
  * K tails of TDM V1/V2 (the profiler takes K a multiple of 128 there). A
- * SelectedKernel with KMajorScales (comp_tdm_scheduled) skips that pre-shuffle and
+ * SelectedKernel with KMajorScales (comp_tdm_scheduled, comp_tdm_ring) skips that pre-shuffle and
  * takes K-major scales, [ceil(K/128)][MN][4], which only this library builds (the
  * profiler has no K-major path), and checks K itself.
  */
@@ -100,6 +100,19 @@ struct has_problem_check<Kernel,
 
 template <typename Kernel>
 inline constexpr bool has_problem_check_v = has_problem_check<Kernel>::value;
+
+// The K period of a pipeline whose K rule spans several K tiles (comp_tdm_ring's kPeriodK: the K
+// of an instance without a K tail is a multiple of it), else 1.
+template <typename Kernel, typename = void>
+struct pipeline_k_period : std::integral_constant<ck_tile::long_index_t, 1>
+{
+};
+
+template <typename Kernel>
+struct pipeline_k_period<Kernel, std::void_t<decltype(Kernel::Pipeline::kPeriodK)>>
+    : std::integral_constant<ck_tile::long_index_t, Kernel::Pipeline::kPeriodK>
+{
+};
 
 #ifdef CK_TILE_SINGLE_KERNEL_INCLUDE
 // The scale pre-shuffle pack params of a kernel, derived from its tile dims at compile time,
@@ -519,8 +532,9 @@ int dispatcher_run_mx_gemm(const void* A,
 /**
  * The smallest K' >= K that this kernel runs for an M x N x K' problem, as far as the host can
  * tell without a device: a whole number of A and B storage elements that passes the bridge's
- * checks and, for comp_tdm_scheduled and TDM V1/V2, the kernel's own K checks. A caller pads K to
- * it with zero A and B values past K (and finite scales), which leaves C unchanged.
+ * checks and, for comp_tdm_scheduled, comp_tdm_ring and TDM V1/V2, the kernel's own K checks. A
+ * caller pads K to it with zero A and B values past K (and finite scales), which leaves C
+ * unchanged.
  *
  * Returns K', -2 if there is none within the kernel's limits (it refuses the problem for a reason
  * a larger K does not remove, such as M, N or a 2^31 offset limit), or -1 for bad arguments.
@@ -536,10 +550,12 @@ int dispatcher_mx_run_k(int M, int N, int K)
     if(M <= 0 || N <= 0 || K <= 0)
         return -1;
     constexpr ck_tile::long_index_t pack = ck_tile::numeric_traits<ADataType>::PackedSize;
-    // Every K rule repeats with a period of lcm(128, TileK): the int32 scale packs, the whole K
-    // tiles and the K tail in 128-wide steps. A K shorter than the K tile may need to grow to it.
+    // Every K rule repeats with a period of lcm(128, TileK, the pipeline's K period): the int32
+    // scale packs, the whole K tiles, the K tail in 128-wide steps and comp_tdm_ring's period. A
+    // K shorter than the K tile may need to grow to it.
     constexpr ck_tile::long_index_t period =
-        std::lcm(ck_tile::long_index_t{128}, ck_tile::long_index_t{SelectedKernel::TileK});
+        std::lcm(std::lcm(ck_tile::long_index_t{128}, ck_tile::long_index_t{SelectedKernel::TileK}),
+                 pipeline_k_period<SelectedKernel>::value);
     const ck_tile::long_index_t last =
         ck_tile::integer_least_multiple(
             std::max(ck_tile::long_index_t{K}, ck_tile::long_index_t{SelectedKernel::TileK}),

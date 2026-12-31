@@ -783,7 +783,7 @@ fmha_batch_prefill_select_kv_load_mode(ck_tile::index_t page_block_size,
 }
 
 template <typename FmhaKernel>
-auto fmha_fwd_create_kargs_and_grids(fmha_fwd_args args)
+auto fmha_fwd_create_kargs_and_grids(fmha_fwd_args args, const ck_tile::stream_config& s = {})
 {
     assert(args.nhead_q % args.nhead_k == 0);
     auto kargs = [&] {
@@ -851,6 +851,9 @@ auto fmha_fwd_create_kargs_and_grids(fmha_fwd_args args)
                                              args.num_head_q_total,
                                              args.head_start,
                                              args.batch,
+                                             args.max_seqlen_q,
+                                             args.seqlen_k,
+                                             s.stream_id_,
                                              args.uniform_seqlens);
         }
         else
@@ -915,7 +918,8 @@ auto fmha_fwd_create_kargs_and_grids(fmha_fwd_args args)
                                              args.cu_seqlen_k_ptr,
                                              args.sink_ptr,
                                              args.num_head_q_total,
-                                             args.head_start);
+                                             args.head_start,
+                                             s.stream_id_);
         }
     }();
     if constexpr(FmhaKernel::kStoreMaxLogits)
@@ -938,23 +942,15 @@ auto fmha_fwd_create_kargs_and_grids(fmha_fwd_args args)
             // (group mode's seqlen_k is the batches' total)
             kargs.persistent_balance = FmhaKernel::PersistentBalance(
                 args.seqlen_k / ck_tile::max(args.batch, 1), args.uniform_seqlens);
-            dim3 grids = FmhaKernel::PersistentGridSize(args.batch, args.nhead_q);
-            // a one-round grid of four workgroups a CU: its quarters taken as the launch
-            // generations, as measured on gfx1250 (see run_persistent_)
-            if(FmhaKernel::FmhaPipeline::kBlockPerCu == 4 &&
-               static_cast<ck_tile::index_t>(grids.x) == 4 * FmhaKernel::NumCus())
-                kargs.persistent_generation = FmhaKernel::NumCus();
+            dim3 grids                  = FmhaKernel::PersistentGridSize(args.batch, args.nhead_q);
+            kargs.persistent_generation = FmhaKernel::PersistentGeneration(grids);
             return ck_tile::make_tuple(kargs, grids);
         }
         else
         {
             if(args.broadcast_q)
                 kargs.seqlen_q = args.max_seqlen_q; // the Q block's rows
-            dim3 grids = FmhaKernel::GridSize(args.batch,
-                                              args.nhead_q,
-                                              args.max_seqlen_q,
-                                              args.hdim_v,
-                                              args.seqlen_k_ptr != nullptr);
+            dim3 grids = FmhaKernel::GridSize(args.batch, args.max_seqlen_q, kargs);
             return ck_tile::make_tuple(kargs, grids);
         }
     }
@@ -1026,7 +1022,7 @@ inline bool fmha_fwd_can_merge_head_groups(const fmha_fwd_args& a,
 }
 
 template <typename FmhaKernel>
-auto fmha_fwd_v3_create_kargs_and_grids(fmha_fwd_args args)
+auto fmha_fwd_v3_create_kargs_and_grids(fmha_fwd_args args, const ck_tile::stream_config& = {})
 {
     if(args.max_logits_ptr != nullptr)
     {

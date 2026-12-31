@@ -95,10 +95,12 @@ void preShuffleScaleBuffer_gfx1250(const ScaleType* src,
 /// loads: pack kp of MIter mi in block blk and K tile kt comes from row
 /// blk * tile + mi * span + r0, scale columns (kt * tile_k / 128 + kp) * 4 .. + 3.
 ///
-/// A partial last K tile (Policy::kReadAheadAnyK) is padded with scale 1.0 (E8M0 127), applied to
-/// the zeros the pipeline loads past K. With `lds_tail` (Pipeline::kMxScaleLdsActive) the buffer
-/// ends with one more K tile of one block, 0x00 bytes (finite: ScaleType{} is the NaN encoding),
-/// which the last scale fill reads.
+/// Every row block holds whole K tiles: a partial last K tile (any swizzled configuration, with
+/// kMxScaleLds or kMxScaleWide) is padded with scale 1.0 (E8M0 127), applied to the zeros the
+/// pipeline loads past K. The caller passes natural scale rows of `ks` bytes, ceil(K / 32) scales
+/// padded to a multiple of 4 with a finite scale. With `lds_tail` (Pipeline::kMxScaleLdsActive) the
+/// buffer ends with one more K tile of one block, 0x00 bytes (finite: ScaleType{} is the NaN
+/// encoding), which the last scale fill reads.
 ///
 /// @param rows      M (A scales) or N (B scales), padded to a multiple of `tile`
 /// @param tile      the block tile M or N

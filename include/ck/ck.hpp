@@ -97,7 +97,7 @@
 #define CK_BUFFER_RESOURCE_3RD_DWORD 0
 #elif defined(__SPIRV__) // SPIR-V: dynamically select via ZCFS at runtime
 #define CK_BUFFER_RESOURCE_3RD_DWORD                                                               \
-    (__builtin_amdgcn_processor_is("gfx1250")                                                      \
+    ((__builtin_amdgcn_processor_is("gfx1250") || __builtin_amdgcn_processor_is("gfx1251"))        \
          ? 0                                                                                       \
          : ((__builtin_amdgcn_processor_is("gfx1100") ||                                           \
              __builtin_amdgcn_processor_is("gfx1101") ||                                           \
@@ -114,6 +114,7 @@
                 : ((__builtin_amdgcn_processor_is("gfx1030") ||                                    \
                     __builtin_amdgcn_processor_is("gfx1031") ||                                    \
                     __builtin_amdgcn_processor_is("gfx1032") ||                                    \
+                    __builtin_amdgcn_processor_is("gfx1033") ||                                    \
                     __builtin_amdgcn_processor_is("gfx1034") ||                                    \
                     __builtin_amdgcn_processor_is("gfx1035") ||                                    \
                     __builtin_amdgcn_processor_is("gfx1036"))                                      \
@@ -345,6 +346,13 @@
 
 // workaround: compiler issue on gfx950
 #define CK_WORKAROUND_BF16_TO_FP8_CONVERSION 1
+
+// workaround: compiler issue on gfx125, SGPR allocation around a spill reuses the registers that
+// hold the D and E pointers of GridwiseGemmMultipleD_xdl_cshuffle kernels (see
+// IsMiscompiledOnGfx125)
+#ifndef CK_WORKAROUND_GFX125_MULTIPLE_D_SGPR_SPILL
+#define CK_WORKAROUND_GFX125_MULTIPLE_D_SGPR_SPILL 1
+#endif
 
 // denorm test fix, necessary for gfx90a
 #ifndef CK_GFX90A_DENORM_WORKAROUND
