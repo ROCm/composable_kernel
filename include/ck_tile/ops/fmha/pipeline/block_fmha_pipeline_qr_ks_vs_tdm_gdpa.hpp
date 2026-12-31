@@ -2089,9 +2089,16 @@ struct BlockFmhaPipelineQRKSVSTdmGdpa
                                   [[maybe_unused]] const QrTdmGdpaPairMask& pair_mask   = {},
                                   bool_constant<kBatchRun>                              = {},
                                   [[maybe_unused]] bool keys_staged                     = false,
-                                  [[maybe_unused]] bool later_batch = false) const
+                                  bool later_batch = false) const
     {
         using Layout = typename Policy::template LdsArenaLayout<Problem>;
+
+        // Queued writes of the workgroup that had this LDS before must be in the LDS banks ahead
+        // of the first transfer (see lds_flush): the flush goes out first, a dword a wave, and
+        // passes under the set-up below.
+        if(!later_batch)
+            lds_flush_issue(static_cast<const uint32_t*>(smem_arena) +
+                            amd_wave_read_first_lane(static_cast<index_t>(get_warp_id())));
 
         constexpr auto gemm_0 = Policy::template GetQKBlockGemm<Problem>();
         constexpr auto gemm_1 = Policy::template GetPVBlockGemm<Problem>();
@@ -3058,6 +3065,8 @@ struct BlockFmhaPipelineQRKSVSTdmGdpa
             }
         }
 
+        // (the entry flush, ahead of the first transfer)
+        lds_flush_wait();
         if constexpr(kHeadTeams)
         {
             // A head a team: every team walks the workgroup's query tiles, on its head, and

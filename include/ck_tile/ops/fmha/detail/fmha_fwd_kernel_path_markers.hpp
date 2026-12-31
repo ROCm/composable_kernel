@@ -107,6 +107,19 @@ using has_persistent_items = decltype(T::kPersistent);
 template <typename T>
 using has_head_cluster = decltype(T::kHeadCluster);
 
+template <typename T>
+using has_scale_arg = decltype(T::ScaleArg(0.f));
+
+// The softmax scale for the kernel arguments: a pipeline's ScaleArg may bound it.
+template <typename T>
+CK_TILE_HOST constexpr float pipeline_scale_arg(float scale_s)
+{
+    if constexpr(is_detected<has_scale_arg, T>::value)
+        return T::ScaleArg(scale_s);
+    else
+        return scale_s;
+}
+
 // get's value of T (get takes a null const T* for the type) where Has detects T's member,
 // else fallback.
 template <template <typename> class Has, typename T, typename Value, typename Get>

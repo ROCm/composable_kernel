@@ -979,10 +979,11 @@ struct FmhaFwdKernel
                      nhead_ratio_qk,
 #if CK_TILE_FMHA_FWD_FAST_EXP2
                      detail::ignore_fast_exp2_v<FmhaPipeline>
-                         ? scale_s
-                         : static_cast<float>(scale_s * ck_tile::log2e_v<>),
+                         ? detail::pipeline_scale_arg<FmhaPipeline>(scale_s)
+                         : static_cast<float>(detail::pipeline_scale_arg<FmhaPipeline>(scale_s) *
+                                              ck_tile::log2e_v<>),
 #else
-                     scale_s,
+                     detail::pipeline_scale_arg<FmhaPipeline>(scale_s),
 #endif
                      stride_q,
                      stride_k,
@@ -1477,10 +1478,11 @@ struct FmhaFwdKernel
                      nhead_ratio_qk,
 #if CK_TILE_FMHA_FWD_FAST_EXP2
                      detail::ignore_fast_exp2_v<FmhaPipeline>
-                         ? scale_s
-                         : static_cast<float>(scale_s * ck_tile::log2e_v<>),
+                         ? detail::pipeline_scale_arg<FmhaPipeline>(scale_s)
+                         : static_cast<float>(detail::pipeline_scale_arg<FmhaPipeline>(scale_s) *
+                                              ck_tile::log2e_v<>),
 #else
-                     scale_s,
+                     detail::pipeline_scale_arg<FmhaPipeline>(scale_s),
 #endif
                      stride_q,
                      stride_k,

@@ -1060,15 +1060,15 @@ TEST_P(QrTdmPingPongHeadCluster, DataTypeConfig)
     }
 }
 
-// A score scale that underflows to 0 with the descales makes every score 0: attention is
+// A score scale of 0 (an fp8 one may underflow with the descales) makes every score 0: attention is
 // uniform over the unmasked keys, with masked scores and the -inf initial row max in the
 // softmax.
-class Fp8ZeroScale : public TestWithParam<std::tuple<int, int, const char*>>
+class PingPongZeroScale : public TestWithParam<std::tuple<int, int, const char*>>
 {
 };
 
 INSTANTIATE_TEST_SUITE_P(TestCkTileFmhaFwd,
-                         Fp8ZeroScale,
+                         PingPongZeroScale,
                          // hdim, seqlen_q, mask: the 16-row tiles, and the 128-row tile's
                          // head-padded instances
                          Values(std::tuple{128, 1, "0"},
@@ -1079,9 +1079,13 @@ INSTANTIATE_TEST_SUITE_P(TestCkTileFmhaFwd,
                                 std::tuple{112, 256, "1"},
                                 std::tuple{112, 256, "t:100,20"}));
 
-TEST_P(Fp8ZeroScale, DataTypeConfig)
+TEST_P(PingPongZeroScale, DataTypeConfig)
 {
-    if constexpr(ck_tile::is_any_of<DataTypeConfig, FmhaFwdFp8, FmhaFwdFp8Bf16>::value)
+    if constexpr(ck_tile::is_any_of<DataTypeConfig,
+                                    FmhaFwdFp16,
+                                    FmhaFwdBf16,
+                                    FmhaFwdFp8,
+                                    FmhaFwdFp8Bf16>::value)
     {
         if(!ck_tile::is_gfx125_supported())
             GTEST_SKIP() << "qr_tdm_pingpong is only supported on gfx1250";

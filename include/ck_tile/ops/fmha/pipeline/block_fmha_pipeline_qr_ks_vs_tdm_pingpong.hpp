@@ -757,9 +757,19 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
     // that underflows) makes every score 0, but 0 times a masked score or the initial row max
     // (-inf) would be NaN: the smallest normal number keeps those -inf and the scores at 0.
     // Scores that carry the scale (kScaledScores) are never multiplied by it in the exponent.
+    // The host floors the scale of the kernel arguments (ScaleArg), so only the fp8 scales, into
+    // which the kernel folds the descales, are floored here: the floored copy takes a scalar
+    // register over the whole kernel.
+    CK_TILE_HOST static constexpr float ScaleArg(float scale_s)
+    {
+        if constexpr(kIsSoftmax && !kScaledScores)
+            return max(scale_s, numeric<float>::min());
+        else
+            return scale_s;
+    }
     CK_TILE_DEVICE static float ExponentScale(float scale_s)
     {
-        if constexpr(kScaledScores)
+        if constexpr(kScaledScores || !kFp8P)
             return scale_s;
         else
             return max(scale_s, numeric<float>::min());
@@ -1794,6 +1804,13 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
                           kM0 == BiasDramBlockWindowTmp{}.get_window_lengths()[I0] &&
                           kN0 == BiasDramBlockWindowTmp{}.get_window_lengths()[I1],
                       "wrong!");
+        // The LDS may hold queued writes of the workgroup that had it before: they must be in
+        // the LDS banks ahead of the wave's first transfer (see lds_flush). The flush goes out
+        // first, a dword a wave, and its round trip passes under the set-up below. RunItems
+        // flushes for the carried transfers.
+        if constexpr(!Carry::kEnabled)
+            lds_flush_issue(static_cast<const uint32_t*>(smem_arena) +
+                            amd_wave_read_first_lane(static_cast<index_t>(get_warp_id())));
         scale_s = ExponentScale(scale_s);
 
         // Block GEMM
@@ -1912,12 +1929,9 @@ struct BlockFmhaPipelineQRKSVSTdmPingPong
                              {0, 0},
                              Policy::template MakeQRegTileDistribution<Problem>());
 
-        // The LDS may hold queued writes of the workgroup that had it before: they must be in
-        // the LDS banks ahead of the wave's first transfer (see lds_flush). RunItems does it
-        // for the carried transfers.
         if constexpr(!Carry::kEnabled)
         {
-            lds_flush(smem_arena);
+            lds_flush_wait();
             IssueTileTdm(tdm_config_q, q_lds_store_window, q_dram_window);
         }
 

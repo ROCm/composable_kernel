@@ -514,9 +514,10 @@ struct FmhaFwdSplitKVKernel
                      nhead_ratio_qk,
                      num_splits,
 #if CK_TILE_FMHA_FWD_FAST_EXP2
-                     static_cast<float>(scale_s * ck_tile::log2e_v<>),
+                     static_cast<float>(detail::pipeline_scale_arg<FmhaPipeline>(scale_s) *
+                                        ck_tile::log2e_v<>),
 #else
-                     scale_s,
+                     detail::pipeline_scale_arg<FmhaPipeline>(scale_s),
 #endif
                      stride_q,
                      stride_k,
@@ -656,9 +657,10 @@ struct FmhaFwdSplitKVKernel
                      nhead_ratio_qk,
                      num_splits,
 #if CK_TILE_FMHA_FWD_FAST_EXP2
-                     static_cast<float>(scale_s * ck_tile::log2e_v<>),
+                     static_cast<float>(detail::pipeline_scale_arg<FmhaPipeline>(scale_s) *
+                                        ck_tile::log2e_v<>),
 #else
-                     scale_s,
+                     detail::pipeline_scale_arg<FmhaPipeline>(scale_s),
 #endif
                      stride_q,
                      stride_k,
