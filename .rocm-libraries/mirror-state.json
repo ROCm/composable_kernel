@@ -1,19 +1,19 @@
 {
   "destination_branch": "develop",
   "destination_repository": "ROCm/composable_kernel",
-  "expected_tree": "3a94ca98ff316402ce5c13d65bba48089e35f1ee",
-  "last_attempt_at": "2026-12-31T06:32:08.800570+00:00",
+  "expected_tree": "671901a7b71f045aed30eb27fd84911ae32175ba",
+  "last_attempt_at": "2026-12-31T09:03:58.074377+00:00",
   "last_error": null,
   "last_error_class": null,
-  "last_verified_at": "2026-12-31T06:32:08.800570+00:00",
-  "mirror_head": "f8d3f0dae030d2eb8ca0b61df5ec4e1f46beed90",
-  "observed_tree": "3a94ca98ff316402ce5c13d65bba48089e35f1ee",
+  "last_verified_at": "2026-12-31T09:03:58.074377+00:00",
+  "mirror_head": "44161087c247aa7d0065525d900d9fe755cef260",
+  "observed_tree": "671901a7b71f045aed30eb27fd84911ae32175ba",
   "pending_count": 0,
   "schema_version": 1,
   "source_repository": "ROCm/rocm-libraries",
   "status": "healthy",
   "subtree": "projects/composablekernel",
-  "verified_mirror_head": "f8d3f0dae030d2eb8ca0b61df5ec4e1f46beed90",
-  "verified_source_cursor": "256442788467a5c1e47631e5e38c4dd94b0c8e2c",
-  "verified_tree": "3a94ca98ff316402ce5c13d65bba48089e35f1ee"
+  "verified_mirror_head": "44161087c247aa7d0065525d900d9fe755cef260",
+  "verified_source_cursor": "d7a50730f44f44d167386a2a95ab5b1d2b4f26d3",
+  "verified_tree": "671901a7b71f045aed30eb27fd84911ae32175ba"
 }
