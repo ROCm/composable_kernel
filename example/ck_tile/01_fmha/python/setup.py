@@ -116,7 +116,7 @@ class FmhaBuildExtension(BuildExtension):
 
         definitions = ["-DCK_TILE_FLOAT_TO_BFLOAT16_DEFAULT=3"]
         if any(target.startswith("gfx125") for target in targets):
-            definitions.append("-DUSE_NEW_UNIFIED_FRAMEWORK=0")
+            definitions.extend(["-DUSE_NEW_UNIFIED_FRAMEWORK=0", "-DCK_USE_GFX1250"])
         definitions.append(
             "-DCK_CMAKE_GPU_TARGET_IDS=" + ",".join("0x" + target[3:] for target in targets)
         )
@@ -161,6 +161,34 @@ class FmhaBuildExtension(BuildExtension):
         if output.exists() and archive.stat().st_mtime_ns > output.stat().st_mtime_ns:
             output.unlink()
         super().build_extensions()
+        # Validate qr_tdm_asm VGPR/LDS budgets and absence of compiler high-VGPR leaks on the linked
+        # extension when building unfiltered gfx1250 kernels from a full CK checkout.
+        resource_check = root / "test/ck_tile/fmha/check_qr_tdm_sched_resources.cmake"
+        llvm_objdump = Path(ROCM_HOME) / "llvm/bin/llvm-objdump"
+        llvm_readelf = Path(ROCM_HOME) / "llvm/bin/llvm-readelf"
+        cmake_extra = os.environ.get("CK_TILE_FMHA_CMAKE_ARGS", "")
+        if (
+            any(t.startswith("gfx1250") for t in targets)
+            and "FMHA_FWD_INSTANCE_FILTER" not in cmake_extra
+            and resource_check.is_file()
+            and llvm_objdump.is_file()
+            and llvm_readelf.is_file()
+        ):
+            subprocess.run(
+                [
+                    "cmake",
+                    f"-DTEST_BINARY={output}",
+                    f"-DLLVM_OBJDUMP={llvm_objdump}",
+                    f"-DLLVM_READELF={llvm_readelf}",
+                    "-DEXPECTED_MIN_KERNELS=1",
+                    "-DEXPECTED_MIN_M128N256_ASM_KERNELS=1",
+                    "-DEXPECTED_MIN_M128N128_ASM_KERNELS=1",
+                    f"-DWORK_DIR={build_dir / 'qr_tdm_sched_resources'}",
+                    "-P",
+                    str(resource_check),
+                ],
+                check=True,
+            )
 
 
 class FmhaSdist(sdist):

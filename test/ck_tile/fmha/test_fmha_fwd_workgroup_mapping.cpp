@@ -1468,4 +1468,610 @@ TEST(FmhaFwdWorkgroupMapping, PersistentDoubleQHostAndDeviceMappingGridSweep)
     EXPECT_GT(admitted, 0);
 }
 
+TEST(FmhaFwdWorkgroupMapping, M256ClusterAwareStreamOrderBijectionPurityAndXccBalance)
+{
+    // 1. Causal 128K GQA (B=1, H=128, HKV=16, R=8, T=512, hc4): exact bijection, every 4-WG
+    //    hardware cluster shares (batch, kv_head, q_tile) with 4 consecutive Q-heads, and
+    //    16-cluster snake reversal achieves 0 skew across all 8 physical XCCs (C % 8).
+    {
+        FmhaFwdWorkgroupFeatures f{};
+        f.enable_256cu_wgp_l2   = true;
+        f.causal_or_left_window = true;
+        f.uniform_lengths       = true;
+        const FmhaFwdWorkgroupGrid g{128, 512, 1, 1, false};
+        ASSERT_TRUE((CanMapFmhaFwdM256StreamOrder<true, 4>(f, g, 8)));
+        ASSERT_FALSE((CanMapFmhaFwdM256StreamOrder<true, 4>(f, g, 2))); // R % 4 != 0
+
+        const index_t total_wgs = g.num_heads * g.num_qv_tiles * g.num_batches;
+        std::vector<int> seen(static_cast<std::size_t>(total_wgs), 0);
+        std::array<int64_t, 8> xcc_work{};
+        for(index_t c = 0; c < total_wgs / 4; ++c)
+        {
+            FmhaFwdTileIndex base_tile{};
+            for(index_t w = 0; w < 4; ++w)
+            {
+                const index_t l       = c * 4 + w;
+                const auto mapped     = MapFmhaFwdWorkgroup<true,
+                                                            true,
+                                                            true,
+                                                            false,
+                                                            false,
+                                                            false,
+                                                            false,
+                                                            false,
+                                                            FmhaFwdGroupWgpL2MultiWaveKind::None,
+                                                            true,
+                                                            256,
+                                                            true,
+                                                            false,
+                                                            4>(f, g, PhysicalBlock(l, g), 8, 8);
+                const std::size_t idx = static_cast<std::size_t>(
+                    (mapped.batch * g.num_heads + mapped.head) * g.num_qv_tiles + mapped.q_tile);
+                ASSERT_LT(idx, seen.size());
+                ++seen[idx];
+                if(w == 0)
+                {
+                    base_tile = mapped;
+                    EXPECT_EQ(base_tile.head % 4, 0);
+                    xcc_work[static_cast<std::size_t>(c % 8)] += (base_tile.q_tile + 1);
+                }
+                else
+                {
+                    EXPECT_EQ(mapped.batch, base_tile.batch);
+                    EXPECT_EQ(mapped.q_tile, base_tile.q_tile);
+                    EXPECT_EQ(mapped.v_tile, 0);
+                    EXPECT_EQ(mapped.head, base_tile.head + w);
+                    EXPECT_EQ(mapped.head / 8, base_tile.head / 8);
+                }
+            }
+        }
+        for(int count : seen)
+            EXPECT_EQ(count, 1);
+        for(std::size_t x = 1; x < 8; ++x)
+            EXPECT_EQ(xcc_work[x], xcc_work[0]);
+    }
+
+    // 2. Causal partial tail (G_c not multiple of 16, e.g. B=2, H=32, R=4, T=13 -> G_c=13)
+    //    and non-8-XCC (96-CU, enable_256cu_wgp_l2=false): bijection + cluster purity hold.
+    for(bool enable_256 : {false, true})
+    {
+        FmhaFwdWorkgroupFeatures f{};
+        f.enable_256cu_wgp_l2   = enable_256;
+        f.causal_or_left_window = true;
+        const FmhaFwdWorkgroupGrid g{32, 13, 2, 1, false};
+        ASSERT_TRUE((CanMapFmhaFwdM256StreamOrder<true, 4>(f, g, 4)));
+        const index_t total_wgs = g.num_heads * g.num_qv_tiles * g.num_batches;
+        std::vector<int> seen(static_cast<std::size_t>(total_wgs), 0);
+        for(index_t c = 0; c < total_wgs / 4; ++c)
+        {
+            FmhaFwdTileIndex t0{};
+            for(index_t w = 0; w < 4; ++w)
+            {
+                const auto mapped = MapFmhaFwdWorkgroup<true,
+                                                        false,
+                                                        false,
+                                                        false,
+                                                        false,
+                                                        false,
+                                                        false,
+                                                        false,
+                                                        FmhaFwdGroupWgpL2MultiWaveKind::None,
+                                                        true,
+                                                        256,
+                                                        true,
+                                                        true,
+                                                        4>(f, g, PhysicalBlock(c * 4 + w, g), 8, 4);
+                ++seen[static_cast<std::size_t>(
+                    (mapped.batch * g.num_heads + mapped.head) * g.num_qv_tiles + mapped.q_tile)];
+                if(w == 0)
+                    t0 = mapped;
+                else
+                {
+                    EXPECT_EQ(mapped.batch, t0.batch);
+                    EXPECT_EQ(mapped.q_tile, t0.q_tile);
+                    EXPECT_EQ(mapped.head, t0.head + w);
+                    EXPECT_EQ(mapped.head / 4, t0.head / 4);
+                }
+            }
+        }
+        for(int count : seen)
+            EXPECT_EQ(count, 1);
+    }
+
+    // 3. Unmasked Dense (B=2, H=32, R=8, T=64 -> G=512 >= 256, G_c=128): bijection, cluster purity,
+    //    and 256-CU 8-XCC wave packing groups Domain 0 {0,5,6,7} -> stream_c [0..31] and Domain 1
+    //    {1,2,3,4} -> stream_c [32..63] within each 64-cluster (256-CU) wave.
+    {
+        FmhaFwdWorkgroupFeatures f{};
+        f.enable_256cu_wgp_l2 = true;
+        f.uniform_lengths     = true;
+        const FmhaFwdWorkgroupGrid g{32, 64, 2, 1, false};
+        ASSERT_TRUE((CanMapFmhaFwdM256StreamOrder<false, 4>(f, g, 8)));
+        const index_t total_wgs = g.num_heads * g.num_qv_tiles * g.num_batches;
+        std::vector<int> seen(static_cast<std::size_t>(total_wgs), 0);
+        for(index_t c = 0; c < total_wgs / 4; ++c)
+        {
+            FmhaFwdTileIndex t0{};
+            for(index_t w = 0; w < 4; ++w)
+            {
+                const auto mapped = MapFmhaFwdWorkgroup<false,
+                                                        true,
+                                                        false,
+                                                        false,
+                                                        false,
+                                                        false,
+                                                        false,
+                                                        false,
+                                                        FmhaFwdGroupWgpL2MultiWaveKind::None,
+                                                        true,
+                                                        256,
+                                                        true,
+                                                        false,
+                                                        4>(f, g, PhysicalBlock(c * 4 + w, g), 8, 8);
+                ++seen[static_cast<std::size_t>(
+                    (mapped.batch * g.num_heads + mapped.head) * g.num_qv_tiles + mapped.q_tile)];
+                if(w == 0)
+                    t0 = mapped;
+                else
+                {
+                    EXPECT_EQ(mapped.batch, t0.batch);
+                    EXPECT_EQ(mapped.q_tile, t0.q_tile);
+                    EXPECT_EQ(mapped.head, t0.head + w);
+                    EXPECT_EQ(mapped.head / 8, t0.head / 8);
+                }
+            }
+            // Within wave 0 (c in 0..63), all clusters map to kv_stream 0 (batch 0, kv_head 0)
+            // with Domain 0 {0,5,6,7} covering q_tile [0..15] and Domain 1 {1,2,3,4} covering
+            // q_tile [16..31].
+            if(c < 64)
+            {
+                EXPECT_EQ(t0.batch, 0);
+                EXPECT_EQ(t0.head / 8, 0);
+                const uint32_t xcc = static_cast<uint32_t>(c & 7);
+                const bool in_dom0 = ((FmhaFwdGroupWgpL2Config::kDomain0XccMask >> xcc) & 1u) != 0u;
+                if(in_dom0)
+                    EXPECT_LT(t0.q_tile, 16);
+                else
+                    EXPECT_GE(t0.q_tile, 16);
+            }
+        }
+        for(int count : seen)
+            EXPECT_EQ(count, 1);
+    }
+
+    // 4. Cluster-safe fallback when StreamOrder is ineligible (e.g. MASK_GENERIC /
+    //    !causal_or_left_window or Dense G < 256) even when EnableHeadMajor and
+    //    EnableGroupKvHeadSwizzle are enabled: must NOT scramble kv_head across a cluster.
+    {
+        FmhaFwdWorkgroupFeatures f_generic{};
+        f_generic.is_bhsd               = true;
+        f_generic.uniform_lengths       = false;
+        f_generic.enable_256cu_wgp_l2   = true;
+        f_generic.causal_or_left_window = false;
+        const FmhaFwdWorkgroupGrid g_small{32, 8, 2, 1, false}; // G = 64 < 256
+        ASSERT_FALSE((CanMapFmhaFwdM256StreamOrder<true, 4>(f_generic, g_small, 8)));
+        ASSERT_FALSE((CanMapFmhaFwdM256StreamOrder<false, 4>(f_generic, g_small, 8)));
+        // Dense G == 256 (e.g. 8K Dense double_q_tiles: T=32, R=8): 256-CU requires G > 256
+        // (falls back to cluster-safe head-parallel), while 96-CU keeps StreamOrder at G == 256.
+        const FmhaFwdWorkgroupGrid g_256{128, 32, 1, 1, false};
+        FmhaFwdWorkgroupFeatures f_dense_256cu{};
+        f_dense_256cu.enable_256cu_wgp_l2 = true;
+        f_dense_256cu.uniform_lengths     = true;
+        ASSERT_FALSE((CanMapFmhaFwdM256StreamOrder<false, 4>(f_dense_256cu, g_256, 8)));
+        FmhaFwdWorkgroupFeatures f_dense_96cu{};
+        f_dense_96cu.enable_256cu_wgp_l2 = false;
+        f_dense_96cu.uniform_lengths     = true;
+        ASSERT_TRUE((CanMapFmhaFwdM256StreamOrder<false, 4>(f_dense_96cu, g_256, 8)));
+
+        const index_t total_wgs = g_small.num_heads * g_small.num_qv_tiles * g_small.num_batches;
+        std::vector<int> seen_mask(static_cast<std::size_t>(total_wgs), 0);
+        std::vector<int> seen_dense(static_cast<std::size_t>(total_wgs), 0);
+        for(index_t c = 0; c < total_wgs / 4; ++c)
+        {
+            FmhaFwdTileIndex tm0{}, td0{};
+            for(index_t w = 0; w < 4; ++w)
+            {
+                const auto blk = PhysicalBlock(c * 4 + w, g_small);
+                const auto tm  = MapFmhaFwdWorkgroup<true,
+                                                     true,
+                                                     true,
+                                                     false,
+                                                     false,
+                                                     false,
+                                                     false,
+                                                     false,
+                                                     FmhaFwdGroupWgpL2MultiWaveKind::None,
+                                                     true,
+                                                     256,
+                                                     true,
+                                                     true,
+                                                     4>(f_generic, g_small, blk, 8, 8);
+                const auto td  = MapFmhaFwdWorkgroup<false,
+                                                     true,
+                                                     false,
+                                                     false,
+                                                     false,
+                                                     false,
+                                                     false,
+                                                     false,
+                                                     FmhaFwdGroupWgpL2MultiWaveKind::None,
+                                                     true,
+                                                     256,
+                                                     true,
+                                                     true,
+                                                     4>(f_generic, g_small, blk, 8, 8);
+                ++seen_mask[static_cast<std::size_t>(
+                    (tm.batch * g_small.num_heads + tm.head) * g_small.num_qv_tiles + tm.q_tile)];
+                ++seen_dense[static_cast<std::size_t>(
+                    (td.batch * g_small.num_heads + td.head) * g_small.num_qv_tiles + td.q_tile)];
+                if(w == 0)
+                {
+                    tm0 = tm;
+                    td0 = td;
+                }
+                else
+                {
+                    EXPECT_EQ(tm.batch, tm0.batch);
+                    EXPECT_EQ(tm.q_tile, tm0.q_tile);
+                    EXPECT_EQ(tm.head, tm0.head + w);
+                    EXPECT_EQ(tm.head / 8, tm0.head / 8);
+                    EXPECT_EQ(td.batch, td0.batch);
+                    EXPECT_EQ(td.q_tile, td0.q_tile);
+                    EXPECT_EQ(td.head, td0.head + w);
+                    EXPECT_EQ(td.head / 8, td0.head / 8);
+                }
+            }
+        }
+        for(int count : seen_mask)
+            EXPECT_EQ(count, 1);
+        for(int count : seen_dense)
+            EXPECT_EQ(count, 1);
+    }
+
+    // 5. HeadCluster=1 exact parity check (explicit HeadCluster=1 matches default).
+    {
+        FmhaFwdWorkgroupFeatures f{};
+        f.enable_256cu_wgp_l2   = true;
+        f.causal_or_left_window = true;
+        f.uniform_lengths       = true;
+        const FmhaFwdWorkgroupGrid g{16, 32, 2, 1, false};
+        for(index_t l = 0; l < 16 * 32 * 2; ++l)
+        {
+            const auto blk = PhysicalBlock(l, g);
+            const auto a   = MapFmhaFwdM256StreamWorkgroup<true, false>(f, g, blk, 4);
+            const auto b   = MapFmhaFwdM256StreamWorkgroup<true, false, 1>(f, g, blk, 4);
+            EXPECT_EQ(a.q_tile, b.q_tile);
+            EXPECT_EQ(a.head, b.head);
+            EXPECT_EQ(a.batch, b.batch);
+        }
+    }
+
+    // 6. M128xN256 hc4 grids: 128K Causal GQA (B=1, H=128, HKV=16, R=8, T=1024, hc4) and
+    //    64K Dense GQA (B=1, H=128, HKV=16, R=8, T=512, hc4): exact bijection, cluster purity,
+    //    zero 8-XCC causal skew, and Domain 0/1 dense wave grouping.
+    {
+        FmhaFwdWorkgroupFeatures f_causal{};
+        f_causal.enable_256cu_wgp_l2   = true;
+        f_causal.causal_or_left_window = true;
+        f_causal.uniform_lengths       = true;
+        const FmhaFwdWorkgroupGrid g_128k{128, 1024, 1, 1, false};
+        ASSERT_TRUE((CanMapFmhaFwdM256StreamOrder<true, 4>(f_causal, g_128k, 8)));
+
+        const index_t total_wgs = g_128k.num_heads * g_128k.num_qv_tiles * g_128k.num_batches;
+        std::vector<int> seen(static_cast<std::size_t>(total_wgs), 0);
+        std::array<int64_t, 8> xcc_work{};
+        for(index_t c = 0; c < total_wgs / 4; ++c)
+        {
+            FmhaFwdTileIndex base_tile{};
+            for(index_t w = 0; w < 4; ++w)
+            {
+                const index_t l = c * 4 + w;
+                const auto mapped =
+                    MapFmhaFwdWorkgroup<true,
+                                        true,
+                                        true,
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                        FmhaFwdGroupWgpL2MultiWaveKind::None,
+                                        true,
+                                        256,
+                                        true,
+                                        false,
+                                        4>(f_causal, g_128k, PhysicalBlock(l, g_128k), 8, 8);
+                const std::size_t idx = static_cast<std::size_t>(
+                    (mapped.batch * g_128k.num_heads + mapped.head) * g_128k.num_qv_tiles +
+                    mapped.q_tile);
+                ASSERT_LT(idx, seen.size());
+                ++seen[idx];
+                if(w == 0)
+                {
+                    base_tile = mapped;
+                    EXPECT_EQ(base_tile.head % 4, 0);
+                    xcc_work[static_cast<std::size_t>(c % 8)] += (base_tile.q_tile + 1);
+                }
+                else
+                {
+                    EXPECT_EQ(mapped.batch, base_tile.batch);
+                    EXPECT_EQ(mapped.q_tile, base_tile.q_tile);
+                    EXPECT_EQ(mapped.v_tile, 0);
+                    EXPECT_EQ(mapped.head, base_tile.head + w);
+                    EXPECT_EQ(mapped.head / 8, base_tile.head / 8);
+                }
+            }
+        }
+        for(int count : seen)
+            EXPECT_EQ(count, 1);
+        for(std::size_t x = 1; x < 8; ++x)
+            EXPECT_EQ(xcc_work[x], xcc_work[0]);
+
+        FmhaFwdWorkgroupFeatures f_dense{};
+        f_dense.enable_256cu_wgp_l2 = true;
+        f_dense.uniform_lengths     = true;
+        const FmhaFwdWorkgroupGrid g_64k{128, 512, 1, 1, false};
+        ASSERT_TRUE((CanMapFmhaFwdM256StreamOrder<false, 4>(f_dense, g_64k, 8)));
+        const index_t total_wgs_dense = g_64k.num_heads * g_64k.num_qv_tiles * g_64k.num_batches;
+        std::vector<int> seen_dense(static_cast<std::size_t>(total_wgs_dense), 0);
+        for(index_t c = 0; c < total_wgs_dense / 4; ++c)
+        {
+            FmhaFwdTileIndex t0{};
+            for(index_t w = 0; w < 4; ++w)
+            {
+                const auto mapped =
+                    MapFmhaFwdWorkgroup<false,
+                                        true,
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                        FmhaFwdGroupWgpL2MultiWaveKind::None,
+                                        true,
+                                        256,
+                                        true,
+                                        false,
+                                        4>(f_dense, g_64k, PhysicalBlock(c * 4 + w, g_64k), 8, 8);
+                ++seen_dense[static_cast<std::size_t>(
+                    (mapped.batch * g_64k.num_heads + mapped.head) * g_64k.num_qv_tiles +
+                    mapped.q_tile)];
+                if(w == 0)
+                    t0 = mapped;
+                else
+                {
+                    EXPECT_EQ(mapped.batch, t0.batch);
+                    EXPECT_EQ(mapped.q_tile, t0.q_tile);
+                    EXPECT_EQ(mapped.head, t0.head + w);
+                    EXPECT_EQ(mapped.head / 8, t0.head / 8);
+                }
+            }
+            if(c < 64)
+            {
+                EXPECT_EQ(t0.batch, 0);
+                EXPECT_EQ(t0.head / 8, 0);
+                const uint32_t xcc = static_cast<uint32_t>(c & 7);
+                const bool in_dom0 = ((FmhaFwdGroupWgpL2Config::kDomain0XccMask >> xcc) & 1u) != 0u;
+                if(in_dom0)
+                    EXPECT_LT(t0.q_tile, 16);
+                else
+                    EXPECT_GE(t0.q_tile, 16);
+            }
+        }
+        for(int count : seen_dense)
+            EXPECT_EQ(count, 1);
+    }
+
+    // Multi-axis 2D clusters (hc_head, hc_q), min_g=8 dual-Q StreamOrder, 4-wave/2-wave XCC
+    // packing + G_c > sub_count 1-wave guard, unclustered hc1 hotspot skip, and 2D
+    // non-StreamOrder fallback.
+    {
+        auto verify_2d_cluster = [](bool has_mask,
+                                    bool enable_256cu,
+                                    bool double_q,
+                                    bool unres_causal,
+                                    index_t batch,
+                                    index_t heads,
+                                    index_t kv_heads,
+                                    index_t q_tiles,
+                                    uint8_t c_sz,
+                                    uint8_t c_q,
+                                    bool expect_stream_order) {
+            const index_t ratio = heads / kv_heads;
+            FmhaFwdWorkgroupFeatures f{};
+            f.enable_256cu_wgp_l2   = enable_256cu;
+            f.uniform_lengths       = true;
+            f.double_q_tiles        = double_q;
+            f.unrestricted_causal   = unres_causal;
+            f.causal_or_left_window = has_mask;
+            f.cluster_size          = c_sz;
+            f.cluster_q             = c_q;
+            const FmhaFwdWorkgroupGrid g{heads, q_tiles, batch, 1, false};
+            const bool can_so = has_mask ? CanMapFmhaFwdM256StreamOrder<true, 4>(f, g, ratio)
+                                         : CanMapFmhaFwdM256StreamOrder<false, 4>(f, g, ratio);
+            ASSERT_EQ(can_so, expect_stream_order);
+
+            const uint32_t hc_head = c_sz / c_q;
+            const index_t total    = batch * heads * q_tiles;
+            std::vector<int> seen(static_cast<std::size_t>(total), 0);
+            for(index_t bz = 0; bz < batch; ++bz)
+            {
+                for(index_t by_c = 0; by_c < q_tiles / c_q; ++by_c)
+                {
+                    for(index_t bx_c = 0; bx_c < heads / static_cast<index_t>(hc_head); ++bx_c)
+                    {
+                        FmhaFwdTileIndex t0{};
+                        for(uint32_t wq = 0; wq < c_q; ++wq)
+                        {
+                            for(uint32_t wh = 0; wh < hc_head; ++wh)
+                            {
+                                const FmhaFwdWorkgroup blk{bx_c * static_cast<index_t>(hc_head) +
+                                                               static_cast<index_t>(wh),
+                                                           by_c * c_q + static_cast<index_t>(wq),
+                                                           bz};
+                                const auto m =
+                                    has_mask
+                                        ? MapFmhaFwdWorkgroup<true,
+                                                              true,
+                                                              false,
+                                                              false,
+                                                              false,
+                                                              false,
+                                                              false,
+                                                              false,
+                                                              FmhaFwdGroupWgpL2MultiWaveKind::None,
+                                                              true,
+                                                              256,
+                                                              true,
+                                                              false,
+                                                              4>(f, g, blk, 8, ratio)
+                                        : MapFmhaFwdWorkgroup<false,
+                                                              true,
+                                                              false,
+                                                              false,
+                                                              false,
+                                                              false,
+                                                              false,
+                                                              false,
+                                                              FmhaFwdGroupWgpL2MultiWaveKind::None,
+                                                              true,
+                                                              256,
+                                                              true,
+                                                              false,
+                                                              4>(f, g, blk, 8, ratio);
+                                const std::size_t idx = static_cast<std::size_t>(
+                                    (m.batch * heads + m.head) * q_tiles + m.q_tile);
+                                ASSERT_LT(idx, seen.size());
+                                ++seen[idx];
+                                if(wq == 0 && wh == 0)
+                                {
+                                    t0 = m;
+                                }
+                                else
+                                {
+                                    EXPECT_EQ(m.batch, t0.batch);
+                                    EXPECT_EQ(m.head / ratio, t0.head / ratio);
+                                    EXPECT_EQ(m.head, t0.head + static_cast<index_t>(wh));
+                                    EXPECT_EQ(m.q_tile, t0.q_tile + static_cast<index_t>(wq));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for(int count : seen)
+                EXPECT_EQ(count, 1);
+        };
+
+        // 2K Dense R=1 (1,4) dual-Q: G=8 >= min_g=8, G_c=2 == clusters_per_xcc>>2 -> 1-wave guard.
+        verify_2d_cluster(false, true, true, false, 1, 128, 128, 8, 4, 4, true);
+        // 8K Dense R=1 (1,4) dual-Q: G_c=8 > 2 -> 4-wave XCC packing.
+        verify_2d_cluster(false, true, true, false, 1, 128, 128, 32, 4, 4, true);
+        // 6-wave tail (4-wave + 2-wave tail pack): 128 heads * 12 Q-tiles = 384 clusters = 6 waves.
+        verify_2d_cluster(false, true, true, false, 1, 128, 128, 12, 4, 4, true);
+        // 8K Dense R=2 (2,2) dual-Q & 8K Causal R=2 (2,2) dual-Q with causal XCC packing.
+        verify_2d_cluster(false, true, true, false, 1, 128, 64, 32, 4, 2, true);
+        verify_2d_cluster(true, true, true, true, 1, 128, 64, 32, 4, 2, true);
+        // 8K Causal R=1 (1,2) dual-Q & non-StreamOrder fallback (G=4 < min_g=8) on (1,4) cluster.
+        verify_2d_cluster(true, true, true, true, 1, 128, 128, 32, 2, 2, true);
+        verify_2d_cluster(false, true, true, false, 1, 128, 128, 4, 4, 4, false);
+        // R=2 hc2 (2,1) head-only cluster on 96-CU and 256-CU: masked 256-CU dual-Q with
+        // T=16 <= 32 && G=32 <= 256 declines StreamOrder (matching pre-B6 kernel routing), while
+        // T=64 (16K+) takes StreamOrder.
+        verify_2d_cluster(false, false, true, false, 1, 128, 64, 16, 2, 1, true);
+        verify_2d_cluster(true, true, true, true, 1, 128, 64, 16, 2, 1, false);
+        verify_2d_cluster(true, true, true, true, 1, 128, 64, 64, 2, 1, true);
+
+        // Verify G_c == (clusters_per_xcc >> 2) 1-wave guard on 2K Dense R=1 (c_sz=4, c_q=4):
+        // cluster 0..15 stay contiguous inside wave 0 (kv_head 0..7) rather than stride-4 split.
+        FmhaFwdWorkgroupFeatures f2k{};
+        f2k.enable_256cu_wgp_l2 = true;
+        f2k.uniform_lengths     = true;
+        f2k.double_q_tiles      = true;
+        f2k.cluster_size        = 4;
+        f2k.cluster_q           = 4;
+        const FmhaFwdWorkgroupGrid g2k{128, 8, 1, 1, false};
+        const auto m0 = MapFmhaFwdM256StreamWorkgroup<false, true, 4>(f2k, g2k, {0, 0, 0}, 1);
+        const auto m1 = MapFmhaFwdM256StreamWorkgroup<false, true, 4>(f2k, g2k, {8, 0, 0}, 1);
+        const auto m2 = MapFmhaFwdM256StreamWorkgroup<false, true, 4>(f2k, g2k, {16, 0, 0}, 1);
+        EXPECT_EQ(m0.head, 0);
+        EXPECT_EQ(m0.q_tile, 0);
+        EXPECT_EQ(m1.head, 0);
+        EXPECT_EQ(m1.q_tile, 4);
+        EXPECT_EQ(m2.head, 1);
+        EXPECT_EQ(m2.q_tile, 0);
+
+        // Verify masked head-only hc4 256-CU dual-Q threshold (G <= 256 && T <= 32 declines
+        // StreamOrder in CanMapFmhaFwdM256StreamOrder, while G > 256, 96-CU, or 2D cluster accept).
+        FmhaFwdWorkgroupFeatures fm{};
+        fm.enable_256cu_wgp_l2   = true;
+        fm.causal_or_left_window = true;
+        fm.unrestricted_causal   = true;
+        fm.double_q_tiles        = true;
+        fm.cluster_size          = 4;
+        fm.cluster_q             = 1;
+        const FmhaFwdWorkgroupGrid g8k{128, 32, 1, 1, false};  // G = 32 * 8 = 256
+        const FmhaFwdWorkgroupGrid g16k{128, 64, 1, 1, false}; // G = 64 * 8 = 512
+        EXPECT_FALSE((CanMapFmhaFwdM256StreamOrder<true, 4>(fm, g8k, 8)));
+        EXPECT_TRUE((CanMapFmhaFwdM256StreamOrder<true, 4>(fm, g16k, 8)));
+        auto fm_96cu                = fm;
+        fm_96cu.enable_256cu_wgp_l2 = false;
+        EXPECT_TRUE((CanMapFmhaFwdM256StreamOrder<true, 4>(fm_96cu, g8k, 8)));
+        auto fm_2d      = fm;
+        fm_2d.cluster_q = 2;
+        EXPECT_TRUE((CanMapFmhaFwdM256StreamOrder<true, 4>(fm_2d, g8k, 2)));
+
+        // Unclustered HeadCluster=1 dual-Q case exercising skip_hc1_hotspot (H=128, T=16, R=1,
+        // G_c=16 <= 64): verifies bijective coverage and that 8-XCC wave packing is skipped so
+        // cluster_id stays linear (hardware 8-XCC round-robin spreads each head across 8 XCCs).
+        {
+            FmhaFwdWorkgroupFeatures f_hc1{};
+            f_hc1.enable_256cu_wgp_l2 = true;
+            f_hc1.uniform_lengths     = true;
+            f_hc1.double_q_tiles      = true;
+            f_hc1.cluster_size        = 1;
+            f_hc1.cluster_q           = 1;
+            const FmhaFwdWorkgroupGrid g_hc1{128, 16, 1, 1, false};
+            ASSERT_TRUE((CanMapFmhaFwdM256StreamOrder<false, 1>(f_hc1, g_hc1, 1)));
+            std::vector<int> seen_hc1(128u * 16u, 0);
+            for(index_t by = 0; by < 16; ++by)
+            {
+                for(index_t bx = 0; bx < 128; ++bx)
+                {
+                    const auto m =
+                        MapFmhaFwdM256StreamWorkgroup<false, true, 1>(f_hc1, g_hc1, {bx, by, 0}, 1);
+                    const std::size_t idx = static_cast<std::size_t>(m.head * 16 + m.q_tile);
+                    ASSERT_LT(idx, seen_hc1.size());
+                    ++seen_hc1[idx];
+                }
+            }
+            for(int count : seen_hc1)
+                EXPECT_EQ(count, 1);
+            // With skip_hc1_hotspot active (G_c = 16 <= 64), XCC packing is skipped so stream_c ==
+            // cluster_id: bx=1 maps to q_tile=1 and bx=8 maps to q_tile=8 (not XCC-packed
+            // q_tile=1).
+            const auto h0 =
+                MapFmhaFwdM256StreamWorkgroup<false, true, 1>(f_hc1, g_hc1, {0, 0, 0}, 1);
+            const auto h1 =
+                MapFmhaFwdM256StreamWorkgroup<false, true, 1>(f_hc1, g_hc1, {1, 0, 0}, 1);
+            const auto h8 =
+                MapFmhaFwdM256StreamWorkgroup<false, true, 1>(f_hc1, g_hc1, {8, 0, 0}, 1);
+            EXPECT_EQ(h0.head, 0);
+            EXPECT_EQ(h0.q_tile, 0);
+            EXPECT_EQ(h1.head, 0);
+            EXPECT_EQ(h1.q_tile, 1);
+            EXPECT_EQ(h8.head, 0);
+            EXPECT_EQ(h8.q_tile, 8);
+            // Contrast: once G_c > 64 (T=128), skip_hc1_hotspot turns off and XCC packing maps
+            // cluster_id=8 (second slot on XCC 0) to stream_c=1 (head=0, q_tile=1).
+            const FmhaFwdWorkgroupGrid g_hc1_packed{128, 128, 1, 1, false};
+            const auto p8 =
+                MapFmhaFwdM256StreamWorkgroup<false, true, 1>(f_hc1, g_hc1_packed, {8, 0, 0}, 1);
+            EXPECT_EQ(p8.head, 0);
+            EXPECT_EQ(p8.q_tile, 1);
+        }
+    }
+}
+
 } // namespace

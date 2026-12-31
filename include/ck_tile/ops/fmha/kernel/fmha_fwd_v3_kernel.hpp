@@ -366,7 +366,9 @@ struct FmhaFwdV3Kernel
     }
 
     // The generated launcher calls this for every kernel type; this one rejects nothing.
-    CK_TILE_HOST static bool IsSupportedArgument(const Kargs&, std::optional<dim3> = std::nullopt)
+    template <typename LaunchStream = std::nullptr_t>
+    CK_TILE_HOST static bool
+    IsSupportedArgument(const Kargs&, std::optional<dim3> = std::nullopt, LaunchStream = nullptr)
     {
         return true;
     }

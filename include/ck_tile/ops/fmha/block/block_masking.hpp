@@ -5,6 +5,8 @@
 
 #include "ck_tile/core.hpp"
 
+#include <cstdint>
+
 namespace ck_tile {
 
 // A split count with the magic numbers of the division by it, for kernels whose host has
@@ -376,6 +378,12 @@ struct GenericAttentionMask
 
     // the key sequence length, i.e. one past the last valid X index
     CK_TILE_HOST_DEVICE constexpr index_t GetXTotal() const { return x_total; }
+    // the query sequence length, i.e. one past the last valid Y index
+    CK_TILE_HOST_DEVICE constexpr index_t GetYTotal() const { return y_total; }
+    // in-window elements satisfy -y < i_x - i_y < x
+    CK_TILE_HOST_DEVICE constexpr index_t GetWindowY() const { return y; }
+    CK_TILE_HOST_DEVICE constexpr index_t GetWindowX() const { return x; }
+    CK_TILE_HOST_DEVICE constexpr index_t GetSink() const { return sink; }
 
     private:
     index_t y, x, sink;
@@ -1020,8 +1028,13 @@ make_generic_attention_mask_coordinates_from_lr_window(index_t left_size,
     index_t x_tmp = is_top_left ? 0 : x_total - y_total;
     index_t y_tmp = is_top_left ? 0 : y_total - x_total;
 
-    index_t x = 1 + right_size + x_tmp;
-    index_t y = 1 + left_size + y_tmp;
+    constexpr std::int64_t kMaskCoordClamp = 0x3FFFFFFF;
+    const std::int64_t x64 =
+        std::int64_t{1} + static_cast<std::int64_t>(right_size) + static_cast<std::int64_t>(x_tmp);
+    const std::int64_t y64 =
+        std::int64_t{1} + static_cast<std::int64_t>(left_size) + static_cast<std::int64_t>(y_tmp);
+    index_t x = static_cast<index_t>(max(-kMaskCoordClamp, min(kMaskCoordClamp, x64)));
+    index_t y = static_cast<index_t>(max(-kMaskCoordClamp, min(kMaskCoordClamp, y64)));
 
     return ck_tile::make_tuple(y, x, sink_size, y_total, x_total);
 }
@@ -1051,5 +1064,124 @@ make_generic_attention_mask_from_lr_window(index_t left_size,
     auto r = make_generic_attention_mask_coordinates_from_lr_window(
         left_size, right_size, 0, y_total, x_total, is_top_left);
     return MaskType{r.at(number<0>{}), r.at(number<1>{}), 0, y_total, x_total};
+}
+
+template <typename Mask>
+struct attention_mask_has_left_window : std::bool_constant<Mask::IsMasking>
+{
+};
+
+template <bool IsMasking, bool IsLocal>
+struct attention_mask_has_left_window<GenericAttentionMask<IsMasking, IsLocal>>
+    : std::bool_constant<IsMasking && IsLocal>
+{
+};
+
+struct AttentionMaskDiagOffsets
+{
+    std::int32_t left_off  = -0x3FFFFFFF;
+    std::int32_t right_off = 0x3FFFFFFF;
+};
+
+struct AttentionTileMaskRange
+{
+    std::int32_t valid_q         = 0;
+    std::int32_t min_k           = 0;
+    std::int32_t max_k           = -1;
+    std::int32_t first_tile      = 0;
+    std::int32_t last_tile       = -1;
+    std::int32_t k_start         = 0;
+    std::int32_t num_tiles       = 0;
+    std::int32_t num_left_masked = 0;
+    std::int32_t num_steady      = 0;
+    bool has_valid_kv            = false;
+};
+
+// Derive signed 32-bit diagonal window offsets (valid keys satisfy q + left_off <= k <= q +
+// right_off) directly from a block_masking mask object using overflow-safe 64-bit arithmetic.
+template <typename MaskType>
+CK_TILE_HOST_DEVICE constexpr AttentionMaskDiagOffsets
+make_attention_mask_diag_offsets(const MaskType& mask)
+{
+    constexpr std::int64_t kClamp = 0x3FFFFFFF;
+    AttentionMaskDiagOffsets out{};
+    if constexpr(MaskType::IsMasking)
+    {
+        const std::int64_t y_total = static_cast<std::int64_t>(mask.GetYTotal());
+        const std::int64_t x_total = static_cast<std::int64_t>(mask.GetXTotal());
+        if constexpr(attention_mask_has_left_window<MaskType>::value)
+        {
+            const std::int64_t y = static_cast<std::int64_t>(mask.GetWindowY());
+            if(y < y_total)
+            {
+                const std::int64_t lo = std::int64_t{1} - y;
+                out.left_off          = static_cast<std::int32_t>(max(-kClamp, min(kClamp, lo)));
+            }
+        }
+        const std::int64_t x = static_cast<std::int64_t>(mask.GetWindowX());
+        if(x < x_total)
+        {
+            const std::int64_t hi = x - std::int64_t{1};
+            out.right_off         = static_cast<std::int32_t>(max(-kClamp, min(kClamp, hi)));
+        }
+    }
+    return out;
+}
+
+// Compute the active K range, tile bounds, and left-masked / fully-unmasked steady tile counts
+// for query tile [q_orig, min(q_orig + TileM, y_total)) from a block_masking mask.
+template <index_t TileM, index_t TileN, typename MaskType>
+CK_TILE_HOST_DEVICE constexpr AttentionTileMaskRange compute_attention_tile_mask_range(
+    const MaskType& mask, AttentionMaskDiagOffsets offs, index_t q_orig)
+{
+    static_assert(
+        TileM > 0 && TileN > 0 && (TileN & (TileN - 1)) == 0,
+        "compute_attention_tile_mask_range requires positive TileM and power-of-two TileN");
+    AttentionTileMaskRange out{};
+    const std::int32_t sq    = static_cast<std::int32_t>(mask.GetYTotal());
+    const std::int32_t sk    = static_cast<std::int32_t>(mask.GetXTotal());
+    const std::int32_t q_end = min(static_cast<std::int32_t>(q_orig) + TileM, sq);
+    out.valid_q              = max(std::int32_t{0}, q_end - static_cast<std::int32_t>(q_orig));
+    if(out.valid_q <= 0 || sk <= 0)
+        return out;
+
+    const std::int64_t min_k64 =
+        static_cast<std::int64_t>(q_orig) + static_cast<std::int64_t>(offs.left_off);
+    const std::int64_t max_k64 =
+        static_cast<std::int64_t>(q_end - 1) + static_cast<std::int64_t>(offs.right_off);
+    out.min_k = static_cast<std::int32_t>(max(std::int64_t{0}, min_k64));
+    out.max_k = static_cast<std::int32_t>(min(static_cast<std::int64_t>(sk) - 1, max_k64));
+    if(out.min_k > out.max_k)
+        return out;
+
+    out.has_valid_kv = true;
+    out.first_tile   = out.min_k / TileN;
+    out.last_tile    = out.max_k / TileN;
+    out.k_start      = out.first_tile * TileN;
+    out.num_tiles    = out.last_tile - out.first_tile + 1;
+
+    // Tile t ([k_t, k_t + TileN - 1]) is fully unmasked for all valid rows in [q_orig, q_end-1]
+    // iff k_t >= (q_end - 1) + offs.left_off AND k_t + (TileN - 1) <= min(q_orig + offs.right_off,
+    // sk - 1).
+    const std::int64_t req_left_k =
+        static_cast<std::int64_t>(q_end - 1) + static_cast<std::int64_t>(offs.left_off);
+    const std::int64_t req_right_k =
+        min(static_cast<std::int64_t>(q_orig) + static_cast<std::int64_t>(offs.right_off),
+            static_cast<std::int64_t>(sk) - 1);
+    std::int32_t steady_first = out.first_tile;
+    if(req_left_k > static_cast<std::int64_t>(out.k_start))
+    {
+        steady_first = static_cast<std::int32_t>((req_left_k + (TileN - 1)) / TileN);
+    }
+    std::int32_t steady_last_excl = out.first_tile;
+    if(req_right_k >= (TileN - 1))
+    {
+        steady_last_excl = static_cast<std::int32_t>((req_right_k - (TileN - 1)) / TileN) + 1;
+    }
+    steady_first        = max(out.first_tile, min(out.last_tile + 1, steady_first));
+    steady_last_excl    = max(steady_first, min(out.last_tile + 1, steady_last_excl));
+    out.num_left_masked = steady_first - out.first_tile;
+    out.num_steady      = steady_last_excl - steady_first;
+    return out;
 }
 } // namespace ck_tile

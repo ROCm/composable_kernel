@@ -6086,3 +6086,1196 @@ TEST(FmhaBatchPrefillKvLoadMode, SinglePageAlwaysGlobalLoad)
     // the cases #9214 already handles.
     EXPECT_EQ(select(32, 128, 1'000, 64, 2, 0x0010'0000ULL), kBuffer);
 }
+
+// ============================================================================
+// Targeted gfx1250 D128 M128xN256 hybrid inline-ASM qr_tdm_asm head-cluster
+// (hc4/hc2 TDM multicast and hc1 fallback) GPU verification (BF16/FP16).
+// ============================================================================
+namespace {
+
+struct M256Hc4TestCase
+{
+    const char* label;
+    bool is_group_mode;
+    int nhead_q;
+    int nhead_k;
+    std::vector<int> seqlen_q;
+    std::vector<int> seqlen_k;
+    mask_enum mask_type;
+    int window_size_left;
+    int window_size_right;
+    bool has_lse;
+    bool expect_hc4;
+    bool is_batch_bshd                 = false;
+    const char* expected_tile_override = nullptr;
+    std::uint8_t expected_cluster_size = 0;
+    std::uint8_t expected_cluster_q    = 1;
+    bool high_score_spread             = false;
+};
+
+template <typename TypeConfig>
+void RunQrTdmSchedM256Hc4Case(const M256Hc4TestCase& c)
+{
+    using QDataType = typename FmhaFwdTypeConfig<TypeConfig>::QDataType;
+    using ODataType = typename FmhaFwdTypeConfig<TypeConfig>::ODataType;
+
+    constexpr int kDim = 128;
+    const int batch    = static_cast<int>(c.seqlen_q.size());
+    ASSERT_EQ(batch, static_cast<int>(c.seqlen_k.size()));
+    ASSERT_GT(batch, 0);
+    ASSERT_EQ(c.nhead_q % c.nhead_k, 0);
+    const int ratio = c.nhead_q / c.nhead_k;
+
+    const std::string dtype_str = std::is_same_v<TypeConfig, FmhaFwdFp16> ? "fp16" : "bf16";
+    const float scale_s         = 1.0f / std::sqrt(static_cast<float>(kDim));
+
+    int total_q = 0;
+    int total_k = 0;
+    int max_sq  = 0;
+    std::vector<int32_t> seqstart_q(static_cast<std::size_t>(batch) + 1, 0);
+    std::vector<int32_t> seqstart_k(static_cast<std::size_t>(batch) + 1, 0);
+    for(int b = 0; b < batch; ++b)
+    {
+        total_q += c.seqlen_q[static_cast<std::size_t>(b)];
+        total_k += c.seqlen_k[static_cast<std::size_t>(b)];
+        max_sq = std::max(max_sq, c.seqlen_q[static_cast<std::size_t>(b)]);
+        seqstart_q[static_cast<std::size_t>(b + 1)] = total_q;
+        seqstart_k[static_cast<std::size_t>(b + 1)] = total_k;
+    }
+
+    const std::size_t q_elems   = static_cast<std::size_t>(total_q) * c.nhead_q * kDim;
+    const std::size_t kv_elems  = static_cast<std::size_t>(total_k) * c.nhead_k * kDim;
+    const std::size_t lse_elems = static_cast<std::size_t>(total_q) * c.nhead_q;
+
+    // Distinct deterministic per-(batch, head, token, dim) values so any cross-head or
+    // multicast cluster-rank misrouting produces a large numerical mismatch.
+    // Q/K use [-2.0, +1.875] (score std ~1.33) so softmax peaks sharply even at K=16K..32K.
+    auto make_val = [](std::uint64_t seed, float step) -> QDataType {
+        seed ^= seed >> 33;
+        seed *= 0xff51afd7ed558ccdULL;
+        seed ^= seed >> 33;
+        seed *= 0xc4ceb9fe1a85ec53ULL;
+        seed ^= seed >> 33;
+        const int bucket = static_cast<int>(seed & 31ULL) - 16;
+        return ck_tile::type_convert<QDataType>(static_cast<float>(bucket) * step);
+    };
+
+    auto q_idx = [&](int b, int h, int s, int d) -> std::size_t {
+        if(c.is_group_mode)
+        {
+            const std::size_t tok =
+                static_cast<std::size_t>(seqstart_q[static_cast<std::size_t>(b)] + s);
+            return (tok * static_cast<std::size_t>(c.nhead_q) + static_cast<std::size_t>(h)) *
+                       kDim +
+                   static_cast<std::size_t>(d);
+        }
+        const std::size_t sq = static_cast<std::size_t>(c.seqlen_q[0]);
+        if(c.is_batch_bshd)
+        {
+            return (((static_cast<std::size_t>(b) * sq + static_cast<std::size_t>(s)) *
+                     static_cast<std::size_t>(c.nhead_q)) +
+                    static_cast<std::size_t>(h)) *
+                       kDim +
+                   static_cast<std::size_t>(d);
+        }
+        return ((static_cast<std::size_t>(b) * static_cast<std::size_t>(c.nhead_q) +
+                 static_cast<std::size_t>(h)) *
+                    sq +
+                static_cast<std::size_t>(s)) *
+                   kDim +
+               static_cast<std::size_t>(d);
+    };
+    auto kv_idx = [&](int b, int hk, int s, int d) -> std::size_t {
+        if(c.is_group_mode)
+        {
+            const std::size_t tok =
+                static_cast<std::size_t>(seqstart_k[static_cast<std::size_t>(b)] + s);
+            return (tok * static_cast<std::size_t>(c.nhead_k) + static_cast<std::size_t>(hk)) *
+                       kDim +
+                   static_cast<std::size_t>(d);
+        }
+        const std::size_t sk = static_cast<std::size_t>(c.seqlen_k[0]);
+        if(c.is_batch_bshd)
+        {
+            return (((static_cast<std::size_t>(b) * sk + static_cast<std::size_t>(s)) *
+                     static_cast<std::size_t>(c.nhead_k)) +
+                    static_cast<std::size_t>(hk)) *
+                       kDim +
+                   static_cast<std::size_t>(d);
+        }
+        return ((static_cast<std::size_t>(b) * static_cast<std::size_t>(c.nhead_k) +
+                 static_cast<std::size_t>(hk)) *
+                    sk +
+                static_cast<std::size_t>(s)) *
+                   kDim +
+               static_cast<std::size_t>(d);
+    };
+    auto lse_idx = [&](int b, int h, int s) -> std::size_t {
+        if(c.is_group_mode)
+        {
+            return static_cast<std::size_t>(h) * static_cast<std::size_t>(total_q) +
+                   static_cast<std::size_t>(seqstart_q[static_cast<std::size_t>(b)] + s);
+        }
+        const std::size_t sq = static_cast<std::size_t>(c.seqlen_q[0]);
+        return (static_cast<std::size_t>(b) * static_cast<std::size_t>(c.nhead_q) +
+                static_cast<std::size_t>(h)) *
+                   sq +
+               static_cast<std::size_t>(s);
+    };
+
+    std::vector<QDataType> q_host(q_elems);
+    std::vector<QDataType> k_host(kv_elems);
+    std::vector<QDataType> v_host(kv_elems);
+    for(int b = 0; b < batch; ++b)
+    {
+        const int sq = c.seqlen_q[static_cast<std::size_t>(b)];
+        const int sk = c.seqlen_k[static_cast<std::size_t>(b)];
+        for(int h = 0; h < c.nhead_q; ++h)
+            for(int s = 0; s < sq; ++s)
+                for(int d = 0; d < kDim; ++d)
+                    q_host[q_idx(b, h, s, d)] = make_val(
+                        0x100000001ULL + static_cast<std::uint64_t>(b) * 1000003ULL +
+                            static_cast<std::uint64_t>(h) * 65537ULL +
+                            static_cast<std::uint64_t>(s) * 257ULL + static_cast<std::uint64_t>(d),
+                        0.125f);
+        for(int hk = 0; hk < c.nhead_k; ++hk)
+            for(int s = 0; s < sk; ++s)
+                for(int d = 0; d < kDim; ++d)
+                {
+                    const std::uint64_t base = static_cast<std::uint64_t>(b) * 1000003ULL +
+                                               static_cast<std::uint64_t>(hk) * 65537ULL +
+                                               static_cast<std::uint64_t>(s) * 257ULL +
+                                               static_cast<std::uint64_t>(d);
+                    k_host[kv_idx(b, hk, s, d)] = make_val(0x200000002ULL + base, 0.125f);
+                    v_host[kv_idx(b, hk, s, d)] = make_val(0x300000003ULL + base, 0.03125f);
+                }
+    }
+
+    auto build_sampled_rows = [](int sq) {
+        std::vector<int> rows;
+        const std::array<int, 21> candidates{0,          63,       127,   128,   255,        256,
+                                             384,        399,      400,   511,   sq / 2 - 1, sq / 2,
+                                             sq / 2 + 1, 16383,    16384, 16511, 16512,      16639,
+                                             16640,      sq - 256, sq - 1};
+        for(int r : candidates)
+            if(0 <= r && r < sq && std::find(rows.begin(), rows.end(), r) == rows.end())
+                rows.push_back(r);
+        return rows;
+    };
+
+    // Strengthen sliding-window left-edge sensitivity (including BF16 without LSE): plant a
+    // high-score, distinct-V poison key immediately outside the left window (k_lo - 1) for a
+    // sampled row with a partial left-edge K tile so any left-mask leak moves O by ~4.0.
+    if(c.mask_type != mask_enum::no_mask && c.window_size_left >= 0)
+    {
+        for(int b = 0; b < batch; ++b)
+        {
+            const int sq        = c.seqlen_q[static_cast<std::size_t>(b)];
+            const int sk        = c.seqlen_k[static_cast<std::size_t>(b)];
+            const int alignment = (c.mask_type == mask_enum::mask_bottom_right) ? (sk - sq) : 0;
+            const auto rows     = build_sampled_rows(sq);
+            int target_row      = -1;
+            int target_k_lo     = -1;
+            for(int q_row : rows)
+            {
+                const int k_lo = std::max(0, q_row + alignment - c.window_size_left);
+                if(k_lo > 0 && k_lo < sk)
+                {
+                    if(target_row < 0 || (k_lo % 256 != 0 && target_k_lo % 256 == 0))
+                    {
+                        target_row  = q_row;
+                        target_k_lo = k_lo;
+                    }
+                }
+            }
+            if(target_row >= 0)
+            {
+                const int k_poison = target_k_lo - 1;
+                for(int hk = 0; hk < c.nhead_k; ++hk)
+                    for(int d = 0; d < kDim; ++d)
+                    {
+                        k_host[kv_idx(b, hk, k_poison, d)] = ck_tile::type_convert<QDataType>(2.0f);
+                        v_host[kv_idx(b, hk, k_poison, d)] = ck_tile::type_convert<QDataType>(4.0f);
+                    }
+                for(int h = 0; h < c.nhead_q; ++h)
+                    for(int d = 0; d < 120; ++d)
+                        q_host[q_idx(b, h, target_row, d)] = ck_tile::type_convert<QDataType>(1.0f);
+            }
+        }
+    }
+
+    // High score-spread RowMax overflow stress: plant +90.5 mid-sequence and +181.0 late-sequence
+    // score jumps so any stale RowMax overflows exp(s - old_m) to +inf/NaN while exact RowMax
+    // produces finite O = v[k_late] and LSE = +181.0.
+    if(c.high_score_spread)
+    {
+        for(int b = 0; b < batch; ++b)
+        {
+            const int sq    = c.seqlen_q[static_cast<std::size_t>(b)];
+            const int sk    = c.seqlen_k[static_cast<std::size_t>(b)];
+            const int k_mid = std::max(0, sk / 2 - 7);
+            const int k_end = std::max(0, sk - 1);
+            for(int hk = 0; hk < c.nhead_k; ++hk)
+                for(int d = 0; d < kDim; ++d)
+                {
+                    k_host[kv_idx(b, hk, k_mid, d)] = ck_tile::type_convert<QDataType>(2.0f);
+                    k_host[kv_idx(b, hk, k_end, d)] = ck_tile::type_convert<QDataType>(4.0f);
+                    v_host[kv_idx(b, hk, k_end, d)] =
+                        ck_tile::type_convert<QDataType>((d & 1) ? -0.25f : 0.75f);
+                }
+            for(int h = 0; h < c.nhead_q; ++h)
+                for(int q_row : build_sampled_rows(sq))
+                    for(int d = 0; d < kDim; ++d)
+                        q_host[q_idx(b, h, q_row, d)] = ck_tile::type_convert<QDataType>(4.0f);
+        }
+    }
+
+    const float nan_val = std::numeric_limits<float>::quiet_NaN();
+    std::vector<ODataType> o_host(q_elems, ck_tile::type_convert<ODataType>(nan_val));
+    std::vector<float> lse_host(lse_elems, nan_val);
+
+    ck_tile::DeviceMem q_dev(q_elems * sizeof(QDataType));
+    ck_tile::DeviceMem k_dev(kv_elems * sizeof(QDataType));
+    ck_tile::DeviceMem v_dev(kv_elems * sizeof(QDataType));
+    ck_tile::DeviceMem o_dev(q_elems * sizeof(ODataType));
+    ck_tile::DeviceMem lse_dev(lse_elems * sizeof(float));
+    ck_tile::DeviceMem seqstart_q_dev(seqstart_q.size() * sizeof(int32_t));
+    ck_tile::DeviceMem seqstart_k_dev(seqstart_k.size() * sizeof(int32_t));
+    q_dev.ToDevice(q_host.data());
+    k_dev.ToDevice(k_host.data());
+    v_dev.ToDevice(v_host.data());
+    o_dev.ToDevice(o_host.data());
+    lse_dev.ToDevice(lse_host.data());
+    seqstart_q_dev.ToDevice(seqstart_q.data());
+    seqstart_k_dev.ToDevice(seqstart_k.data());
+
+    std::string selected_kernel;
+    fmha_fwd_args args{};
+    args.selected_kernel_name = &selected_kernel;
+    args.q_ptr                = q_dev.GetDeviceBuffer();
+    args.k_ptr                = k_dev.GetDeviceBuffer();
+    args.v_ptr                = v_dev.GetDeviceBuffer();
+    args.o_ptr                = o_dev.GetDeviceBuffer();
+    args.lse_ptr              = c.has_lse ? lse_dev.GetDeviceBuffer() : nullptr;
+    args.seqstart_q_ptr       = c.is_group_mode ? seqstart_q_dev.GetDeviceBuffer() : nullptr;
+    args.seqstart_k_ptr       = c.is_group_mode ? seqstart_k_dev.GetDeviceBuffer() : nullptr;
+    args.seqlen_q             = c.is_group_mode ? total_q : c.seqlen_q[0];
+    args.seqlen_k             = c.is_group_mode ? total_k : c.seqlen_k[0];
+    args.batch                = batch;
+    args.max_seqlen_q         = max_sq;
+    args.hdim_q               = kDim;
+    args.hdim_v               = kDim;
+    args.nhead_q              = c.nhead_q;
+    args.nhead_k              = c.nhead_k;
+    args.num_head_q_total     = c.nhead_q;
+    args.scale_s              = scale_s;
+    args.window_size_left     = c.window_size_left;
+    args.window_size_right    = c.window_size_right;
+    args.mask_type            = static_cast<ck_tile::index_t>(c.mask_type);
+    if(c.is_group_mode)
+    {
+        args.stride_q         = c.nhead_q * kDim;
+        args.stride_k         = c.nhead_k * kDim;
+        args.stride_v         = c.nhead_k * kDim;
+        args.stride_o         = c.nhead_q * kDim;
+        args.nhead_stride_q   = kDim;
+        args.nhead_stride_k   = kDim;
+        args.nhead_stride_v   = kDim;
+        args.nhead_stride_o   = kDim;
+        args.nhead_stride_lse = total_q;
+    }
+    else
+    {
+        const int sq = c.seqlen_q[0];
+        const int sk = c.seqlen_k[0];
+        if(c.is_batch_bshd)
+        {
+            args.stride_q       = c.nhead_q * kDim;
+            args.stride_k       = c.nhead_k * kDim;
+            args.stride_v       = c.nhead_k * kDim;
+            args.stride_o       = c.nhead_q * kDim;
+            args.nhead_stride_q = kDim;
+            args.nhead_stride_k = kDim;
+            args.nhead_stride_v = kDim;
+            args.nhead_stride_o = kDim;
+        }
+        else
+        {
+            args.stride_q       = kDim;
+            args.stride_k       = kDim;
+            args.stride_v       = kDim;
+            args.stride_o       = kDim;
+            args.nhead_stride_q = sq * kDim;
+            args.nhead_stride_k = sk * kDim;
+            args.nhead_stride_v = sk * kDim;
+            args.nhead_stride_o = sq * kDim;
+        }
+        args.nhead_stride_lse = sq;
+        args.batch_stride_q   = c.nhead_q * sq * kDim;
+        args.batch_stride_k   = c.nhead_k * sk * kDim;
+        args.batch_stride_v   = c.nhead_k * sk * kDim;
+        args.batch_stride_o   = c.nhead_q * sq * kDim;
+        args.batch_stride_lse = c.nhead_q * sq;
+    }
+
+    fmha_fwd_traits traits{};
+    traits.hdim_q        = kDim;
+    traits.hdim_v        = kDim;
+    traits.data_type     = dtype_str;
+    traits.is_group_mode = c.is_group_mode;
+    traits.is_v_rowmajor = true;
+    traits.mask_type     = c.mask_type;
+    traits.bias_type     = bias_enum::no_bias;
+    traits.has_lse       = c.has_lse;
+    traits.qscale_type   = quant_scale_enum::no_scale;
+
+    const float rc = fmha_fwd(traits, args, ck_tile::stream_config{nullptr, false});
+    ASSERT_GE(rc, 0.0f) << c.label << ": fmha_fwd failed";
+    ASSERT_EQ(hipGetLastError(), hipSuccess) << c.label;
+    ASSERT_EQ(hipDeviceSynchronize(), hipSuccess) << c.label;
+
+    EXPECT_NE(selected_kernel.find("_qr_tdm_asm_"), std::string::npos)
+        << c.label << ": " << selected_kernel;
+    const bool expect_hc4_effective = c.expect_hc4 && (ck_tile::get_max_cluster_size() >= 4);
+    const char* expected_tile =
+        c.expected_tile_override != nullptr ? c.expected_tile_override : "b128x256";
+    EXPECT_NE(selected_kernel.find(expected_tile), std::string::npos)
+        << c.label << ": " << selected_kernel;
+    if(expect_hc4_effective)
+    {
+        EXPECT_NE(selected_kernel.find("_hc4_qr_tdm_asm_"), std::string::npos)
+            << c.label << ": " << selected_kernel;
+        const bool is_m128n256      = (std::string_view(expected_tile) == "b128x256");
+        const auto [num_cus, _xccs] = ck_tile::GetFmhaFwdCuXccTopology();
+        const bool dq =
+            is_m128n256 && ck_tile::CanUseFmhaFwdAsmDoubleQ(
+                               true, batch, c.nhead_q, max_sq, kDim, 128, 128, false, num_cus);
+        const auto shape =
+            ck_tile::SelectFmhaFwdAsmClusterShape(4,
+                                                  is_m128n256,
+                                                  !is_m128n256,
+                                                  c.is_group_mode,
+                                                  c.mask_type != mask_enum::no_mask,
+                                                  c.nhead_q,
+                                                  ratio,
+                                                  max_sq,
+                                                  c.is_group_mode ? 0 : c.seqlen_k[0],
+                                                  128,
+                                                  dq,
+                                                  c.is_group_mode,
+                                                  c.is_group_mode,
+                                                  c.window_size_left,
+                                                  c.window_size_right,
+                                                  c.mask_type == mask_enum::mask_top_left,
+                                                  c.mask_type == mask_enum::mask_bottom_right,
+                                                  ck_tile::GetFmhaFwdMaxClusterSize());
+        const std::uint8_t exp_csz = (c.expected_cluster_size > 0) ? c.expected_cluster_size : 4u;
+        EXPECT_EQ(shape.cluster_size, exp_csz) << c.label << ": " << selected_kernel;
+        EXPECT_EQ(shape.cluster_q, c.expected_cluster_q) << c.label << ": " << selected_kernel;
+    }
+    else
+    {
+        EXPECT_EQ(selected_kernel.find("_hc4_"), std::string::npos)
+            << c.label << ": " << selected_kernel;
+    }
+
+    o_dev.FromDevice(o_host.data());
+    if(c.has_lse)
+        lse_dev.FromDevice(lse_host.data());
+
+    // Full-tensor non-finite scan across ALL written O (and LSE) elements so any skipped
+    // workgroup or mis-mapped query tile outside the sampled rows fails immediately.
+    for(std::size_t i = 0; i < o_host.size(); ++i)
+    {
+        ASSERT_TRUE(std::isfinite(ck_tile::type_convert<float>(o_host[i])))
+            << c.label << ": non-finite O at flat index " << i;
+    }
+    if(c.has_lse)
+    {
+        for(int b = 0; b < batch; ++b)
+        {
+            const int sq        = c.seqlen_q[static_cast<std::size_t>(b)];
+            const int sk        = c.seqlen_k[static_cast<std::size_t>(b)];
+            const int alignment = (c.mask_type == mask_enum::mask_bottom_right) ? (sk - sq) : 0;
+            for(int h = 0; h < c.nhead_q; ++h)
+            {
+                for(int q_row = 0; q_row < sq; ++q_row)
+                {
+                    int k_lo = 0;
+                    int k_hi = sk;
+                    if(c.mask_type != mask_enum::no_mask)
+                    {
+                        const int center = q_row + alignment;
+                        if(c.window_size_left >= 0)
+                            k_lo = std::max(0, center - c.window_size_left);
+                        if(c.window_size_right >= 0)
+                            k_hi = std::min(sk, center + c.window_size_right + 1);
+                    }
+                    const float got_lse = lse_host[lse_idx(b, h, q_row)];
+                    if(k_lo < k_hi)
+                        ASSERT_TRUE(std::isfinite(got_lse))
+                            << c.label << ": non-finite LSE b=" << b << " h=" << h
+                            << " row=" << q_row << " got=" << got_lse;
+                    else
+                        ASSERT_TRUE(std::isinf(got_lse) && got_lse < 0.0f)
+                            << c.label << ": empty-KV LSE not -inf b=" << b << " h=" << h
+                            << " row=" << q_row << " got=" << got_lse;
+                }
+            }
+        }
+    }
+
+    const auto [rtol_d, atol_d] = get_elimit<TypeConfig>("uf");
+    const float rtol            = static_cast<float>(rtol_d);
+    const float atol            = static_cast<float>(atol_d);
+    const float lse_tol         = std::is_same_v<TypeConfig, FmhaFwdFp16> ? 2e-3f : 2e-2f;
+
+    // Sampled-row exact FP32 online-softmax check across EVERY query head (all 4 cluster ranks
+    // and across multiple clusters when R=8) covering tile boundaries, partial tails, and the
+    // exact SWA left-edge transition computed by block_masking::compute_attention_tile_mask_range.
+    for(int b = 0; b < batch; ++b)
+    {
+        const int sq = c.seqlen_q[static_cast<std::size_t>(b)];
+        const int sk = c.seqlen_k[static_cast<std::size_t>(b)];
+        if(sq <= 0)
+            continue;
+        const std::vector<int> rows = build_sampled_rows(sq);
+
+        const int alignment = (c.mask_type == mask_enum::mask_bottom_right) ? (sk - sq) : 0;
+        for(int h = 0; h < c.nhead_q; ++h)
+        {
+            const int hk = h / ratio;
+            for(int q_row : rows)
+            {
+                int k_lo = 0;
+                int k_hi = sk;
+                if(c.mask_type != mask_enum::no_mask)
+                {
+                    const int center = q_row + alignment;
+                    if(c.window_size_left >= 0)
+                        k_lo = std::max(0, center - c.window_size_left);
+                    if(c.window_size_right >= 0)
+                        k_hi = std::min(sk, center + c.window_size_right + 1);
+                }
+                std::array<float, kDim> o_ref{};
+                float max_s   = -std::numeric_limits<float>::infinity();
+                float sum_exp = 0.0f;
+                if(k_lo < k_hi)
+                {
+                    std::vector<float> scores(static_cast<std::size_t>(k_hi - k_lo));
+                    for(int k_col = k_lo; k_col < k_hi; ++k_col)
+                    {
+                        float acc = 0.0f;
+                        for(int d = 0; d < kDim; ++d)
+                        {
+                            acc += ck_tile::type_convert<float>(q_host[q_idx(b, h, q_row, d)]) *
+                                   ck_tile::type_convert<float>(k_host[kv_idx(b, hk, k_col, d)]);
+                        }
+                        const float s                                  = acc * scale_s;
+                        scores[static_cast<std::size_t>(k_col - k_lo)] = s;
+                        max_s                                          = std::max(max_s, s);
+                    }
+                    for(int k_col = k_lo; k_col < k_hi; ++k_col)
+                    {
+                        const float p =
+                            std::exp(scores[static_cast<std::size_t>(k_col - k_lo)] - max_s);
+                        sum_exp += p;
+                        for(int d = 0; d < kDim; ++d)
+                        {
+                            o_ref[static_cast<std::size_t>(d)] +=
+                                p * ck_tile::type_convert<float>(v_host[kv_idx(b, hk, k_col, d)]);
+                        }
+                    }
+                    const float inv_sum = 1.0f / sum_exp;
+                    for(int d = 0; d < kDim; ++d)
+                        o_ref[static_cast<std::size_t>(d)] *= inv_sum;
+                }
+
+                for(int d = 0; d < kDim; ++d)
+                {
+                    const float got = ck_tile::type_convert<float>(o_host[q_idx(b, h, q_row, d)]);
+                    const float ref = o_ref[static_cast<std::size_t>(d)];
+                    ASSERT_TRUE(std::isfinite(got))
+                        << c.label << " b=" << b << " h=" << h << " row=" << q_row << " d=" << d;
+                    const float tol = atol + rtol * std::max(std::abs(got), std::abs(ref));
+                    ASSERT_LE(std::abs(got - ref), tol)
+                        << c.label << " b=" << b << " h=" << h << " row=" << q_row << " d=" << d
+                        << " got=" << got << " ref=" << ref;
+                }
+                if(c.has_lse)
+                {
+                    const float got_lse = lse_host[lse_idx(b, h, q_row)];
+                    if(k_lo < k_hi)
+                    {
+                        const float ref_lse = max_s + std::log(sum_exp);
+                        ASSERT_TRUE(std::isfinite(got_lse))
+                            << c.label << " LSE b=" << b << " h=" << h << " row=" << q_row;
+                        ASSERT_LE(std::abs(got_lse - ref_lse), lse_tol)
+                            << c.label << " LSE b=" << b << " h=" << h << " row=" << q_row
+                            << " got=" << got_lse << " ref=" << ref_lse;
+                    }
+                    else
+                    {
+                        ASSERT_TRUE(std::isinf(got_lse) && got_lse < 0.0f)
+                            << c.label << " masked LSE b=" << b << " h=" << h << " row=" << q_row
+                            << " got=" << got_lse;
+                    }
+                }
+            }
+        }
+    }
+}
+
+} // namespace
+
+TEST(TestCkTileFmhaFwd, QrTdmSchedM128N256HeadClusterAndCausal)
+{
+    if constexpr(ck_tile::is_any_of<DataTypeConfig, FmhaFwdFp16, FmhaFwdBf16>::value)
+    {
+        if(!ck_tile::is_gfx125_supported() ||
+           ck_tile::get_device_name().compare(0, 7, "gfx1250") != 0)
+            GTEST_SKIP() << "gfx1250 D128 M128xN256 qr_tdm_asm hc4 test requires gfx1250";
+        EXPECT_GE(ck_tile::get_max_cluster_size(), 4)
+            << "gfx1250 runtime must report cluster size >= 4 for M128xN256 hc4";
+
+        const std::vector<M256Hc4TestCase> cases = {
+            // GQA R=4 and R=8 dense (odd & even K, with/without LSE) -> _hc4.
+            {"BatchDenseR4OddKNoLse",
+             false,
+             4,
+             1,
+             {8192, 8192},
+             {16385, 16385},
+             mask_enum::no_mask,
+             -1,
+             -1,
+             false,
+             true},
+            {"BatchDenseR8Lse",
+             false,
+             8,
+             1,
+             {8192},
+             {16384},
+             mask_enum::no_mask,
+             -1,
+             -1,
+             true,
+             true},
+            // Dense MHA (R=1) with aligned Q (seqlen_q % 1024 == 0) and K % 256 == 0: exercises
+            // default-dispatched dim3(1, 4, 1) multi-axis Q-tile multicast AND Pass-1 reverse_kv.
+            {"BatchDenseMhaR1AlignedQMultiAxis",
+             false,
+             8,
+             8,
+             {8192},
+             {16384},
+             mask_enum::no_mask,
+             -1,
+             -1,
+             true,
+             true,
+             false,
+             nullptr,
+             4,
+             4},
+            // High score-spread RowMax overflow stress (+90.5 -> +181.0 score jumps).
+            {"BatchDenseHighScoreSpreadR4Lse",
+             false,
+             8,
+             2,
+             {8192},
+             {16384},
+             mask_enum::no_mask,
+             -1,
+             -1,
+             true,
+             true,
+             false,
+             nullptr,
+             4,
+             1,
+             true},
+            // Causal Top-Left R=4 (exercises M128xN256 ASM double-Q & cluster sync) -> _hc4.
+            {"BatchCausalTopLeftR4NoLse",
+             false,
+             4,
+             1,
+             {32768},
+             {32768},
+             mask_enum::mask_top_left,
+             -1,
+             0,
+             false,
+             true},
+            {"BatchCausalTopLeftR4Lse",
+             false,
+             4,
+             1,
+             {32768},
+             {32768},
+             mask_enum::mask_top_left,
+             -1,
+             0,
+             true,
+             true},
+            // Causal Bottom-Right R=8 odd K -> _hc4.
+            {"BatchCausalBottomRightR8OddK",
+             false,
+             8,
+             1,
+             {32768},
+             {32769},
+             mask_enum::mask_bottom_right,
+             -1,
+             0,
+             false,
+             true},
+            // Wide SWA left-edge guard (compute_attention_tile_mask_range steady-tile transition
+            // at row ~16384) -> _hc4.
+            {"BatchSwaBottomRightLeftEdgeR4NoLse",
+             false,
+             4,
+             1,
+             {32768},
+             {32769},
+             mask_enum::mask_bottom_right,
+             16384,
+             0,
+             false,
+             true},
+            {"BatchSwaTopLeftLeftEdgeR4Lse",
+             false,
+             4,
+             1,
+             {32768},
+             {32769},
+             mask_enum::mask_top_left,
+             16384,
+             0,
+             true,
+             true},
+            // Unaligned SWA window (16450 % 256 == 66) exercising non-tile-aligned left
+            // boundaries on M128xN256 ASM _hc4 with LSE stored.
+            {"BatchSwaUnalignedWindowR4Lse",
+             false,
+             4,
+             1,
+             {32768},
+             {32769},
+             mask_enum::mask_top_left,
+             16450,
+             0,
+             true,
+             true},
+            // Group-mode varlen dense R=8 exercising num_total_loop (kN=256) =
+            // 1, 1, 1, 2, 2, 3, 5, 500 inside a single _hc4 cluster launch.
+            {"GroupDenseVarlenLoopsR8Lse",
+             true,
+             8,
+             1,
+             {1024, 256, 300, 512, 128, 768, 64, 1024},
+             {64, 128, 256, 384, 512, 640, 1152, 127936},
+             mask_enum::no_mask,
+             -1,
+             -1,
+             true,
+             true},
+            // Group-mode varlen causal+SWA R=4 with alignment 0 and +127 (even & odd K-tile loops).
+            {"GroupSwaVarlenR4NoLse",
+             true,
+             4,
+             1,
+             {32768, 32768},
+             {32768, 32895},
+             mask_enum::mask_bottom_right,
+             16384,
+             0,
+             false,
+             true},
+            // Batch-mode BSHD unaligned Sq (32834 % 128 == 66) Causal Top-Left with LSE ->
+            // exercises tensor_store_from_lds partial-row OOB clipping and BSHD stride on
+            // M128xN256.
+            {"BatchCausalBshdUnalignedQR8Lse",
+             false,
+             8,
+             1,
+             {32834},
+             {32834},
+             mask_enum::mask_top_left,
+             -1,
+             0,
+             true,
+             true,
+             true},
+            // Group-mode ragged bottom-right causal where seq 1 has Sq=500 > Sk=100: exercises
+            // empty-KV cluster-barrier early exit (rows 0..383) and mixed empty+valid rows inside
+            // one M128xN256 tile (rows 384..399 empty, 400..499 valid) with LSE.
+            {"GroupCausalRaggedEmptyKvR4Lse",
+             true,
+             4,
+             1,
+             {65536, 500},
+             {65536, 100},
+             mask_enum::mask_bottom_right,
+             -1,
+             0,
+             true,
+             true},
+            // Unmasked MHA (R=1) group-mode Dense and unaligned-Q (seqlen_q % 1024 != 0)
+            // batch-mode Dense stay on unclustered hc1 M128xN256 ASM (_o1_qr_tdm_asm),
+            // exercising @NOCSYNC blocks and dual-Q Pass-1 reverse_kv traversal with LSE off/on.
+            {"GroupDenseMhaR1Hc1NoLse",
+             true,
+             8,
+             8,
+             {4096, 4352},
+             {16384, 16385},
+             mask_enum::no_mask,
+             -1,
+             -1,
+             false,
+             false},
+            {"GroupDenseMhaR1Hc1Lse",
+             true,
+             8,
+             8,
+             {4096, 4352},
+             {16385, 16384},
+             mask_enum::no_mask,
+             -1,
+             -1,
+             true,
+             false},
+            {"BatchDenseMhaR1UnalignedQHc1NoLse",
+             false,
+             8,
+             8,
+             {8448},
+             {16385},
+             mask_enum::no_mask,
+             -1,
+             -1,
+             false,
+             false},
+            {"BatchDenseMhaR1UnalignedQHc1BshdLse",
+             false,
+             8,
+             8,
+             {8448},
+             {16384},
+             mask_enum::no_mask,
+             -1,
+             -1,
+             true,
+             false,
+             true},
+            // Last-key (k = sk - 1) high-score-spread checks across all 4 unclustered unmasked
+            // M128xN256 paths (group & batch, LSE off/on) to stress forward tail RowMax and
+            // dual-Q Pass-1 reverse_kv initial-tile stability.
+            {"GroupDenseMhaR1Hc1LastKeyNoLse",
+             true,
+             8,
+             8,
+             {4096, 4352},
+             {16384, 16385},
+             mask_enum::no_mask,
+             -1,
+             -1,
+             false,
+             false,
+             false,
+             nullptr,
+             0,
+             1,
+             true},
+            {"GroupDenseMhaR1Hc1LastKeyLse",
+             true,
+             8,
+             8,
+             {4096, 4352},
+             {16385, 16384},
+             mask_enum::no_mask,
+             -1,
+             -1,
+             true,
+             false,
+             false,
+             nullptr,
+             0,
+             1,
+             true},
+            {"BatchDenseMhaR1UnalignedQHc1LastKeyNoLse",
+             false,
+             8,
+             8,
+             {8448},
+             {16385},
+             mask_enum::no_mask,
+             -1,
+             -1,
+             false,
+             false,
+             false,
+             nullptr,
+             0,
+             1,
+             true},
+            {"BatchDenseMhaR1UnalignedQHc1BshdLastKeyLse",
+             false,
+             8,
+             8,
+             {8448},
+             {16384},
+             mask_enum::no_mask,
+             -1,
+             -1,
+             true,
+             false,
+             true,
+             nullptr,
+             0,
+             1,
+             true},
+            // Group-mode MHA (R=1) causal stays unclustered (_o1_qr_tdm_asm) with LSE off/on
+            // (512 M256 blocks >= 2*num_cus on both 96-CU and 256-CU).
+            {"GroupCausalMhaR1Hc1NoLse",
+             true,
+             4,
+             4,
+             {16384, 16384},
+             {16385, 16385},
+             mask_enum::mask_top_left,
+             -1,
+             0,
+             false,
+             false},
+            {"GroupCausalMhaR1Hc1Lse",
+             true,
+             4,
+             4,
+             {16384, 16384},
+             {16385, 16385},
+             mask_enum::mask_top_left,
+             -1,
+             0,
+             true,
+             false},
+            // MHA (R=1) SWA and odd-K causal stay unclustered (_o1_qr_tdm_asm), while aligned
+            // R=1 causal and GQA R=2 upgrade to multi-axis / hc2 cluster launch (_o1_hc4_).
+            {"FallbackMhaR1Swa",
+             false,
+             4,
+             4,
+             {32768},
+             {32769},
+             mask_enum::mask_bottom_right,
+             16384,
+             0,
+             false,
+             false},
+            {"FallbackMhaR1CausalOddK",
+             false,
+             4,
+             4,
+             {32768},
+             {32769},
+             mask_enum::mask_bottom_right,
+             -1,
+             0,
+             true,
+             false},
+            {"MhaR1CausalAlignedMultiAxis",
+             false,
+             4,
+             4,
+             {32768},
+             {32768},
+             mask_enum::mask_bottom_right,
+             -1,
+             0,
+             true,
+             true,
+             false,
+             nullptr,
+             2,
+             2},
+            {"GqaR2CausalHc2Upgrade",
+             false,
+             4,
+             2,
+             {32768},
+             {32769},
+             mask_enum::mask_bottom_right,
+             -1,
+             0,
+             true,
+             true,
+             false,
+             nullptr,
+             2,
+             1},
+        };
+
+        for(const auto& c : cases)
+        {
+            SCOPED_TRACE(c.label);
+            RunQrTdmSchedM256Hc4Case<DataTypeConfig>(c);
+        }
+    }
+    else
+    {
+        GTEST_SKIP() << "D128 M128xN256 ASM qr_tdm_asm hc4 test is bf16/fp16 only";
+    }
+}
+
+TEST(TestCkTileFmhaFwd, QrTdmSchedM128N128HeadCluster)
+{
+    if constexpr(ck_tile::is_any_of<DataTypeConfig, FmhaFwdFp16, FmhaFwdBf16>::value)
+    {
+        if(!ck_tile::is_gfx125_supported() ||
+           ck_tile::get_device_name().compare(0, 7, "gfx1250") != 0)
+            GTEST_SKIP() << "gfx1250 D128 M128xN128 qr_tdm_asm hc4 test requires gfx1250";
+        EXPECT_GE(ck_tile::get_max_cluster_size(), 4)
+            << "gfx1250 runtime must report cluster size >= 4 for M128xN128 hc4";
+
+        const std::vector<M256Hc4TestCase> cases = {
+            // Short Dense (1K/2K, BSHD & BHSD, R=4 & R=8, unaligned K, with/without LSE) ->
+            // b128x128 _o2_hc4.
+            {"Batch1KDenseR8BshdNoLse",
+             false,
+             8,
+             1,
+             {1024},
+             {1024},
+             mask_enum::no_mask,
+             -1,
+             -1,
+             false,
+             true,
+             true,
+             "b128x128"},
+            {"Batch2KDenseR4BhsdOddKLse",
+             false,
+             4,
+             1,
+             {2048},
+             {2053},
+             mask_enum::no_mask,
+             -1,
+             -1,
+             true,
+             true,
+             false,
+             "b128x128"},
+            // Short Causal (1K/2K/4K, top-left & bottom-right, unaligned Q & K, LSE=0/1).
+            {"Batch1KCausalTopLeftR8BshdNoLse",
+             false,
+             8,
+             1,
+             {1024},
+             {1024},
+             mask_enum::mask_top_left,
+             -1,
+             0,
+             false,
+             true,
+             true,
+             "b128x128"},
+            {"Batch2KCausalBottomRightR4OddQKLse",
+             false,
+             4,
+             1,
+             {2114},
+             {2115},
+             mask_enum::mask_bottom_right,
+             -1,
+             0,
+             true,
+             true,
+             true,
+             "b128x128"},
+            {"Batch4KCausalBottomRightR8BhsdLse",
+             false,
+             8,
+             1,
+             {4096},
+             {4096},
+             mask_enum::mask_bottom_right,
+             -1,
+             0,
+             true,
+             true,
+             false,
+             "b128x128"},
+            // SWA 2048 (aligned and unaligned window / K, BSHD & BHSD, LSE=0/1).
+            {"Batch2KSwa2048R8BshdNoLse",
+             false,
+             8,
+             1,
+             {2048},
+             {2048},
+             mask_enum::mask_bottom_right,
+             2047,
+             0,
+             false,
+             true,
+             true,
+             "b128x128"},
+            {"Batch4KSwa2048UnalignedR4BshdLse",
+             false,
+             4,
+             1,
+             {4130},
+             {4165},
+             mask_enum::mask_top_left,
+             2066,
+             0,
+             true,
+             true,
+             true,
+             "b128x128"},
+            // Group-mode varlen Dense & ragged empty-KV Causal (1-tile, 2-tile, 3-tile, empty-KV
+            // early exit + mixed empty/valid rows within one 128-row tile) with LSE.
+            // Use >= 320 M128 blocks (> 256 CUs and > 96 CUs) so group mode selects b128x128
+            // instead of the low-grid b64x128 M64 group tile.
+            {"GroupDenseVarlenShortR8NoLse",
+             true,
+             16,
+             2,
+             {128, 192, 256, 300, 512},
+             {64, 128, 256, 384, 1025},
+             mask_enum::no_mask,
+             -1,
+             -1,
+             false,
+             true,
+             false,
+             "b128x128"},
+            {"GroupDenseVarlenShortR8Lse",
+             true,
+             16,
+             2,
+             {128, 192, 256, 300, 512},
+             {64, 128, 256, 384, 1025},
+             mask_enum::no_mask,
+             -1,
+             -1,
+             true,
+             true,
+             false,
+             "b128x128"},
+            // Unclustered batch-mode MHA (R=1) unaligned Q dense without LSE -> b128x128 _o2 hc1
+            // (BH=15 stays below pingpong 2*num_cus on both 96-CU and 256-CU).
+            {"BatchDenseMhaR1UnalignedQNoLse",
+             false,
+             5,
+             5,
+             {300, 300, 300},
+             {300, 300, 300},
+             mask_enum::no_mask,
+             -1,
+             -1,
+             false,
+             false,
+             true,
+             "b128x128"},
+            // Multi-batch group-mode causal with BH <= num_cus routes to unclustered _o2 hc1.
+            {"GroupCausalRaggedEmptyKvR4Lse",
+             true,
+             16,
+             4,
+             {2048, 500},
+             {2048, 100},
+             mask_enum::mask_bottom_right,
+             -1,
+             0,
+             true,
+             false,
+             false,
+             "b128x128"},
+            // Companion hc4 empty-KV case: BH = 2 * 160 = 320 > 256 (>= num_cus on both 256-CU
+            // and 96-CU) keeps M128xN128 _o2_hc4_qr_tdm_asm_ so the empty-KV early-exit
+            // cluster_barrier path (Q=500 > K=100 under bottom-right causal) is exercised on GPU.
+            {"GroupCausalRaggedEmptyKvR4Hc4Lse",
+             true,
+             160,
+             40,
+             {2048, 500},
+             {2048, 100},
+             mask_enum::mask_bottom_right,
+             -1,
+             0,
+             true,
+             true,
+             false,
+             "b128x128"},
+            // MHA (R=1) SWA and GQA (R=2) causal fall back to unclustered _o2 b128x128;
+            // aligned R=1 Dense upgrades to cluster launch (_o2_hc4).
+            {"FallbackMhaR1Swa2048",
+             false,
+             4,
+             4,
+             {4096},
+             {4097},
+             mask_enum::mask_bottom_right,
+             2047,
+             0,
+             false,
+             false,
+             true,
+             "b128x128"},
+            {"GqaR2Causal2KHc1Fallback",
+             false,
+             4,
+             2,
+             {2048},
+             {2049},
+             mask_enum::mask_bottom_right,
+             -1,
+             0,
+             true,
+             false,
+             true,
+             "b128x128"},
+            {"FallbackGqaR2Causal4K",
+             false,
+             4,
+             2,
+             {4096},
+             {4097},
+             mask_enum::mask_bottom_right,
+             -1,
+             0,
+             true,
+             false,
+             true,
+             "b128x128"},
+            {"MhaR1Dense1KMultiAxis",
+             false,
+             4,
+             4,
+             {1024},
+             {1024},
+             mask_enum::no_mask,
+             -1,
+             -1,
+             false,
+             true,
+             true,
+             "b128x128",
+             4,
+             4},
+        };
+
+        for(const auto& c : cases)
+        {
+            SCOPED_TRACE(c.label);
+            RunQrTdmSchedM256Hc4Case<DataTypeConfig>(c);
+        }
+    }
+    else
+    {
+        GTEST_SKIP() << "D128 M128xN128 qr_tdm_asm hc4 test is bf16/fp16 only";
+    }
+}

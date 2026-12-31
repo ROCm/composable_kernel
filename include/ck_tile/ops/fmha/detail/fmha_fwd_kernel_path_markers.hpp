@@ -99,6 +99,23 @@ struct uses_tdm_o_store<Pipeline, std::void_t<decltype(Pipeline::kTdmOStore)>>
 template <typename Pipeline>
 inline constexpr bool uses_tdm_o_store_v = uses_tdm_o_store<Pipeline>::value;
 
+// kHeadCluster: maximum number of workgroups in one 2D hardware cluster dim3(c_h, c_q, 1) sharing
+// the same (batch, kv_head) for K/V TDM multicast (1: unclustered; 4: up to 4 WGs in shapes
+// (4,1), (2,2), (1,4), (1,2), or (2,1)).
+template <typename Pipeline, typename = void>
+struct head_cluster_size : std::integral_constant<index_t, 1>
+{
+};
+
+template <typename Pipeline>
+struct head_cluster_size<Pipeline, std::void_t<decltype(Pipeline::kHeadCluster)>>
+    : std::integral_constant<index_t, static_cast<index_t>(Pipeline::kHeadCluster)>
+{
+};
+
+template <typename Pipeline>
+inline constexpr index_t head_cluster_size_v = head_cluster_size<Pipeline>::value;
+
 // Whether the K/V views take the NT_HT cache hint on gfx1250 (see
 // FmhaFwdKernel::kKVCoherence): TDM pipelines that stage K/V in their LDS arena,
 // fp16/bf16, head dims below 256, tiles of at most 64 rows.

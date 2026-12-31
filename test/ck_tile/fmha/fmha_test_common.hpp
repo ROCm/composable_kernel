@@ -7,6 +7,7 @@
 
 #include "ck_tile/ops/fmha/block/variants.hpp"
 #include "ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_sched.hpp"
+#include "ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_asm.hpp"
 #include "example/ck_tile/01_fmha/fmha_fwd.hpp"
 #include "gtest/gtest.h"
 

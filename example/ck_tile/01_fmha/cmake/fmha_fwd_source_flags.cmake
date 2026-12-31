@@ -8,7 +8,7 @@ function(ck_tile_fmha_fwd_get_source_compile_options fwd_blob_name out_var)
   # keep the default: built in this mode, which leaves the ALU dependency checks
   # to the compiler, they produce intermittently wrong O and LSE values.
   # Clang before 24 omits a required wait after the MX async scale loads in this mode.
-  if(fwd_blob_name MATCHES "^fmha_fwd_d(64|128|192)_(fp16|bf16)_.*_qr_tdm_(sched|pingpong_.*_nlse)(_.*)?_gfx125\\.cpp$"
+  if(fwd_blob_name MATCHES "^fmha_fwd_d(64|128|192)_(fp16|bf16)_.*_qr_tdm_(sched|asm|pingpong_.*_nlse)(_.*)?_gfx125\\.cpp$"
      OR (fwd_blob_name MATCHES "^fmha_fwd_d[0-9]+_[a-z0-9]+_.*_qr_tdm_fp8_sched_.*_gfx125\\.cpp$"
          AND NOT (fwd_blob_name MATCHES "_mx_" AND DEFINED CMAKE_HIP_COMPILER_VERSION
                   AND CMAKE_HIP_COMPILER_VERSION VERSION_LESS 24)))
@@ -24,12 +24,12 @@ function(ck_tile_fmha_fwd_get_source_compile_options fwd_blob_name out_var)
      OR fwd_blob_name MATCHES "^fmha_fwd_d64_[a-z0-9]+_.*_qr_tdm_fp8_sched_.*_(nqscale|pertensor|perhead)_ntrload_.*_gfx125\\.cpp$")
     list(APPEND compile_options -mllvm -amdgpu-codegenprepare-force-break-large-phis)
   endif()
-  # D128/D256 MX instances and D128 {256,128}x128 qr_tdm_sched instances keep wave-uniform
-  # branches (scale copy / LO-vs-HI wave specialization / 256-CU WGP-L2 dispatch) free of
-  # StructurizeCFG flow blocks so older clang 24 builds (ROCm 10.1/10.2) stay within the
-  # 512-VGPR 2-waves/SIMD budget with zero scratch spills.
+  # D128/D256 MX instances and D128 128x128 qr_tdm_{sched,asm} instances keep wave-uniform
+  # branches (scale copy / 256-CU WGP-L2 dispatch) free of StructurizeCFG flow blocks so older
+  # clang 24 builds (ROCm 10.1/10.2) stay within the 512-VGPR 2-waves/SIMD budget with zero
+  # scratch spills.
   if(fwd_blob_name MATCHES "^fmha_fwd_d(128|256)_mxfp8[a-z0-9]*_.*_qr_tdm_fp8_sched_.*_gfx125\\.cpp$"
-     OR fwd_blob_name MATCHES "^fmha_fwd_d128_(fp16|bf16)_.*_b(256|128)x128.*_qr_tdm_sched_.*_gfx125\\.cpp$")
+     OR fwd_blob_name MATCHES "^fmha_fwd_d128_(fp16|bf16)_.*_b128x128.*_qr_tdm_(sched|asm)_.*_gfx125\\.cpp$")
     list(APPEND compile_options -mllvm -structurizecfg-skip-uniform-regions)
   endif()
   # D256 non-MX instances allocate better with the dummy register allocation priority advisor.

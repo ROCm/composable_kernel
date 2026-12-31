@@ -4,7 +4,9 @@
 #include "fmha_test_common.hpp"
 #include "gtest/gtest.h"
 
+#include <algorithm>
 #include <atomic>
+#include <limits>
 #include <thread>
 
 namespace {
@@ -1542,6 +1544,361 @@ TEST(QrTdmSchedKernelContract, IsSupportedArgumentValidatesHeadDimsMasksM64SpanA
             EXPECT_EQ(gg_peer.y, 8u);
         }
     }
+}
+
+TEST(QrTdmAsmContract, PolicyValidationAndGroupKvHeadSwizzleTraits)
+{
+    using EpilogueBf16     = Default2DEpilogue<Default2DEpilogueProblem<float, bf16_t, true, true>>;
+    using Shape128         = TileFmhaShape<sequence<128, 128, 32, 128, 32, 128>,
+                                           sequence<4, 1, 1>,
+                                           sequence<16, 16, 32>,
+                                           sequence<4, 1, 1>,
+                                           sequence<16, 16, 32>,
+                                           true>;
+    using Shape128ColV     = TileFmhaShape<sequence<128, 128, 32, 128, 32, 128>,
+                                           sequence<4, 1, 1>,
+                                           sequence<16, 16, 32>,
+                                           sequence<4, 1, 1>,
+                                           sequence<16, 16, 32>,
+                                           false>;
+    using Shape256         = TileFmhaShape<sequence<128, 256, 32, 128, 32, 128>,
+                                           sequence<4, 1, 1>,
+                                           sequence<16, 16, 32>,
+                                           sequence<4, 1, 1>,
+                                           sequence<16, 16, 32>,
+                                           true>;
+    using TraitsO2         = TileFmhaTraits<true,
+                                            true,
+                                            true,
+                                            true,
+                                            false,
+                                            BlockAttentionBiasEnum::NO_BIAS,
+                                            false,
+                                            false,
+                                            false,
+                                            BlockAttentionQuantScaleEnum::NO_SCALE,
+                                            2>;
+    using TraitsO1         = TileFmhaTraits<true,
+                                            true,
+                                            true,
+                                            true,
+                                            false,
+                                            BlockAttentionBiasEnum::NO_BIAS,
+                                            false,
+                                            false,
+                                            false,
+                                            BlockAttentionQuantScaleEnum::NO_SCALE,
+                                            1>;
+    using GroupMask128Prob = BlockFmhaPipelineProblem<bf16_t,
+                                                      bf16_t,
+                                                      bf16_t,
+                                                      float,
+                                                      float,
+                                                      bf16_t,
+                                                      uint8_t,
+                                                      float,
+                                                      bf16_t,
+                                                      float,
+                                                      bf16_t,
+                                                      Shape128,
+                                                      true,
+                                                      ComposedAttention<0, true>,
+                                                      SimplifiedGenericAttentionMask<true>,
+                                                      false,
+                                                      TraitsO2>;
+    using GroupMask128ColVProb = BlockFmhaPipelineProblem<bf16_t,
+                                                          bf16_t,
+                                                          bf16_t,
+                                                          float,
+                                                          float,
+                                                          bf16_t,
+                                                          uint8_t,
+                                                          float,
+                                                          bf16_t,
+                                                          float,
+                                                          bf16_t,
+                                                          Shape128ColV,
+                                                          true,
+                                                          ComposedAttention<0, true>,
+                                                          SimplifiedGenericAttentionMask<true>,
+                                                          false,
+                                                          TraitsO2>;
+    using GroupMask256Prob     = BlockFmhaPipelineProblem<bf16_t,
+                                                          bf16_t,
+                                                          bf16_t,
+                                                          float,
+                                                          float,
+                                                          bf16_t,
+                                                          uint8_t,
+                                                          float,
+                                                          bf16_t,
+                                                          float,
+                                                          bf16_t,
+                                                          Shape256,
+                                                          true,
+                                                          ComposedAttention<0, true>,
+                                                          SimplifiedGenericAttentionMask<true>,
+                                                          false,
+                                                          TraitsO1>;
+    using Policy128            = FmhaTdmAsmPolicyFor<GroupMask128Prob, 1>;
+    using Policy256            = FmhaTdmAsmPolicyFor<GroupMask256Prob, 1>;
+
+    // IsSupportedProblem<P>() must reject column-major V (with its own matching policy so
+    // type-identity passes and kRowMajorV itself is exercised), non-float accumulators (with its
+    // own matching policy so kAccFloat is exercised), and mismatched Problem types.
+    using Policy128ColV          = FmhaTdmAsmPolicyFor<GroupMask128ColVProb, 1>;
+    using GroupMask128BadAccProb = BlockFmhaPipelineProblem<bf16_t,
+                                                            bf16_t,
+                                                            bf16_t,
+                                                            half_t,
+                                                            float,
+                                                            bf16_t,
+                                                            uint8_t,
+                                                            float,
+                                                            bf16_t,
+                                                            float,
+                                                            bf16_t,
+                                                            Shape128,
+                                                            true,
+                                                            ComposedAttention<0, true>,
+                                                            SimplifiedGenericAttentionMask<true>,
+                                                            false,
+                                                            TraitsO2>;
+    using Policy128BadAcc        = FmhaTdmAsmPolicyFor<GroupMask128BadAccProb, 1>;
+    static_assert(Policy128::template IsSupportedProblem<GroupMask128Prob>());
+    static_assert(!Policy128ColV::template IsSupportedProblem<GroupMask128ColVProb>());
+    static_assert(!Policy128BadAcc::template IsSupportedProblem<GroupMask128BadAccProb>());
+    static_assert(!Policy128::template IsSupportedProblem<GroupMask128ColVProb>());
+    static_assert(!Policy128::template IsSupportedProblem<GroupMask256Prob>());
+
+    // Group-mode masked M128xN128 ASM hc1 preserves kSupportsGroupKvHeadSwizzle; M128xN256
+    // excludes it.
+    using Kernel128 =
+        FmhaFwdKernel<BlockFmhaPipelineQRKSVSTdmAsm<GroupMask128Prob, Policy128>, EpilogueBf16>;
+    using Kernel256 =
+        FmhaFwdKernel<BlockFmhaPipelineQRKSVSTdmAsm<GroupMask256Prob, Policy256>, EpilogueBf16>;
+    static_assert(Kernel128::kSupportsGroupKvHeadSwizzle);
+    static_assert(!Kernel256::kSupportsGroupKvHeadSwizzle);
+    SUCCEED();
+}
+
+TEST(QrTdmSchedAsmMaskAndClusterContract, BlockMaskingHelpersAndClusterShapeOwner)
+{
+    // Verify block_masking.hpp mask-geometry helpers against mask.IsOutOfBound across top-left,
+    // bottom-right, finite/unaligned/unlimited/INT32_MAX windows, and empty-KV ranges.
+    struct MaskCase
+    {
+        int sq, sk, left, right;
+        bool top_left;
+    };
+    constexpr int kIntMax  = std::numeric_limits<int>::max();
+    const MaskCase cases[] = {
+        {512, 512, -1, 0, true},
+        {512, 512, -1, 0, false},
+        {500, 100, -1, 0, false},
+        {384, 768, -1, 0, false},
+        {640, 700, 200, 0, true},
+        {640, 700, 200, 0, false},
+        {640, 700, 190, 0, true},
+        {512, 512, kIntMax, 0, true},
+        {512, 512, kIntMax, 0, false},
+        {512, 512, kIntMax, kIntMax, true},
+        {512, 512, 0, 0, true},
+    };
+    auto verify_mask = [](auto mask, int sq, int sk) {
+        const auto offs = ck_tile::make_attention_mask_diag_offsets(mask);
+        for(int q0 = 0; q0 < sq; q0 += 128)
+        {
+            const auto r256 = ck_tile::compute_attention_tile_mask_range<128, 256>(mask, offs, q0);
+            const auto r128 = ck_tile::compute_attention_tile_mask_range<128, 128>(mask, offs, q0);
+            const int q_end = std::min(q0 + 128, sq);
+            EXPECT_EQ(r256.valid_q, q_end - q0);
+            EXPECT_EQ(r128.valid_q, q_end - q0);
+
+            int ref_min_k = sk;
+            int ref_max_k = -1;
+            for(int q = q0; q < q_end; ++q)
+            {
+                for(int k = 0; k < sk; ++k)
+                {
+                    if(!mask.IsOutOfBound(q, k))
+                    {
+                        ref_min_k = std::min(ref_min_k, k);
+                        ref_max_k = std::max(ref_max_k, k);
+                    }
+                }
+            }
+            const bool ref_has_kv = (ref_min_k <= ref_max_k);
+            ASSERT_EQ(r256.has_valid_kv, ref_has_kv);
+            ASSERT_EQ(r128.has_valid_kv, ref_has_kv);
+            if(ref_has_kv)
+            {
+                EXPECT_EQ(r256.min_k, ref_min_k);
+                EXPECT_EQ(r256.max_k, ref_max_k);
+                EXPECT_EQ(r128.min_k, ref_min_k);
+                EXPECT_EQ(r128.max_k, ref_max_k);
+                // Every steady tile [k_t, k_t + TileN - 1] must have zero masked positions for
+                // all valid rows in [q0, q_end).
+                for(int t = r256.first_tile + r256.num_left_masked;
+                    t < r256.first_tile + r256.num_left_masked + r256.num_steady;
+                    ++t)
+                {
+                    for(int q = q0; q < q_end; ++q)
+                        for(int k = t * 256; k < (t + 1) * 256; ++k)
+                            EXPECT_FALSE(mask.IsOutOfBound(q, k));
+                }
+                for(int t = r128.first_tile + r128.num_left_masked;
+                    t < r128.first_tile + r128.num_left_masked + r128.num_steady;
+                    ++t)
+                {
+                    for(int q = q0; q < q_end; ++q)
+                        for(int k = t * 128; k < (t + 1) * 128; ++k)
+                            EXPECT_FALSE(mask.IsOutOfBound(q, k));
+                }
+            }
+        }
+    };
+    for(const auto& mc : cases)
+    {
+        const auto sm = ck_tile::make_generic_attention_mask_from_lr_window<
+            ck_tile::SimplifiedGenericAttentionMask<true>>(
+            mc.left, mc.right, mc.sq, mc.sk, mc.top_left);
+        const auto gm = ck_tile::make_generic_attention_mask_from_lr_window<
+            ck_tile::GenericAttentionMask<true, true>>(
+            mc.left, mc.right, 0, mc.sq, mc.sk, mc.top_left);
+        EXPECT_EQ(gm.GetYTotal(), mc.sq);
+        EXPECT_EQ(gm.GetXTotal(), mc.sk);
+        EXPECT_EQ(gm.GetWindowY(), sm.GetWindowY());
+        EXPECT_EQ(gm.GetWindowX(), sm.GetWindowX());
+        EXPECT_EQ(gm.GetSink(), 0);
+        verify_mask(sm, mc.sq, mc.sk);
+        verify_mask(gm, mc.sq, mc.sk);
+    }
+
+    // Verify single-owner CanUseFmhaFwdAsmDoubleQ and SelectFmhaFwdAsmClusterShape across all
+    // five cluster shapes plus unclustered fallback and max_cluster downgrades.
+    EXPECT_TRUE(ck_tile::CanUseFmhaFwdAsmDoubleQ(true, 1, 8, 8192, 128, 128, 128, false, 256u));
+    EXPECT_FALSE(ck_tile::CanUseFmhaFwdAsmDoubleQ(true, 1, 8, 8192, 128, 128, 128, true, 256u));
+    EXPECT_FALSE(ck_tile::CanUseFmhaFwdAsmDoubleQ(true, 1, 4, 8192, 128, 128, 128, false, 256u));
+    const auto s41 = ck_tile::SelectFmhaFwdAsmClusterShape(4,
+                                                           true,
+                                                           false,
+                                                           false,
+                                                           false,
+                                                           8,
+                                                           4,
+                                                           8192,
+                                                           16384,
+                                                           128,
+                                                           true,
+                                                           false,
+                                                           false,
+                                                           -1,
+                                                           -1,
+                                                           false,
+                                                           false,
+                                                           4);
+    EXPECT_EQ(s41.cluster_size, 4u);
+    EXPECT_EQ(s41.cluster_q, 1u);
+    const auto s14 = ck_tile::SelectFmhaFwdAsmClusterShape(4,
+                                                           true,
+                                                           false,
+                                                           false,
+                                                           false,
+                                                           8,
+                                                           1,
+                                                           8192,
+                                                           16384,
+                                                           128,
+                                                           true,
+                                                           false,
+                                                           false,
+                                                           -1,
+                                                           -1,
+                                                           false,
+                                                           false,
+                                                           4);
+    EXPECT_EQ(s14.cluster_size, 4u);
+    EXPECT_EQ(s14.cluster_q, 4u);
+    const auto s22 = ck_tile::SelectFmhaFwdAsmClusterShape(4,
+                                                           true,
+                                                           false,
+                                                           false,
+                                                           true,
+                                                           4,
+                                                           2,
+                                                           32768,
+                                                           32768,
+                                                           128,
+                                                           true,
+                                                           false,
+                                                           false,
+                                                           -1,
+                                                           0,
+                                                           true,
+                                                           false,
+                                                           4);
+    EXPECT_EQ(s22.cluster_size, 4u);
+    EXPECT_EQ(s22.cluster_q, 2u);
+    const auto s12 = ck_tile::SelectFmhaFwdAsmClusterShape(4,
+                                                           true,
+                                                           false,
+                                                           false,
+                                                           true,
+                                                           4,
+                                                           1,
+                                                           32768,
+                                                           32768,
+                                                           128,
+                                                           true,
+                                                           false,
+                                                           false,
+                                                           -1,
+                                                           0,
+                                                           false,
+                                                           true,
+                                                           4);
+    EXPECT_EQ(s12.cluster_size, 2u);
+    EXPECT_EQ(s12.cluster_q, 2u);
+    const auto s21 = ck_tile::SelectFmhaFwdAsmClusterShape(4,
+                                                           true,
+                                                           false,
+                                                           false,
+                                                           true,
+                                                           4,
+                                                           2,
+                                                           32768,
+                                                           32769,
+                                                           128,
+                                                           true,
+                                                           false,
+                                                           false,
+                                                           -1,
+                                                           0,
+                                                           false,
+                                                           true,
+                                                           4);
+    EXPECT_EQ(s21.cluster_size, 2u);
+    EXPECT_EQ(s21.cluster_q, 1u);
+    const auto s0 = ck_tile::SelectFmhaFwdAsmClusterShape(4,
+                                                          false,
+                                                          true,
+                                                          false,
+                                                          true,
+                                                          4,
+                                                          2,
+                                                          2048,
+                                                          2048,
+                                                          128,
+                                                          false,
+                                                          false,
+                                                          false,
+                                                          -1,
+                                                          0,
+                                                          true,
+                                                          false,
+                                                          4);
+    EXPECT_FALSE(s0.valid());
 }
 
 } // namespace

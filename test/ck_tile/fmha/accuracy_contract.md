@@ -118,7 +118,7 @@ FP32 reference. On the follow-up multi-thousand-token wave-threshold
 configurations above 50,000,000 logical `(query_row, key)` pairs
 (`sample_tile_boundary_rows`), and in the sampled generic-mask suites
 (`GeneratedGroupCausalD128N128AndD192N96SampledReference`,
-`GeneratedCausalD128M256SampledReference`, and `GeneratedM64SampledReference`
+`GeneratedCausalD128M128N256AsmSampledReference`, and `GeneratedM64SampledReference`
 when `K > 4096`), `Compare` scans every logical O and LSE element for
 finiteness while checking values against the FP32 reference on the sampled
 tile/WMMA boundary and tail query rows (`sampled_query_rows`). Physical layouts
