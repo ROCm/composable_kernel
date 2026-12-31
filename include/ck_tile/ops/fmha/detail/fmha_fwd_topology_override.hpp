@@ -6,6 +6,7 @@
 #if !defined(__HIPCC_RTC__)
 
 #include "ck_tile/host/device_prop.hpp"
+#include "ck_tile/host/kernel_launch.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -148,6 +149,47 @@ class ScopedFmhaFwdTestStreamTopologyOverride
 
     private:
     detail::FmhaFwdTestStreamOverride prev_;
+};
+
+namespace detail {
+inline int& fmha_fwd_test_max_cluster_override_slot()
+{
+    thread_local int slot = -1;
+    return slot;
+}
+} // namespace detail
+
+// Test-only thread-local max-cluster-size hook consulted by generated fmha_fwd dispatch
+// constraints and MakeKargs() cluster-size selection (to simulate smaller max_cluster_size
+// devices such as 2 or 3 on 4-cluster hardware). Does not alter real HIP device capabilities;
+// overrides exceeding the physical device's get_max_cluster_size() are invalid for GPU launches.
+inline int GetFmhaFwdMaxClusterSize(hipStream_t stream = nullptr)
+{
+    const int override_val = detail::fmha_fwd_test_max_cluster_override_slot();
+    if(override_val >= 1)
+        return override_val;
+    return ck_tile::get_max_cluster_size(stream);
+}
+
+// RAII guard installing a thread-local GetFmhaFwdMaxClusterSize() override for unit tests.
+class ScopedFmhaFwdTestMaxClusterOverride
+{
+    public:
+    explicit ScopedFmhaFwdTestMaxClusterOverride(int max_cluster)
+        : prev_(detail::fmha_fwd_test_max_cluster_override_slot())
+    {
+        detail::fmha_fwd_test_max_cluster_override_slot() = max_cluster;
+    }
+    ~ScopedFmhaFwdTestMaxClusterOverride()
+    {
+        detail::fmha_fwd_test_max_cluster_override_slot() = prev_;
+    }
+    ScopedFmhaFwdTestMaxClusterOverride(const ScopedFmhaFwdTestMaxClusterOverride&) = delete;
+    ScopedFmhaFwdTestMaxClusterOverride&
+    operator=(const ScopedFmhaFwdTestMaxClusterOverride&) = delete;
+
+    private:
+    int prev_;
 };
 
 } // namespace ck_tile

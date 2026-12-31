@@ -414,8 +414,11 @@ TEST_P(QrTdmSchedGenericForward, GeneratedGroupCausalD128N128AndD192N96SampledRe
     }
 }
 
-TEST_P(QrTdmSchedGenericForward, GeneratedCausalD128M256SampledReference)
+TEST_P(QrTdmSchedGenericForward, GeneratedCausalD128M128N256AsmSampledReference)
 {
+    if(ck_tile::get_device_name().compare(0, 7, "gfx1250") != 0)
+        GTEST_SKIP() << "gfx1250 device required";
+
     const bool lse    = GetParam();
     constexpr int kD  = 128;
     constexpr int kHQ = 2, kHKV = 1;
@@ -438,7 +441,9 @@ TEST_P(QrTdmSchedGenericForward, GeneratedCausalD128M256SampledReference)
                              const std::vector<int32_t>& q_starts,
                              const std::vector<int32_t>& k_starts,
                              int max_q,
-                             const char* expected_mode_tag) {
+                             const char* expected_mode_tag,
+                             std::uint8_t expect_c_sz_when_hc4,
+                             std::uint8_t expect_c_q_when_hc4) {
         const int batch   = static_cast<int>(q_starts.size()) - 1;
         const int total_q = q_starts.back(), total_k = k_starts.back();
         const auto q = make_buf(total_q, kHQ, 0), k = make_buf(total_k, kHKV, 1),
@@ -498,11 +503,44 @@ TEST_P(QrTdmSchedGenericForward, GeneratedCausalD128M256SampledReference)
         ASSERT_GE(fmha_fwd(traits, args, {nullptr, false, 0, 0, 1}), 0.0f);
         ASSERT_EQ(hipDeviceSynchronize(), hipSuccess);
         ASSERT_NE(selected_kernel.find(expected_mode_tag), std::string::npos) << selected_kernel;
-        ASSERT_NE(selected_kernel.find("_b256x128x32x128x32x128_r8x1x1_"), std::string::npos)
+        ASSERT_NE(selected_kernel.find("_b128x256x32x128x32x128_r4x1x1_"), std::string::npos)
+            << selected_kernel;
+        ASSERT_NE(selected_kernel.find(ck_tile::get_max_cluster_size() >= 2 ? "_o1_hc4_qr_tdm_asm_"
+                                                                            : "_o1_qr_tdm_asm_"),
+                  std::string::npos)
             << selected_kernel;
         ASSERT_NE(selected_kernel.find(mask == mask_enum::no_mask ? "_nmask_" : "_mc_"),
                   std::string::npos)
             << selected_kernel;
+        if(ck_tile::get_max_cluster_size() >= 4)
+        {
+            const auto [num_cus, _] = ck_tile::GetFmhaFwdCuXccTopology();
+            const bool dq           = ck_tile::CanUseFmhaFwdAsmDoubleQ(
+                true, batch, kHQ, max_q, kD, 128, 128, false, num_cus);
+            const auto shape =
+                ck_tile::SelectFmhaFwdAsmClusterShape(4,
+                                                      true,
+                                                      false,
+                                                      group_mode,
+                                                      mask != mask_enum::no_mask,
+                                                      kHQ,
+                                                      kHQ / kHKV,
+                                                      max_q,
+                                                      group_mode ? 0 : total_k,
+                                                      128,
+                                                      dq,
+                                                      group_mode,
+                                                      group_mode,
+                                                      args.window_size_left,
+                                                      args.window_size_right,
+                                                      mask == mask_enum::mask_top_left,
+                                                      mask == mask_enum::mask_bottom_right,
+                                                      ck_tile::GetFmhaFwdMaxClusterSize());
+            EXPECT_EQ(shape.cluster_size, expect_c_sz_when_hc4)
+                << expected_mode_tag << " " << selected_kernel;
+            EXPECT_EQ(shape.cluster_q, expect_c_q_when_hc4)
+                << expected_mode_tag << " " << selected_kernel;
+        }
 
         o_d.FromDevice(o.data());
         if(lse)
@@ -600,22 +638,31 @@ TEST_P(QrTdmSchedGenericForward, GeneratedCausalD128M256SampledReference)
                                                    128u};
         const auto metrics = reference::Compare(seqs, ref, outs, {}, contract);
         EXPECT_TRUE(metrics.passed)
-            << expected_mode_tag << " M256 maxabs=" << metrics.max_abs_error;
+            << expected_mode_tag << " M128xN256 ASM maxabs=" << metrics.max_abs_error;
     };
 
-    // 1. Batch top-left causal at Q=K=32768 (1 * 2 * 128 = 256 M256 blocks >= num_cus).
-    run_m256_case(false, mask_enum::mask_top_left, {0, 32768}, {0, 32768}, 32768, "_batch_");
-    // 2. Group bottom-right causal with Q=[33024, 32768], K=[32768, 32768] (align=-256 on seq 0
-    //    masks all of q_tile=0 rows 0..255, exercising GenericAttentionMask empty-range early exit
-    //    and l==0 O=0/LSE=-inf guard alongside anti-phase LO/HI causal masking).
+    // 1. Batch top-left causal at Q=K=32768 (1 * 2 * 128 = 256 M256 blocks >= num_cus, R=2
+    // (2,2,1)).
     run_m256_case(
-        true, mask_enum::mask_bottom_right, {0, 33024, 65792}, {0, 32768, 65536}, 33024, "_group_");
+        false, mask_enum::mask_top_left, {0, 32768}, {0, 32768}, 32768, "_batch_", 4u, 2u);
+    // 2. Group bottom-right causal with Q=[33024, 32768], K=[32768, 32768] (align=-256 on seq 0
+    //    masks all of M128 q_tiles 0..1 rows 0..255, exercising GenericAttentionMask empty-range
+    //    early exit and l==0 O=0/LSE=-inf guard on M128xN256 ASM, R=2 (2,1,1)).
+    run_m256_case(true,
+                  mask_enum::mask_bottom_right,
+                  {0, 33024, 65792},
+                  {0, 32768, 65536},
+                  33024,
+                  "_group_",
+                  2u,
+                  1u);
     // 3. Batch unmasked (-m generic NoMask = GenericAttentionMask<false, false>) at Q=32768,
-    //    K=16513 (N=130, R=4 -> UseM256UnifiedUnroll3).
-    run_m256_case(false, mask_enum::no_mask, {0, 32768}, {0, 16513}, 32768, "_batch_");
+    //    K=16513 (kN=256 -> N=65 tiles, partial tail K tile, R=2 (2,2,1) on M128xN256 ASM).
+    run_m256_case(false, mask_enum::no_mask, {0, 32768}, {0, 16513}, 32768, "_batch_", 4u, 2u);
     // 4. Group unmasked (-m generic NoMask) with Q=[16384, 16384], K=[16513, 16513] (256 M256
-    //    blocks >= num_cus, N=130, R=4).
-    run_m256_case(true, mask_enum::no_mask, {0, 16384, 32768}, {0, 16513, 33026}, 16384, "_group_");
+    //    grid blocks >= num_cus, kN=256 -> N=65 tiles, R=2 (2,1,1) on M128xN256 ASM).
+    run_m256_case(
+        true, mask_enum::no_mask, {0, 16384, 32768}, {0, 16513, 33026}, 16384, "_group_", 2u, 1u);
 }
 
 INSTANTIATE_TEST_SUITE_P(FullCausal,

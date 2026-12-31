@@ -26,7 +26,10 @@ def rel_l2(a, b):
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("d", [64, 128])
-@pytest.mark.parametrize("lq, k_lens", [(40, [300, 0, 33, 129]), (512, [5252, 5253, 1000])])
+@pytest.mark.parametrize(
+    "lq, k_lens",
+    [(40, [300, 0, 33, 129]), (512, [5252, 5253, 1000]), (1024, [2048, 2048, 0, 2048])],
+)
 def test_broadcast_q(lq, k_lens, d, dtype):
     """One Q block for every batch: the same as Q copied per batch, without the copy."""
     torch.random.manual_seed(0)
@@ -107,6 +110,26 @@ def test_lse_log2(dropout_p, kv_shared, d):
     )
     assert torch.equal(out_e, out_2)
     torch.testing.assert_close(lse_2, lse_e * LOG2E, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("nheads", [2, 8])
+@pytest.mark.parametrize("lq, lk", [(512, 700), (1000, 1000), (2048, 2048), (4096, 5000)])
+def test_lse_log2_prefill(lq, lk, nheads, dtype):
+    """The base-2 LSE of d128 prefill, K and V two tensors: a workgroup of the kernels for long
+    sequences takes one query tile or two, and each tile's rows are in base 2 once."""
+    torch.random.manual_seed(3)
+    q = torch.randn(3 * lq, nheads, 128, device="cuda", dtype=dtype) * 0.5
+    k = torch.randn(3 * lk, nheads, 128, device="cuda", dtype=dtype) * 0.5
+    v = torch.randn_like(k)
+    args = (q, k, v, offsets([lq] * 3), offsets([lk] * 3), lq, lk)
+    out_e, lse_e, _ = fmha_varlen_func(*args, return_attn_probs=True)
+    out_2, lse_2, _ = fmha_varlen_func(*args, return_attn_probs=True, lse_log2=True)
+    assert torch.equal(out_e, out_2)
+    torch.testing.assert_close(lse_2, lse_e * LOG2E, rtol=1e-6, atol=1e-6)
+    s = torch.einsum("qhd,khd->hqk", q[lq : 2 * lq].float(), k[lk : 2 * lk].float()) * 128**-0.5
+    ref = torch.logsumexp(s, -1) * LOG2E
+    torch.testing.assert_close(lse_2[:, lq : 2 * lq], ref, rtol=1e-3, atol=1e-3)
 
 
 def test_lse_log2_paged_kv():

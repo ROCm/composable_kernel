@@ -10,6 +10,7 @@
 #include <functional>
 #include "ck_tile/core/config.hpp"
 #include "ck_tile/core/utility/ignore.hpp"
+#include "ck_tile/host/device_prop.hpp"
 #include "ck_tile/host/hip_check_error.hpp"
 #include "ck_tile/host/stream_config.hpp"
 #include "ck_tile/host/timer.hpp"
@@ -287,16 +288,17 @@ CK_TILE_HOST auto make_cluster_kernel(KernelImpl /*f*/,
 }
 #endif
 
-// Workgroups one cluster can hold on the current device: at most kMaxClusterWorkgroups, fewer when
-// the device (or the partition it runs in) has fewer workgroup processors per shader engine, 1
-// without cluster launch. A launch with a larger cluster fails with hipErrorInvalidClusterSize.
-CK_TILE_HOST int get_max_cluster_size()
+// Workgroups one cluster can hold on the launch stream's device (or the current device when
+// stream == nullptr): at most kMaxClusterWorkgroups, fewer when the device (or the partition it
+// runs in) has fewer workgroup processors per shader engine, 1 without cluster launch.
+// A launch with a larger cluster fails with hipErrorInvalidClusterSize.
+CK_TILE_HOST int get_max_cluster_size(hipStream_t stream = nullptr)
 {
     static std::array<std::atomic<int>, kMaxCachedDevices> per_device{};
-    int dev = 0;
-    if(hipGetDevice(&dev) != hipSuccess)
+    const int dev = detail::resolve_device_id(stream);
+    if(dev < 0)
         return 1;
-    const bool cached = 0 <= dev && dev < static_cast<int>(per_device.size());
+    const bool cached = dev < static_cast<int>(per_device.size());
     if(cached)
         if(const int size = per_device[dev].load(std::memory_order_relaxed); size > 0)
             return size;
@@ -305,6 +307,16 @@ CK_TILE_HOST int get_max_cluster_size()
     hipDeviceProp_t props{};
     if(hipGetDeviceProperties(&props, dev) == hipSuccess && props.clusterLaunch != 0)
     {
+        // hipOccupancyMaxPotentialClusterSize queries the current HIP device, so switch
+        // temporarily when `stream` targets a peer device.
+        int prev_dev      = -1;
+        bool switched_dev = false;
+        if(hipGetDevice(&prev_dev) == hipSuccess && prev_dev != dev)
+        {
+            if(hipSetDevice(dev) != hipSuccess)
+                return 1;
+            switched_dev = true;
+        }
         hipLaunchConfig_t config{};
         config.gridDim  = dim3(1);
         config.blockDim = dim3(1);
@@ -314,6 +326,8 @@ CK_TILE_HOST int get_max_cluster_size()
                hipSuccess &&
            limit > 1)
             size = std::min(limit, kMaxClusterWorkgroups);
+        if(switched_dev)
+            (void)hipSetDevice(prev_dev);
     }
 #endif
     if(cached)

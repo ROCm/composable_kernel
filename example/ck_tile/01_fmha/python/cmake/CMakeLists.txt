@@ -25,9 +25,13 @@ endforeach()
 list(JOIN target_ids , target_ids_arg)
 add_compile_definitions(CK_CMAKE_GPU_TARGET_IDS=${target_ids_arg})
 if(GPU_TARGETS MATCHES "gfx125")
-  # Match CK's top-level CMakeLists: the unified MMA framework is not yet
-  # supported on gfx125x, including in the host compilation pass; CK_USE_GFX1250 gives the
-  # host pass the gfx125x launch helpers (make_cluster_kernel, CK_TILE_ENABLE_CLUSTER_LAUNCH).
+  # Match CK's top-level CMakeLists, in the host compilation pass too:
+  # - USE_NEW_UNIFIED_FRAMEWORK=0: the unified MMA framework is not yet supported on gfx125x.
+  # - CK_USE_GFX1250: the gfx125x launch helpers (make_cluster_kernel) and
+  #   CK_TILE_ENABLE_CLUSTER_LAUNCH, so that get_max_cluster_size() reports the clusters the
+  #   qr_tdm_asm and qr_tdm_pingpong multicast kernels launch. BUILD_TESTING is OFF here: check
+  #   the kernels' VGPR / LDS budgets with check_qr_tdm_sched_resources.cmake after a compiler
+  #   update.
   add_compile_definitions(USE_NEW_UNIFIED_FRAMEWORK=0 CK_USE_GFX1250)
 endif()
 set(BUILD_TESTING OFF)

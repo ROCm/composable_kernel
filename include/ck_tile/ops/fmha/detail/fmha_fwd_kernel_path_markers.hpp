@@ -72,7 +72,7 @@ inline constexpr bool uses_batch_local_causal_order_v = []() {
 }();
 
 // Opt-in capabilities FmhaFwdKernel builds a pipeline's call around. A pipeline that does not
-// declare a member gets the default (false, or 0 for kHeadCluster):
+// declare a member gets the default (false, or 0 for kFixedHeadCluster):
 // - kTakesQuantScaleArgs: operator() also takes the soft cap, the randval window, the dropout
 //   and the pipeline's QuantScaleArgs; scale_s folds only the scales QuantScaleArgs lacks.
 // - kTakesMergedHeadRows: with Problem::kMergeNumHeadGroupsSeqLenQ the kernel's Q / O views
@@ -84,8 +84,8 @@ inline constexpr bool uses_batch_local_causal_order_v = []() {
 // - kTakesGroupBatchKargs: group mode's kargs carry FmhaFwdKernel::FmhaFwdGroupBatchKargs.
 // - kPersistent: a few workgroups a CU, each running the pipeline's RunItems over the
 //   (batch, head) items it owns (FmhaFwdKernel::run_persistent_).
-// - kHeadCluster: the query heads of a KV head run in clusters of this many workgroups along
-//   grid x (0: none).
+// - kFixedHeadCluster: the query heads of a KV head run in clusters of exactly this many
+//   workgroups along grid x (0: none).
 template <typename T>
 using has_quant_scale_args = decltype(T::kTakesQuantScaleArgs);
 
@@ -105,7 +105,7 @@ template <typename T>
 using has_persistent_items = decltype(T::kPersistent);
 
 template <typename T>
-using has_head_cluster = decltype(T::kHeadCluster);
+using has_fixed_head_cluster = decltype(T::kFixedHeadCluster);
 
 template <typename T>
 using has_scale_arg = decltype(T::ScaleArg(0.f));
@@ -160,8 +160,9 @@ inline constexpr bool runs_persistent_items_v = pipeline_capability_or<has_persi
     false, [](auto* p) { return std::remove_pointer_t<decltype(p)>::kPersistent; });
 
 template <typename T>
-inline constexpr index_t head_cluster_size_v = pipeline_capability_or<has_head_cluster, T>(
-    index_t{0}, [](auto* p) { return std::remove_pointer_t<decltype(p)>::kHeadCluster; });
+inline constexpr index_t fixed_head_cluster_size_v =
+    pipeline_capability_or<has_fixed_head_cluster, T>(
+        index_t{0}, [](auto* p) { return std::remove_pointer_t<decltype(p)>::kFixedHeadCluster; });
 
 template <typename Pipeline, typename = void>
 struct uses_qr_tdm_lds_arena : std::false_type
@@ -190,6 +191,23 @@ struct uses_tdm_o_store<Pipeline, std::void_t<decltype(Pipeline::kTdmOStore)>>
 
 template <typename Pipeline>
 inline constexpr bool uses_tdm_o_store_v = uses_tdm_o_store<Pipeline>::value;
+
+// kHeadCluster: maximum number of workgroups in one 2D hardware cluster dim3(c_h, c_q, 1) sharing
+// the same (batch, kv_head) for K/V TDM multicast (1: unclustered; 4: up to 4 WGs in shapes
+// (4,1), (2,2), (1,4), (1,2), or (2,1)).
+template <typename Pipeline, typename = void>
+struct head_cluster_size : std::integral_constant<index_t, 1>
+{
+};
+
+template <typename Pipeline>
+struct head_cluster_size<Pipeline, std::void_t<decltype(Pipeline::kHeadCluster)>>
+    : std::integral_constant<index_t, static_cast<index_t>(Pipeline::kHeadCluster)>
+{
+};
+
+template <typename Pipeline>
+inline constexpr index_t head_cluster_size_v = head_cluster_size<Pipeline>::value;
 
 // Whether the K/V views take the NT_HT cache hint on gfx1250 (see
 // FmhaFwdKernel::kKVCoherence): TDM pipelines that stage K/V in their LDS arena,

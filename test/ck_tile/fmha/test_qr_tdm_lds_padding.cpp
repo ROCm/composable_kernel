@@ -991,7 +991,7 @@ constexpr bool validate_kernel_capabilities()
     static_assert(ck_tile::detail::stores_whole_o_tiles_unchecked_v<Pipeline> == Declared);
     static_assert(ck_tile::detail::takes_group_batch_kargs_v<Pipeline> == Declared);
     static_assert(!ck_tile::detail::runs_persistent_items_v<Pipeline>);
-    static_assert(ck_tile::detail::head_cluster_size_v<Pipeline> == 0);
+    static_assert(ck_tile::detail::fixed_head_cluster_size_v<Pipeline> == 0);
     return true;
 }
 

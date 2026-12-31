@@ -11,6 +11,7 @@
 #include "ck_tile/ops/fmha/block/block_attention_quant_scale_enum.hpp"
 #include "ck_tile/ops/fmha/block/block_fmha_lse_max_logits.hpp"
 #include "ck_tile/ops/fmha/block/variants.hpp"
+#include "ck_tile/ops/fmha/detail/fmha_fwd_asm_cluster.hpp"
 #include "ck_tile/ops/fmha/detail/fmha_fwd_kernel_path_markers.hpp"
 #include "ck_tile/ops/fmha/detail/fmha_tdm_sched_config.hpp"
 #include "ck_tile/ops/fmha/detail/fmha_tdm_sched_output.hpp"
@@ -18,6 +19,7 @@
 #include "ck_tile/ops/fmha/kernel/fmha_fwd_workgroup_mapping.hpp"
 #if !defined(__HIPCC_RTC__)
 #include "ck_tile/host/device_prop.hpp"
+#include "ck_tile/host/kernel_launch.hpp"
 #include "ck_tile/ops/fmha/detail/fmha_fwd_topology_override.hpp"
 #endif
 
@@ -226,6 +228,28 @@ static inline constexpr index_t num_kv_lds_slots_v = []() -> index_t {
         return 2;
 }();
 
+template <typename T>
+using has_asm_m128n256_mainloop = decltype(T::kUseAsmM128N256Mainloop);
+
+template <typename T>
+static inline constexpr bool uses_asm_m128n256_mainloop_v = []() {
+    if constexpr(is_detected<has_asm_m128n256_mainloop, T>::value)
+        return static_cast<bool>(T::kUseAsmM128N256Mainloop);
+    else
+        return false;
+}();
+
+template <typename T>
+using has_asm_m128n128_mainloop = decltype(T::kUseAsmM128N128Mainloop);
+
+template <typename T>
+static inline constexpr bool uses_asm_m128n128_mainloop_v = []() {
+    if constexpr(is_detected<has_asm_m128n128_mainloop, T>::value)
+        return static_cast<bool>(T::kUseAsmM128N128Mainloop);
+    else
+        return false;
+}();
+
 // Kernel-path marker fallback: qr_tdm used these paths before opt-in markers
 // were introduced.
 template <typename T>
@@ -328,19 +352,27 @@ struct FmhaFwdKernel
         detail::uses_tdm_affine_dram_path_v<FmhaPipeline, detail::is_named_qr_tdm>;
     static constexpr bool kUsesFixedSegmentedLdsArena =
         detail::uses_fixed_segmented_lds_arena_v<FmhaPipeline>;
+    static constexpr index_t kHeadCluster = detail::head_cluster_size_v<FmhaPipeline>;
+    static_assert(kHeadCluster >= 1 && (kHeadCluster & (kHeadCluster - 1)) == 0 &&
+                      kHeadCluster <= 16,
+                  "FmhaPipeline::kHeadCluster must be a power of two in [1, 16]");
     static_assert(kStoreMaxLogits == FmhaPipeline::Problem::kStoreMaxLogits,
                   "max logits are requested from a pipeline that does not store them");
 
     // The pipeline runs RunItems over a workgroup's (batch, head) items (run_persistent_).
     static constexpr bool kIsPersistent = detail::runs_persistent_items_v<FmhaPipeline>;
-    // GQA's query heads of a KV head in clusters along grid x (0: none)
-    static constexpr index_t kHeadCluster = detail::head_cluster_size_v<FmhaPipeline>;
+    // GQA's query heads of a KV head in clusters of exactly this many workgroups along grid x
+    // (0: none)
+    static constexpr index_t kFixedHeadCluster = detail::fixed_head_cluster_size_v<FmhaPipeline>;
+    static_assert(kFixedHeadCluster == 0 || kHeadCluster == 1,
+                  "a pipeline declares kHeadCluster or kFixedHeadCluster, not both");
 
     static constexpr std::string_view kPipelineName = FmhaPipeline::name;
     // The qr_tdm family pipelines take lse_log2 and compute the LSE in base 2 (fmha_lse)
     static constexpr bool kStoresLseLog2 =
         kPipelineName == "qr_tdm" || kPipelineName == "qr_tdm_pingpong" ||
-        kPipelineName == "qr_tdm_sched" || kPipelineName == "qr_tdm_kvshared";
+        kPipelineName == "qr_tdm_sched" || kPipelineName == "qr_tdm_asm" ||
+        kPipelineName == "qr_tdm_kvshared";
 
     // The pipeline's opt-in capabilities (detail/fmha_fwd_kernel_path_markers.hpp).
     static constexpr bool kTakesQuantScaleArgs  = detail::takes_quant_scale_args_v<FmhaPipeline>;
@@ -390,10 +422,12 @@ struct FmhaFwdKernel
 
     static constexpr bool kUseAsyncCopy = FmhaPipeline::Policy::AsyncCopy;
     static constexpr bool kUseTrLoad    = detail::is_using_trload_v<FmhaPipeline>;
+    static constexpr bool kIsTdmSchedOrAsm =
+        kPipelineName == "qr_tdm_sched" || kPipelineName == "qr_tdm_asm";
     static constexpr bool kIsTdmSchedD128 =
-        kPipelineName == "qr_tdm_sched" && FmhaPipeline::BlockFmhaShape::kQKHeaddim == 128;
+        kIsTdmSchedOrAsm && FmhaPipeline::BlockFmhaShape::kQKHeaddim == 128;
     static constexpr bool kIsTdmSchedV128 =
-        kPipelineName == "qr_tdm_sched" && FmhaPipeline::BlockFmhaShape::kN1 == 128;
+        kIsTdmSchedOrAsm && FmhaPipeline::BlockFmhaShape::kN1 == 128;
     static constexpr bool kUseAsyncLdsOStore =
         kIsTdmSchedV128 && kUsesFixedSegmentedLdsArena && sizeof(ODataType) == 2;
     // Eligible batch- and group-mode qr_tdm_sched tiles fit two co-resident workgroups in the
@@ -403,12 +437,14 @@ struct FmhaFwdKernel
     // Read-first D64 M128xN64 is also excluded because its short-K launches lose more in mapping
     // prologue instructions than they gain in L2 reuse (measured 2026-11-28).
     static constexpr bool kSupportsGroupWgpL2 =
-        kHasMask && kPipelineName == "qr_tdm_sched" && !kHasDropout &&
-        !kMergeNumHeadGroupsSeqLenQ &&
+        kHasMask && kIsTdmSchedOrAsm && !kHasDropout && !kMergeNumHeadGroupsSeqLenQ &&
+        kHeadCluster == 1 &&
         (FmhaPipeline::GetSmemSize() <= FmhaFwdGroupWgpL2Config::kMaxSmemTwoWgsPerCu) &&
         !(FmhaPipeline::kQKHeaddim == 64 && FmhaPipeline::kN0 == 64);
     static constexpr bool kSupportsM256StreamOrder =
-        kPipelineName == "qr_tdm_sched" && FmhaPipeline::kM0 == 256 &&
+        kIsTdmSchedOrAsm &&
+        ((FmhaPipeline::kM0 == 256 && FmhaPipeline::kN0 == 128) ||
+         (FmhaPipeline::kM0 == 128 && FmhaPipeline::kN0 == 256)) &&
         FmhaPipeline::kQKHeaddim == 128 && FmhaPipeline::kN1 == 128 && !kHasDropout &&
         !kMergeNumHeadGroupsSeqLenQ;
     // Kernels that read Kargs::enable_256cu_wgp_l2 (recording 256-CU / 8-XCC gfx125 launch
@@ -418,17 +454,21 @@ struct FmhaFwdKernel
     static constexpr index_t kOHeadBytes =
         static_cast<index_t>(FmhaPipeline::kN1 * sizeof(ODataType));
     static constexpr bool kSupportsGroupKvHeadSwizzle =
-        kIsGroupMode && kPipelineName == "qr_tdm_sched" && !kHasDropout &&
-        !kMergeNumHeadGroupsSeqLenQ &&
+        kIsGroupMode && kIsTdmSchedOrAsm && !kHasDropout && !kMergeNumHeadGroupsSeqLenQ &&
+        kHeadCluster == 1 && !detail::uses_asm_m128n256_mainloop_v<FmhaPipeline> &&
         (kHasMask || (kOHeadBytes < FmhaFwdGroupWgpL2Config::kGl2cCacheLineBytes));
     static constexpr bool kAllowPersistentDoubleQ =
         kIsGroupMode && kHasMask && kPipelineName == "qr_tdm_sched" && FmhaPipeline::kM0 == 128 &&
+        kHeadCluster == 1 &&
         ((FmhaPipeline::kQKHeaddim == 128 && FmhaPipeline::kN0 == 128) ||
          (FmhaPipeline::kQKHeaddim == 192 &&
           (FmhaPipeline::kN0 == 64 || FmhaPipeline::kN0 == 96))) &&
         BiasEnum == BlockAttentionBiasEnum::NO_BIAS && !kStoreMaxLogits && !kHasDropout &&
         !kSkipMinSeqlenQ && !kMergeNumHeadGroupsSeqLenQ &&
         QScaleEnum == BlockAttentionQuantScaleEnum::NO_SCALE;
+    static constexpr bool kSupportsAsmDoubleQ = detail::uses_asm_m128n256_mainloop_v<FmhaPipeline>;
+    static_assert(!(kAllowPersistentDoubleQ && kSupportsAsmDoubleQ),
+                  "kAllowPersistentDoubleQ and kSupportsAsmDoubleQ are mutually exclusive");
     static constexpr index_t kAsyncOStoreBytes          = kFmhaOTileAsyncStoreBytes;
     static constexpr index_t kAsyncOStoreVec            = kAsyncOStoreBytes / sizeof(ODataType);
     static constexpr uint64_t kAsyncOTileSpanLimitBytes = uint64_t{1} << 32;
@@ -441,12 +481,19 @@ struct FmhaFwdKernel
     static constexpr bool kUseBatchLocalCausalOrder =
         detail::uses_batch_local_causal_order_v<FmhaPipeline, detail::is_named_qr_tdm>;
 
-    // Scheduled BF16 D128 M128xN128 batch-mode causal XCD grouping (both LSE-off and FP32 LSE-on).
-    // GetTileIndex applies architecture and runtime layout/length/topology gates per workgroup.
+    // Scheduled BF16 (and FP16 ASM occ=2) D128 M128xN128 batch-mode causal XCD grouping (both
+    // LSE-off and FP32 LSE-on). GetTileIndex applies architecture and runtime
+    // layout/length/topology gates per workgroup.
     static constexpr bool kSupportsXcdCausalOrder =
         kHasMask && !kIsGroupMode && kIsTdmSchedD128 && FmhaPipeline::kM0 == 128 &&
-        FmhaPipeline::kN0 == 128 && std::is_same_v<QDataType, ck_tile::bf16_t> &&
-        std::is_same_v<KDataType, ck_tile::bf16_t> && std::is_same_v<VDataType, ck_tile::bf16_t> &&
+        FmhaPipeline::kN0 == 128 && kHeadCluster == 1 &&
+        ((std::is_same_v<QDataType, ck_tile::bf16_t> &&
+          std::is_same_v<KDataType, ck_tile::bf16_t> &&
+          std::is_same_v<VDataType, ck_tile::bf16_t>) ||
+         (detail::uses_asm_m128n128_mainloop_v<FmhaPipeline> &&
+          std::is_same_v<QDataType, ck_tile::half_t> &&
+          std::is_same_v<KDataType, ck_tile::half_t> &&
+          std::is_same_v<VDataType, ck_tile::half_t>)) &&
         !kHasDropout && !kHasSink && !kHasLogitsSoftCap &&
         BiasEnum == BlockAttentionBiasEnum::NO_BIAS &&
         QScaleEnum == BlockAttentionQuantScaleEnum::NO_SCALE;
@@ -702,9 +749,16 @@ struct FmhaFwdKernel
         bool persistent_balance = false;
     };
 
-    struct FmhaFwdBatchWgpL2Kargs
+    struct alignas(4) FmhaFwdBatchWgpL2Kargs
     {
         bool enable_256cu_wgp_l2 = false;
+        bool double_q_tiles      = false;
+    };
+
+    struct alignas(4) FmhaFwdClusterKargs
+    {
+        uint8_t cluster_size = static_cast<uint8_t>(kHeadCluster);
+        uint8_t cluster_q    = 1;
     };
 
     // The GDPA pre-norm kernel's norms (is_head_teams_v): weights and a bias of num_head_q * hdim
@@ -820,11 +874,12 @@ struct FmhaFwdKernel
           std::conditional_t<kNeeds256Cu8XccTopologyKarg,
                              FmhaFwdBatchWgpL2Kargs,
                              FmhaFwdEmptyKargs<7>>,
-          std::conditional_t<kHasGdpaNormKargs, FmhaFwdGdpaNormKargs, FmhaFwdEmptyKargs<8>>,
-          std::conditional_t<kHasGdpaKargs, FmhaFwdGdpaKargs, FmhaFwdEmptyKargs<9>>,
+          std::conditional_t<(kHeadCluster > 1), FmhaFwdClusterKargs, FmhaFwdEmptyKargs<8>>,
+          std::conditional_t<kHasGdpaNormKargs, FmhaFwdGdpaNormKargs, FmhaFwdEmptyKargs<9>>,
+          std::conditional_t<kHasGdpaKargs, FmhaFwdGdpaKargs, FmhaFwdEmptyKargs<10>>,
           std::conditional_t<kHasGdpaQEncodingKargs,
                              FmhaFwdGdpaQEncodingKargs,
-                             FmhaFwdEmptyKargs<10>>
+                             FmhaFwdEmptyKargs<11>>
     {
         ck_tile::index_t batch_stride_q;
         ck_tile::index_t batch_stride_k;
@@ -862,12 +917,13 @@ struct FmhaFwdKernel
           std::conditional_t<kHasLogitsSoftCap, FmhaFwdLogitsSoftCapKargs, FmhaFwdEmptyKargs<5>>,
           std::conditional_t<kSkipMinSeqlenQ, FmhaFwdSkipMinSeqlenQKargs, FmhaFwdEmptyKargs<6>>,
           std::conditional_t<kStoreMaxLogits, FmhaFwdMaxLogitsKargs, FmhaFwdEmptyKargs<7>>,
-          std::conditional_t<kTakesGroupBatchKargs, FmhaFwdGroupBatchKargs, FmhaFwdEmptyKargs<8>>,
-          std::conditional_t<kHasGdpaNormKargs, FmhaFwdGdpaNormKargs, FmhaFwdEmptyKargs<9>>,
-          std::conditional_t<kHasGdpaKargs, FmhaFwdGdpaKargs, FmhaFwdEmptyKargs<10>>,
+          std::conditional_t<(kHeadCluster > 1), FmhaFwdClusterKargs, FmhaFwdEmptyKargs<8>>,
+          std::conditional_t<kTakesGroupBatchKargs, FmhaFwdGroupBatchKargs, FmhaFwdEmptyKargs<9>>,
+          std::conditional_t<kHasGdpaNormKargs, FmhaFwdGdpaNormKargs, FmhaFwdEmptyKargs<10>>,
+          std::conditional_t<kHasGdpaKargs, FmhaFwdGdpaKargs, FmhaFwdEmptyKargs<11>>,
           std::conditional_t<kHasGdpaQEncodingKargs,
                              FmhaFwdGdpaQEncodingKargs,
-                             FmhaFwdEmptyKargs<11>>
+                             FmhaFwdEmptyKargs<12>>
     {
         const int32_t* seqstart_q_ptr;
         const int32_t* seqstart_k_ptr;
@@ -964,7 +1020,9 @@ struct FmhaFwdKernel
                   const void* sink_ptr              = nullptr,
                   ck_tile::index_t num_head_q_total = 0,
                   ck_tile::index_t head_start       = 0,
-                  LaunchStream stream               = nullptr)
+                  LaunchStream stream               = nullptr,
+                  ck_tile::index_t batch            = 0,
+                  ck_tile::index_t max_seqlen_q     = 0)
     {
         Kargs kargs{{q_ptr,
                      k_ptr,
@@ -1001,6 +1059,7 @@ struct FmhaFwdKernel
                     {},               // placeholder for logits_soft_cap
                     {},               // placeholder for max_logits
                     {},               // placeholder for wgp_l2
+                    {},               // placeholder for cluster
                     {},               // placeholder for the GDPA row norms
                     {},               // placeholder for the GDPA activation
                     {},               // placeholder for the GDPA Q encodings
@@ -1123,14 +1182,71 @@ struct FmhaFwdKernel
         if constexpr(kNeeds256Cu8XccTopologyKarg)
         {
             const auto [topo_cus, topo_xccs] = ck_tile::GetFmhaFwdCuXccTopology(stream);
-            if(FmhaFwdGroupWgpL2Config::IsTarget256Cu8XccTopology(topo_cus, topo_xccs))
+            const bool want_wgp_l2 =
+                FmhaFwdGroupWgpL2Config::IsTarget256Cu8XccTopology(topo_cus, topo_xccs);
+            const bool is_gfx125 = (want_wgp_l2 || kSupportsAsmDoubleQ)
+                                       ? ck_tile::IsFmhaFwdGfx125Supported(stream)
+                                       : false;
+            if(want_wgp_l2)
             {
-                kargs.enable_256cu_wgp_l2 = ck_tile::IsFmhaFwdGfx125Supported(stream);
+                kargs.enable_256cu_wgp_l2 = is_gfx125;
+            }
+            if constexpr(kSupportsAsmDoubleQ)
+            {
+                const index_t eff_sq = (max_seqlen_q > 0) ? max_seqlen_q : seqlen_q;
+                if(CanUseFmhaFwdAsmDoubleQ(is_gfx125,
+                                           batch,
+                                           num_head_q,
+                                           eff_sq,
+                                           hdim_v,
+                                           FmhaPipeline::kM0,
+                                           FmhaPipeline::kN1,
+                                           /*has_seqlen_k_ptr=*/false,
+                                           topo_cus))
+                {
+                    kargs.double_q_tiles = true;
+                }
             }
         }
 #else
         (void)stream;
+        (void)batch;
+        (void)max_seqlen_q;
 #endif
+        if constexpr(kHeadCluster > 1)
+        {
+#if !defined(__HIPCC_RTC__)
+            const int max_cluster = ck_tile::GetFmhaFwdMaxClusterSize(stream);
+#else
+            const int max_cluster = kHeadCluster;
+#endif
+            bool dq = false;
+            if constexpr(kSupportsAsmDoubleQ)
+                dq = kargs.double_q_tiles;
+            const index_t eff_sq = (max_seqlen_q > 0) ? max_seqlen_q : seqlen_q;
+            const auto mt        = static_cast<GenericAttentionMaskEnum>(mask_type);
+            const auto shape =
+                SelectFmhaFwdAsmClusterShape(kHeadCluster,
+                                             detail::uses_asm_m128n256_mainloop_v<FmhaPipeline>,
+                                             detail::uses_asm_m128n128_mainloop_v<FmhaPipeline>,
+                                             /*is_group_mode=*/false,
+                                             kHasMask,
+                                             num_head_q,
+                                             nhead_ratio_qk,
+                                             eff_sq,
+                                             seqlen_k,
+                                             FmhaPipeline::kM0,
+                                             dq,
+                                             cu_seqlen_q_ptr != nullptr,
+                                             cu_seqlen_k_ptr != nullptr,
+                                             window_size_left,
+                                             window_size_right,
+                                             mt == GenericAttentionMaskEnum::MASK_FROM_TOP_LEFT,
+                                             mt == GenericAttentionMaskEnum::MASK_FROM_BOTTOM_RIGHT,
+                                             max_cluster);
+            kargs.cluster_size = shape.cluster_size;
+            kargs.cluster_q    = shape.cluster_q;
+        }
         return kargs;
     }
 
@@ -1500,6 +1616,7 @@ struct FmhaFwdKernel
                     {},               // placeholder for logits_soft_cap
                     {},               // placeholder for min_seqlen_q
                     {},               // placeholder for max_logits
+                    {},               // placeholder for cluster
                     {},               // placeholder for the group batch kargs
                     {},               // placeholder for the GDPA row norms
                     {},               // placeholder for the GDPA activation
@@ -1637,7 +1754,7 @@ struct FmhaFwdKernel
                 FmhaFwdGroupWgpL2Config::IsTarget256Cu8XccTopology(topo_cus, topo_xccs);
             const bool want_group_xcds =
                 kSupportsGroupKvHeadSwizzle && (topo_xccs >= 1u && topo_xccs <= 255u);
-            if(want_wgp_l2 || want_group_xcds)
+            if(want_wgp_l2 || want_group_xcds || kSupportsAsmDoubleQ)
             {
                 const bool is_gfx125 = ck_tile::IsFmhaFwdGfx125Supported(stream);
                 if constexpr(kNeeds256Cu8XccTopologyKarg)
@@ -1649,6 +1766,21 @@ struct FmhaFwdKernel
                     kargs.group_num_xcds = (is_gfx125 && want_group_xcds)
                                                ? static_cast<uint8_t>(topo_xccs)
                                                : uint8_t{0};
+                }
+                if constexpr(kSupportsAsmDoubleQ)
+                {
+                    if(CanUseFmhaFwdAsmDoubleQ(is_gfx125,
+                                               batch,
+                                               kargs.num_head_q,
+                                               max_seqlen_q,
+                                               hdim_v,
+                                               FmhaPipeline::kM0,
+                                               FmhaPipeline::kN1,
+                                               kargs.seqlen_k_ptr != nullptr,
+                                               topo_cus))
+                    {
+                        kargs.double_q_tiles = true;
+                    }
                 }
             }
         }
@@ -1684,6 +1816,39 @@ struct FmhaFwdKernel
         (void)total_seqlen_k;
         (void)stream;
 #endif
+        if constexpr(kHeadCluster > 1)
+        {
+#if !defined(__HIPCC_RTC__)
+            const int max_cluster = ck_tile::GetFmhaFwdMaxClusterSize(stream);
+#else
+            const int max_cluster = kHeadCluster;
+#endif
+            bool dq = false;
+            if constexpr(kSupportsAsmDoubleQ)
+                dq = kargs.double_q_tiles;
+            const auto mt = static_cast<GenericAttentionMaskEnum>(mask_type);
+            const auto shape =
+                SelectFmhaFwdAsmClusterShape(kHeadCluster,
+                                             detail::uses_asm_m128n256_mainloop_v<FmhaPipeline>,
+                                             detail::uses_asm_m128n128_mainloop_v<FmhaPipeline>,
+                                             /*is_group_mode=*/true,
+                                             kHasMask,
+                                             kargs.num_head_q,
+                                             nhead_ratio_qk,
+                                             max_seqlen_q,
+                                             /*seqlen_k=*/0,
+                                             FmhaPipeline::kM0,
+                                             dq,
+                                             /*has_cu_seqlen_q_ptr=*/true,
+                                             /*has_cu_seqlen_k_ptr=*/true,
+                                             window_size_left,
+                                             window_size_right,
+                                             mt == GenericAttentionMaskEnum::MASK_FROM_TOP_LEFT,
+                                             mt == GenericAttentionMaskEnum::MASK_FROM_BOTTOM_RIGHT,
+                                             max_cluster);
+            kargs.cluster_size = shape.cluster_size;
+            kargs.cluster_q    = shape.cluster_q;
+        }
         return kargs;
     }
 
@@ -2074,7 +2239,8 @@ struct FmhaFwdKernel
 
     CK_TILE_HOST static bool
     IsSupportedArgument([[maybe_unused]] const Kargs& kargs,
-                        [[maybe_unused]] std::optional<dim3> grids = std::nullopt)
+                        [[maybe_unused]] std::optional<dim3> grids = std::nullopt,
+                        [[maybe_unused]] LaunchStream stream       = nullptr)
     {
         if constexpr(kQTileCluster > 0)
         {
@@ -2107,7 +2273,40 @@ struct FmhaFwdKernel
                 return false;
         }
 
-        if constexpr(kIsGroupMode)
+        if constexpr(kSupportsAsmDoubleQ)
+        {
+            if(kargs.double_q_tiles)
+            {
+                if(kargs.hdim_v > FmhaPipeline::kN1)
+                    return false;
+                if constexpr(kIsGroupMode)
+                {
+                    if(kargs.seqlen_k_ptr != nullptr)
+                        return false;
+                }
+                if(grids.has_value())
+                {
+                    if(grids->x == 0u || grids->y == 0u || grids->z == 0u)
+                        return false;
+                    if constexpr(!kIsGroupMode)
+                    {
+                        const index_t full_q_tiles =
+                            ck_tile::integer_divide_ceil(kargs.seqlen_q, FmhaPipeline::kM0);
+                        if(kargs.cu_seqlen_q_ptr == nullptr)
+                        {
+                            if(full_q_tiles < 2 || (full_q_tiles % 2) != 0 ||
+                               grids->y != static_cast<uint32_t>(full_q_tiles / 2))
+                                return false;
+                        }
+                        else if(2 * static_cast<index_t>(grids->y) > full_q_tiles)
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        else if constexpr(kIsGroupMode)
         {
             if(kargs.double_q_tiles)
             {
@@ -2151,12 +2350,21 @@ struct FmhaFwdKernel
                 }
             }
         }
+        else if constexpr(kNeeds256Cu8XccTopologyKarg)
+        {
+            if(kargs.double_q_tiles)
+                return false;
+        }
 
-        if constexpr(kHeadCluster > 1)
+        if constexpr(kFixedHeadCluster > 1)
         {
             // whole clusters of heads that share a KV head, one hdim_v tile
-            if(kargs.nhead_ratio_qk % kHeadCluster != 0 || kargs.hdim_v > FmhaPipeline::kN1)
+            if(kargs.nhead_ratio_qk % kFixedHeadCluster != 0 || kargs.hdim_v > FmhaPipeline::kN1)
                 return false;
+#if !defined(__HIPCC_RTC__)
+            if(ck_tile::GetFmhaFwdMaxClusterSize(stream) < static_cast<int>(kFixedHeadCluster))
+                return false;
+#endif
         }
         if constexpr(kIsPersistent && kIsGroupMode)
         {
@@ -2193,7 +2401,38 @@ struct FmhaFwdKernel
                 return false;
             }
         }
-        if constexpr(kPipelineName == "qr_tdm_sched")
+        if constexpr(kHeadCluster > 1)
+        {
+            // Head- or multi-axis (head x Q-tile) clustered TDM multicast launches a 2D cluster
+            // dim3(hc_head, c_q, 1) of workgroups sharing the same KV head (single V tile).
+            const uint32_t c_sz = static_cast<uint32_t>(kargs.cluster_size);
+            const uint32_t c_q  = static_cast<uint32_t>(kargs.cluster_q);
+            if(c_sz < 2u || c_sz > static_cast<uint32_t>(kHeadCluster) || !FmhaFwdIsPow2U32(c_sz) ||
+               c_q == 0u || c_q > c_sz || !FmhaFwdIsPow2U32(c_q))
+                return false;
+            const index_t hc_head = static_cast<index_t>(c_sz / c_q);
+            if(kargs.nhead_ratio_qk <= 0 || kargs.nhead_ratio_qk % hc_head != 0 ||
+               kargs.hdim_v > FmhaPipeline::kN1)
+                return false;
+            if(c_q > 1u)
+            {
+                if constexpr(kIsGroupMode)
+                    return false;
+                else if(kargs.cu_seqlen_q_ptr != nullptr || kargs.cu_seqlen_k_ptr != nullptr)
+                    return false;
+                if(grids.has_value() && (grids->y == 0u || grids->y % c_q != 0u))
+                    return false;
+            }
+            if(grids.has_value() &&
+               (grids->x == 0u || grids->x % static_cast<uint32_t>(hc_head) != 0u))
+                return false;
+#if !defined(__HIPCC_RTC__)
+            if(ck_tile::GetFmhaFwdMaxClusterSize(stream) < static_cast<int>(c_sz))
+                return false;
+#endif
+        }
+
+        if constexpr(kIsTdmSchedOrAsm)
         {
             if constexpr(std::is_same_v<FmhaMask, GenericAttentionMask<true, false>>)
             {
@@ -2217,6 +2456,18 @@ struct FmhaFwdKernel
             {
                 if(!OTileFitsAsyncLdsStore(kargs))
                     return false;
+            }
+            if constexpr(detail::uses_asm_m128n256_mainloop_v<FmhaPipeline> ||
+                         detail::uses_asm_m128n128_mainloop_v<FmhaPipeline>)
+            {
+                if(kargs.stride_q < 0 || kargs.stride_k < 0 || kargs.stride_v < 0)
+                    return false;
+                if constexpr(kHasMask)
+                {
+                    if(kargs.mask_type == GenericAttentionMaskEnum::MASK_GENERIC ||
+                       kargs.sink_size != 0)
+                        return false;
+                }
             }
         }
         if constexpr(detail::is_q_tile_loop_v<FmhaPipeline>)
@@ -2706,20 +2957,39 @@ struct FmhaFwdKernel
         }
     }
 
-    template <bool Cond = kIsGroupMode>
+    template <bool Cond = kIsGroupMode || kSupportsAsmDoubleQ>
     CK_TILE_HOST static constexpr std::enable_if_t<Cond, dim3>
     GridSize(ck_tile::index_t batch_size_, ck_tile::index_t max_seqlen_q_, const Kargs& kargs)
     {
         const ck_tile::index_t full_q_tiles =
             ck_tile::integer_divide_ceil(max_seqlen_q_, FmhaPipeline::kM0);
-        const ck_tile::index_t grid_seqlen_q = (kAllowPersistentDoubleQ && kargs.double_q_tiles)
-                                                   ? (full_q_tiles / 2) * FmhaPipeline::kM0
-                                                   : max_seqlen_q_;
-        return GridSize(batch_size_,
-                        kargs.num_head_q,
-                        grid_seqlen_q,
-                        kargs.hdim_v,
-                        kargs.seqlen_k_ptr != nullptr);
+        const ck_tile::index_t grid_seqlen_q =
+            ((kAllowPersistentDoubleQ || kSupportsAsmDoubleQ) && kargs.double_q_tiles)
+                ? (full_q_tiles / 2) * FmhaPipeline::kM0
+                : max_seqlen_q_;
+        bool has_padded_seqlen_k = false;
+        if constexpr(kIsGroupMode)
+            has_padded_seqlen_k = kargs.seqlen_k_ptr != nullptr;
+        return GridSize(
+            batch_size_, kargs.num_head_q, grid_seqlen_q, kargs.hdim_v, has_padded_seqlen_k);
+    }
+
+    CK_TILE_HOST static constexpr dim3 ClusterSize([[maybe_unused]] const Kargs& kargs)
+    {
+        if constexpr(kHeadCluster > 1)
+        {
+            const unsigned int c_sz = static_cast<unsigned int>(kargs.cluster_size);
+            const unsigned int c_q =
+                (kargs.cluster_q > 1u) ? static_cast<unsigned int>(kargs.cluster_q) : 1u;
+            const unsigned int c_h = (c_sz >= c_q && (c_sz % c_q) == 0u) ? (c_sz / c_q) : c_sz;
+            return dim3(c_h, c_q, 1u);
+        }
+        else if constexpr(kFixedHeadCluster > 1)
+            return dim3(static_cast<unsigned int>(kFixedHeadCluster), 1u, 1u);
+        else if constexpr(kQTileCluster > 0)
+            return dim3(1u, static_cast<unsigned int>(kQTileCluster), 1u);
+        else
+            return dim3(1u, 1u, 1u);
     }
 
     // Uniform sequence lengths allow locality-oriented XCD partitioning. Causal tiles within one
@@ -2809,11 +3079,16 @@ struct FmhaFwdKernel
 #else
         const auto& grid_dim = gridDim;
 #endif
+        constexpr bool kSingleVTile = detail::uses_asm_m128n256_mainloop_v<FmhaPipeline> ||
+                                      detail::uses_asm_m128n128_mainloop_v<FmhaPipeline>;
+        const index_t num_v_tiles =
+            kSingleVTile ? index_t{1}
+                         : ck_tile::integer_divide_ceil(kargs.hdim_v, FmhaPipeline::kN1);
         const FmhaFwdWorkgroupGrid grid{
             static_cast<index_t>(grid_dim.x),
             static_cast<index_t>(has_padded_seqlen_k ? grid_dim.z : grid_dim.y),
             static_cast<index_t>(has_padded_seqlen_k ? grid_dim.y : grid_dim.z),
-            ck_tile::integer_divide_ceil(kargs.hdim_v, FmhaPipeline::kN1),
+            num_v_tiles,
             has_padded_seqlen_k};
         const FmhaFwdWorkgroup block{
             static_cast<index_t>(blockIdx.x),
@@ -2886,11 +3161,11 @@ struct FmhaFwdKernel
                 return ck_tile::make_tuple(tile.q_tile, tile.v_tile, tile.head, tile.batch);
             }
         }
-        // A cluster is kHeadCluster heads along grid x of one (batch, query tile). The
+        // A cluster is kFixedHeadCluster heads along grid x of one (batch, query tile). The
         // longest-first order above keeps the heads innermost, so its clusters are the
         // heads of one KV head too; the other orders do not: the grid's own order
         // (GridSize).
-        if constexpr(kHeadCluster > 1)
+        if constexpr(kFixedHeadCluster > 1)
         {
             const index_t i_y = amd_wave_read_first_lane(static_cast<index_t>(blockIdx.y));
             const index_t i_z = amd_wave_read_first_lane(static_cast<index_t>(blockIdx.z));
@@ -2964,6 +3239,15 @@ struct FmhaFwdKernel
             }
         };
         index_t active_num_xcds = CK_TILE_XCD_REMAP_NUM_XCDS;
+        if constexpr(kSupportsAsmDoubleQ)
+        {
+            features.double_q_tiles = kargs.double_q_tiles;
+        }
+        if constexpr(kHeadCluster > 1)
+        {
+            features.cluster_size = kargs.cluster_size;
+            features.cluster_q    = kargs.cluster_q;
+        }
         if constexpr(kIsGroupMode)
         {
             features.enable_256cu_wgp_l2 = kargs.enable_256cu_wgp_l2;
@@ -2994,6 +3278,8 @@ struct FmhaFwdKernel
             features.enable_256cu_wgp_l2 = kargs.enable_256cu_wgp_l2;
             if constexpr(kHasMask)
             {
+                features.unrestricted_causal =
+                    (kargs.window_size_left < 0 && kargs.window_size_right == 0);
                 features.causal_or_left_window = is_causal_or_left_window();
             }
         }
@@ -3026,13 +3312,26 @@ struct FmhaFwdKernel
                                                   decltype(swizzle)::value,
                                                   kOHeadBytes,
                                                   kEnableM256StreamOrder,
-                                                  kIsGroupMode>(features,
+                                                  kIsGroupMode,
+                                                  kHeadCluster>(features,
                                                                 grid,
                                                                 block,
                                                                 num_xcds,
                                                                 kargs.nhead_ratio_qk,
                                                                 seqlen_k,
                                                                 kv_bytes_per_token);
+            if constexpr(detail::uses_asm_m128n256_mainloop_v<FmhaPipeline> ||
+                         detail::uses_asm_m128n128_mainloop_v<FmhaPipeline>)
+            {
+                // Guarantee SGPR-uniform tile coordinates across all hc1 fallback paths so the
+                // compiler never promotes i_m0 / o_ptr into high VGPRs (>=v256) around the inline
+                // ASM block.
+                const auto uniform_tile = FmhaFwdBroadcastTileIndex(tile);
+                return ck_tile::make_tuple(uniform_tile.q_tile,
+                                           uniform_tile.v_tile,
+                                           uniform_tile.head,
+                                           uniform_tile.batch);
+            }
             return ck_tile::make_tuple(tile.q_tile, tile.v_tile, tile.head, tile.batch);
         };
         // A broadcast Q block has uniform lengths in group mode too: its order is partitioned over
@@ -3132,7 +3431,18 @@ struct FmhaFwdKernel
     {
         if constexpr(kIsAvailable)
         {
-            run_(std::move(kargs));
+            if constexpr(detail::uses_asm_m128n256_mainloop_v<FmhaPipeline>)
+            {
+                run_asm_m128n256_(std::move(kargs));
+            }
+            else if constexpr(detail::uses_asm_m128n128_mainloop_v<FmhaPipeline>)
+            {
+                run_asm_m128n128_(std::move(kargs));
+            }
+            else
+            {
+                run_(std::move(kargs));
+            }
         }
     }
     // GDPA with its arguments at run time (kHasGdpaKargs) is two kernels of one code:
@@ -3534,6 +3844,253 @@ struct FmhaFwdKernel
         }
         else
             ignore = kargs;
+    }
+
+    struct SequenceBatchOffsets_
+    {
+        long_index_t q    = 0;
+        long_index_t k    = 0;
+        long_index_t v    = 0;
+        long_index_t bias = 0;
+        long_index_t lse  = 0;
+        long_index_t o    = 0;
+    };
+
+    // Shared group/batch sequence-offset and logical-length decoding for the ASM and untransposed-V
+    // paths (returns false when this workgroup is past the sequence's effective query length).
+    CK_TILE_DEVICE bool DecodeSequenceBatchOffsets_(Kargs& kargs,
+                                                    index_t i_batch,
+                                                    index_t group_m0_guard,
+                                                    index_t batch_m0_guard,
+                                                    SequenceBatchOffsets_& out) const
+    {
+        if constexpr(kIsGroupMode)
+        {
+            // (a broadcast Q block: every batch's queries are the block's, its O and LSE rows from
+            // i_batch * seqlen_q; seqstart_q_ptr is not read. GDPA's broadcast_q is one of
+            // FmhaFwdGdpaKargs' maps of the batch's rows, see run_.)
+            const bool broadcast_q = !kHasGdpaKargs && kargs.broadcast_q;
+            const long_index_t query_start =
+                broadcast_q ? static_cast<long_index_t>(i_batch) * kargs.seqlen_q
+                            : static_cast<long_index_t>(kargs.seqstart_q_ptr[i_batch]);
+            const long_index_t key_start = kargs.seqstart_k_ptr[i_batch];
+
+            out.q = broadcast_q ? 0 : query_start * kargs.stride_q;
+            out.k = key_start * kargs.stride_k;
+            if constexpr(std::is_same_v<VLayout, ck_tile::tensor_layout::gemm::RowMajor>)
+            {
+                out.v = key_start * kargs.stride_v;
+            }
+            else
+            {
+                out.v = key_start;
+            }
+            if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS)
+            {
+                out.bias = query_start * kargs.stride_bias;
+            }
+            out.lse = query_start;
+            out.o   = query_start * kargs.stride_o;
+
+            // (a broadcast Q block keeps the seqlen_q the host set)
+            if(broadcast_q) {}
+            else if(kargs.seqlen_q_ptr != nullptr)
+            {
+                kargs.seqlen_q = kargs.seqlen_q_ptr[i_batch];
+            }
+            else if(kargs.cu_seqlen_q_ptr != nullptr)
+            {
+                kargs.seqlen_q =
+                    kargs.cu_seqlen_q_ptr[i_batch + 1] - kargs.cu_seqlen_q_ptr[i_batch];
+            }
+            else
+            {
+                kargs.seqlen_q = kargs.seqstart_q_ptr[i_batch + 1] - kargs.seqstart_q_ptr[i_batch];
+            }
+
+            if constexpr(kSkipMinSeqlenQ)
+            {
+                if(kargs.seqlen_q <= kargs.min_seqlen_q)
+                    return false;
+            }
+            if(kargs.seqlen_q <= group_m0_guard)
+            {
+                return false;
+            }
+
+            if(kargs.seqlen_k_ptr != nullptr)
+            {
+                kargs.seqlen_k = kargs.seqlen_k_ptr[i_batch];
+            }
+            else if(kargs.cu_seqlen_k_ptr != nullptr)
+            {
+                kargs.seqlen_k =
+                    kargs.cu_seqlen_k_ptr[i_batch + 1] - kargs.cu_seqlen_k_ptr[i_batch];
+            }
+            else
+            {
+                kargs.seqlen_k = kargs.seqstart_k_ptr[i_batch + 1] - kargs.seqstart_k_ptr[i_batch];
+            }
+        }
+        else
+        {
+            out.q = static_cast<long_index_t>(i_batch) * kargs.batch_stride_q;
+            out.k = static_cast<long_index_t>(i_batch) * kargs.batch_stride_k;
+            out.v = static_cast<long_index_t>(i_batch) * kargs.batch_stride_v;
+            if constexpr(kStoreLSE)
+            {
+                out.lse = static_cast<long_index_t>(i_batch) * kargs.batch_stride_lse;
+            }
+            out.o = static_cast<long_index_t>(i_batch) * kargs.batch_stride_o;
+            if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS)
+            {
+                out.bias = static_cast<long_index_t>(i_batch) * kargs.batch_stride_bias;
+            }
+
+            if(kargs.cu_seqlen_q_ptr != nullptr)
+            {
+                kargs.seqlen_q =
+                    kargs.cu_seqlen_q_ptr[i_batch + 1] - kargs.cu_seqlen_q_ptr[i_batch];
+                if(kargs.seqlen_q <= batch_m0_guard)
+                {
+                    return false;
+                }
+            }
+            if(kargs.cu_seqlen_k_ptr != nullptr)
+            {
+                kargs.seqlen_k =
+                    kargs.cu_seqlen_k_ptr[i_batch + 1] - kargs.cu_seqlen_k_ptr[i_batch];
+            }
+        }
+        return true;
+    }
+
+    struct AsmTileArgs_
+    {
+        const QDataType* q_ptr             = nullptr;
+        const KDataType* k_ptr             = nullptr;
+        const VDataType* v_ptr             = nullptr;
+        ODataType* o_ptr                   = nullptr;
+        LSEDataType* lse_ptr               = nullptr;
+        bool lse_log2                      = false;
+        index_t window_size_left           = -1;
+        index_t window_size_right          = -1;
+        GenericAttentionMaskEnum mask_type = GenericAttentionMaskEnum::NO_MASK;
+        uint32_t active_cluster_size       = static_cast<uint32_t>(kHeadCluster);
+    };
+
+    CK_TILE_DEVICE bool DecodeAsmTileArgs_(
+        Kargs& kargs, index_t i_batch, index_t i_nhead, index_t i_m0_guard, AsmTileArgs_& out) const
+    {
+        SequenceBatchOffsets_ off{};
+        if(!DecodeSequenceBatchOffsets_(kargs, i_batch, i_m0_guard, i_m0_guard, off))
+            return false;
+
+        const uint32_t r_qk = static_cast<uint32_t>(kargs.nhead_ratio_qk);
+        const index_t i_nhead_k =
+            FmhaFwdIsPow2U32(r_qk)
+                ? static_cast<index_t>(static_cast<uint32_t>(i_nhead) >> FmhaFwdCtzU32(r_qk))
+                : (i_nhead / kargs.nhead_ratio_qk);
+        out.q_ptr = reinterpret_cast<const QDataType*>(kargs.q_ptr) +
+                    static_cast<long_index_t>(i_nhead) * kargs.nhead_stride_q + off.q;
+        out.k_ptr = reinterpret_cast<const KDataType*>(kargs.k_ptr) +
+                    static_cast<long_index_t>(i_nhead_k) * kargs.nhead_stride_k + off.k;
+        out.v_ptr = reinterpret_cast<const VDataType*>(kargs.v_ptr) +
+                    static_cast<long_index_t>(i_nhead_k) * kargs.nhead_stride_v + off.v;
+        out.o_ptr = reinterpret_cast<ODataType*>(kargs.o_ptr) +
+                    static_cast<long_index_t>(i_nhead) * kargs.nhead_stride_o + off.o;
+        if constexpr(kStoreLSE)
+        {
+            out.lse_ptr = reinterpret_cast<LSEDataType*>(kargs.lse_ptr) +
+                          static_cast<long_index_t>(i_nhead) * kargs.nhead_stride_lse + off.lse;
+            out.lse_log2 = kargs.lse_log2;
+        }
+        if constexpr(kHasMask)
+        {
+            out.window_size_left  = kargs.window_size_left;
+            out.window_size_right = kargs.window_size_right;
+            out.mask_type         = kargs.mask_type;
+        }
+        if constexpr(kHeadCluster > 1)
+            out.active_cluster_size = static_cast<uint32_t>(kargs.cluster_size);
+        return true;
+    }
+
+    CK_TILE_DEVICE void run_asm_m128n256_(Kargs kargs) const
+    {
+        static_assert(!kAllowPersistentDoubleQ && !kMergeNumHeadGroupsSeqLenQ && !kHasDropout &&
+                      !kHasLogitsSoftCap && !kStoreMaxLogits &&
+                      BiasEnum == BlockAttentionBiasEnum::NO_BIAS &&
+                      QScaleEnum == BlockAttentionQuantScaleEnum::NO_SCALE);
+        const auto [i_tile_m, i_tile_n, i_nhead, i_batch] = GetTileIndex(kargs);
+        (void)i_tile_n;
+        const bool use_double_q = kargs.double_q_tiles;
+        const index_t t_full_q  = use_double_q ? (2 * static_cast<index_t>(gridDim.y)) : 0;
+        const index_t i_m0_lo   = i_tile_m * FmhaPipeline::kM0;
+        const index_t i_m0_hi = use_double_q ? ((t_full_q - 1 - i_tile_m) * FmhaPipeline::kM0) : 0;
+        // On masked Causal double_q_tiles, run the shorter i_m0_lo pass first (pass_swap = 1) to
+        // warm the L2 KV prefix for the longer i_m0_hi pass.
+        const index_t i_m0        = use_double_q ? (kHasMask ? i_m0_lo : i_m0_hi) : i_m0_lo;
+        const index_t i_m0_second = use_double_q ? (kHasMask ? i_m0_hi : i_m0_lo) : 0;
+
+        AsmTileArgs_ ta{};
+        if(!DecodeAsmTileArgs_(kargs, i_batch, i_nhead, i_m0_lo, ta))
+            return;
+
+        FmhaPipeline::RunAsmM128N256(ta.q_ptr,
+                                     ta.k_ptr,
+                                     ta.v_ptr,
+                                     ta.o_ptr,
+                                     ta.lse_ptr,
+                                     kargs.seqlen_q,
+                                     kargs.seqlen_k,
+                                     i_m0,
+                                     kargs.stride_q,
+                                     kargs.stride_k,
+                                     kargs.stride_v,
+                                     kargs.stride_o,
+                                     kargs.scale_s,
+                                     ta.window_size_left,
+                                     ta.window_size_right,
+                                     ta.mask_type,
+                                     use_double_q,
+                                     i_m0_second,
+                                     ta.active_cluster_size,
+                                     ta.lse_log2);
+    }
+
+    CK_TILE_DEVICE void run_asm_m128n128_(Kargs kargs) const
+    {
+        static_assert(!kAllowPersistentDoubleQ && !kSupportsAsmDoubleQ &&
+                      !kMergeNumHeadGroupsSeqLenQ && !kHasDropout && !kHasLogitsSoftCap &&
+                      !kStoreMaxLogits && BiasEnum == BlockAttentionBiasEnum::NO_BIAS &&
+                      QScaleEnum == BlockAttentionQuantScaleEnum::NO_SCALE);
+        const auto [i_tile_m, i_tile_n, i_nhead, i_batch] = GetTileIndex(kargs);
+        (void)i_tile_n;
+        const index_t i_m0 = i_tile_m * FmhaPipeline::kM0;
+
+        AsmTileArgs_ ta{};
+        if(!DecodeAsmTileArgs_(kargs, i_batch, i_nhead, i_m0, ta))
+            return;
+
+        FmhaPipeline::RunAsmM128N128(ta.q_ptr,
+                                     ta.k_ptr,
+                                     ta.v_ptr,
+                                     ta.o_ptr,
+                                     ta.lse_ptr,
+                                     kargs.seqlen_q,
+                                     kargs.seqlen_k,
+                                     i_m0,
+                                     kargs.stride_q,
+                                     kargs.stride_k,
+                                     kargs.stride_v,
+                                     kargs.stride_o,
+                                     kargs.scale_s,
+                                     ta.window_size_left,
+                                     ta.window_size_right,
+                                     ta.mask_type,
+                                     ta.active_cluster_size,
+                                     ta.lse_log2);
     }
 
     // (kDefaultCall: the copy of a GDPA kernel's default call, see operator())
@@ -4362,8 +4919,8 @@ struct FmhaFwdKernel
                 FmhaPipeline::kM0 > 64 && FmhaPipeline::BlockFmhaShape::kQKHeaddim < 256;
             // The scheduled pipelines take the fixed LDS arena path for every tile:
             // qr_tdm_fp8_sched one-wavefront decode tiles and qr_tdm_sched M64 tiles included.
-            constexpr bool kPrefillLdsPath = PrefillCase || kPipelineName == "qr_tdm_fp8_sched" ||
-                                             kPipelineName == "qr_tdm_sched";
+            constexpr bool kPrefillLdsPath =
+                PrefillCase || kPipelineName == "qr_tdm_fp8_sched" || kIsTdmSchedOrAsm;
             // divide problem
             const auto [tile_m_base, tile_n, nhead, batch_grid] = GetTileIndex(kargs);
             const index_t i_tile_m_base                         = tile_m_base;
@@ -4392,226 +4949,145 @@ struct FmhaFwdKernel
             }();
             const index_t i_n1 = i_tile_n * FmhaPipeline::kN1;
 
-            long_index_t batch_offset_q    = 0;
-            long_index_t batch_offset_k    = 0; // unused for paged-kvcache
-            long_index_t batch_offset_v    = 0; // unused for paged-kvcache
-            long_index_t batch_offset_bias = 0;
-            long_index_t batch_offset_lse  = 0;
-            long_index_t batch_offset_o    = 0;
             // (the batch's first row among O's rows: the GDPA norms' scratch)
             [[maybe_unused]] long_index_t row_base = 0;
             // (the batch's first row among Q's rows: the GDPA Q encodings' buckets)
             [[maybe_unused]] long_index_t q_row_base = 0;
             // (the batch's queries, uncut by max_seqlen_q: GDPA's mask, RowNormArgs)
             [[maybe_unused]] index_t window_seqlen_q = 0;
-            // (the randval window of a kTakesQuantScaleArgs pipeline)
-            [[maybe_unused]] long_index_t batch_offset_randval = 0;
-            // index_t kv_l2p_offset =
-            //     0; // logical-to-physical offset of seqlen_k coordinate. only used for
-            //     paged-kvcache
-
-            if constexpr(kIsGroupMode)
+            const index_t min_tile_m0                = [&]() {
+                if constexpr(kAllowPersistentDoubleQ)
+                    return use_double_q ? i_m0_alt : i_m0_first;
+                else
+                    return i_m0_first;
+            }();
+            SequenceBatchOffsets_ batch_off{};
+            // (GDPA: the batch's rows, mapped by FmhaFwdGdpaKargs; the default call's kernel has
+            // none of the maps: IsDefaultCall)
+            if constexpr(kIsGroupMode && kHasGdpaKargs && !kDefaultCall)
             {
-                // get starting offset for each batch - use seqstart_q_ptr/seqstart_k_ptr for
-                // physical starts
-                // (FMHA's broadcast Q block: its O and LSE rows from i_batch * seqlen_q, and
-                // seqstart_q_ptr is not read. GDPA's broadcast_q is one of FmhaFwdGdpaKargs'
-                // maps of the batch's rows, below.)
-                constexpr bool kBroadcastQBlock = !kHasGdpaKargs;
-                long_index_t query_start =
-                    (kBroadcastQBlock && kargs.broadcast_q)
-                        ? static_cast<long_index_t>(i_batch) * kargs.seqlen_q
-                        : static_cast<long_index_t>(kargs.seqstart_q_ptr[i_batch]);
-                long_index_t key_start                   = kargs.seqstart_k_ptr[i_batch];
-                long_index_t out_start                   = query_start;
-                [[maybe_unused]] index_t mapped_seqlen_q = 0;
-                [[maybe_unused]] index_t mapped_seqlen_k = 0;
-                // (the default call's kernel has none of the maps: IsDefaultCall)
-                if constexpr(kHasGdpaKargs && !kDefaultCall)
+                long_index_t query_start = 0;
+                long_index_t key_start   = 0;
+                long_index_t out_start   = 0;
+                index_t mapped_seqlen_q  = 0;
+                index_t mapped_seqlen_k  = 0;
+                const index_t step       = kargs.seqstart_pairs ? 2 : 1;
+                const index_t q_batch    = kargs.broadcast_q ? 0 : i_batch;
+                const index_t k_batch =
+                    kargs.kv_batch_ptr != nullptr ? kargs.kv_batch_ptr[i_batch] : i_batch;
+                key_batch       = k_batch;
+                query_start     = kargs.seqstart_q_ptr[q_batch * step];
+                key_start       = kargs.seqstart_k_ptr[k_batch * step];
+                mapped_seqlen_q = kargs.seqstart_q_ptr[q_batch * step + 1] - query_start;
+                mapped_seqlen_k = kargs.seqstart_k_ptr[k_batch * step + 1] - key_start;
+                // A run of batches: the batches after this one on the same keys join it,
+                // the queries of the run one batch's (rows a workgroup takes at once; no
+                // batch longer than max_seqlen_q). Not with a mask (a batch's windows are
+                // its own), an O placement, (start, end) pairs or a broadcast Q.
+                [[maybe_unused]] bool merged = false;
+                if constexpr(kBatchRun)
                 {
-                    const index_t step    = kargs.seqstart_pairs ? 2 : 1;
-                    const index_t q_batch = kargs.broadcast_q ? 0 : i_batch;
-                    const index_t k_batch =
-                        kargs.kv_batch_ptr != nullptr ? kargs.kv_batch_ptr[i_batch] : i_batch;
-                    key_batch       = k_batch;
-                    query_start     = kargs.seqstart_q_ptr[q_batch * step];
-                    key_start       = kargs.seqstart_k_ptr[k_batch * step];
-                    mapped_seqlen_q = kargs.seqstart_q_ptr[q_batch * step + 1] - query_start;
-                    mapped_seqlen_k = kargs.seqstart_k_ptr[k_batch * step + 1] - key_start;
-                    // A run of batches: the batches after this one on the same keys join it,
-                    // the queries of the run one batch's (rows a workgroup takes at once; no
-                    // batch longer than max_seqlen_q). Not with a mask (a batch's windows are
-                    // its own), an O placement, (start, end) pairs or a broadcast Q.
-                    [[maybe_unused]] bool merged = false;
-                    if constexpr(kBatchRun)
+                    if(run_next != nullptr && kargs.seqstart_o_ptr == nullptr &&
+                       !kargs.seqstart_pairs && !kargs.broadcast_q && kargs.window_size_left < 0 &&
+                       kargs.window_size_right < 0)
                     {
-                        if(run_next != nullptr && kargs.seqstart_o_ptr == nullptr &&
-                           !kargs.seqstart_pairs && !kargs.broadcast_q &&
-                           kargs.window_size_left < 0 && kargs.window_size_right < 0)
+                        const index_t longest = kargs.max_seqlen_q;
+                        index_t end           = i_batch + 1;
+                        bool joins            = longest <= 0 || mapped_seqlen_q <= longest;
+                        while(joins && end < run_last)
                         {
-                            const index_t longest = kargs.max_seqlen_q;
-                            index_t end           = i_batch + 1;
-                            bool joins            = longest <= 0 || mapped_seqlen_q <= longest;
-                            while(joins && end < run_last)
+                            const index_t batch_rows =
+                                kargs.seqstart_q_ptr[end + 1] - kargs.seqstart_q_ptr[end];
+                            const index_t rows =
+                                kargs.seqstart_q_ptr[end + 1] - static_cast<index_t>(query_start);
+                            joins = kargs.kv_batch_ptr[end] == k_batch && rows <= kGridM0 &&
+                                    (longest <= 0 || batch_rows <= longest);
+                            if(joins)
                             {
-                                const index_t batch_rows =
-                                    kargs.seqstart_q_ptr[end + 1] - kargs.seqstart_q_ptr[end];
-                                const index_t rows = kargs.seqstart_q_ptr[end + 1] -
-                                                     static_cast<index_t>(query_start);
-                                joins = kargs.kv_batch_ptr[end] == k_batch && rows <= kGridM0 &&
-                                        (longest <= 0 || batch_rows <= longest);
-                                if(joins)
-                                {
-                                    mapped_seqlen_q = rows;
-                                    merged          = true;
-                                    ++end;
-                                }
+                                mapped_seqlen_q = rows;
+                                merged          = true;
+                                ++end;
                             }
-                            *run_next = end;
                         }
+                        *run_next = end;
                     }
-                    window_seqlen_q = mapped_seqlen_q;
-                    if constexpr(kBatchRun)
-                    {
-                        if(kargs.max_seqlen_q > 0 && !merged)
-                            mapped_seqlen_q = ck_tile::min(mapped_seqlen_q, kargs.max_seqlen_q);
-                    }
-                    else
-                    {
-                        if(kargs.max_seqlen_q > 0)
-                            mapped_seqlen_q = ck_tile::min(mapped_seqlen_q, kargs.max_seqlen_q);
-                    }
-                    out_start = kargs.seqstart_o_ptr != nullptr
-                                    ? kargs.seqstart_o_ptr[i_batch * step]
-                                    : query_start;
                 }
+                window_seqlen_q = mapped_seqlen_q;
+                if constexpr(kBatchRun)
+                {
+                    if(kargs.max_seqlen_q > 0 && !merged)
+                        mapped_seqlen_q = ck_tile::min(mapped_seqlen_q, kargs.max_seqlen_q);
+                }
+                else
+                {
+                    if(kargs.max_seqlen_q > 0)
+                        mapped_seqlen_q = ck_tile::min(mapped_seqlen_q, kargs.max_seqlen_q);
+                }
+                // (in scalar registers: the async O store takes its base address there)
+                out_start  = FmhaFwdFirstLane(static_cast<index_t>(
+                    kargs.seqstart_o_ptr != nullptr ? kargs.seqstart_o_ptr[i_batch * step]
+                                                    : query_start));
                 row_base   = out_start;
                 q_row_base = query_start;
 
-                batch_offset_q =
-                    (kBroadcastQBlock && kargs.broadcast_q) ? 0 : query_start * kargs.stride_q;
-                batch_offset_k = key_start * kargs.stride_k;
+                batch_off.q = query_start * kargs.stride_q;
+                batch_off.k = key_start * kargs.stride_k;
                 if constexpr(std::is_same_v<VLayout, ck_tile::tensor_layout::gemm::RowMajor>)
-                {
-                    batch_offset_v = key_start * kargs.stride_v;
-                }
+                    batch_off.v = key_start * kargs.stride_v;
                 else
-                {
-                    // col-major V: offset along seqlen dimension is scalar index
-                    batch_offset_v = key_start;
-                }
+                    batch_off.v = key_start;
                 if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS)
-                {
-                    batch_offset_bias = query_start * kargs.stride_bias;
-                }
+                    batch_off.bias = query_start * kargs.stride_bias;
+                batch_off.lse = query_start;
+                batch_off.o   = out_start * kargs.stride_o;
 
-                // LSE layout is [nhead, total_seqlen] following the physical layout for Q/O
-                batch_offset_lse = query_start;
-                batch_offset_o   = out_start * kargs.stride_o;
-                if constexpr(kHasDropout && kTakesQuantScaleArgs)
-                    batch_offset_randval = query_start * kargs.stride_randval;
-
-                // get real # queries & # keys under group mode (a broadcast Q block keeps
-                // the seqlen_q the host set)
-                if constexpr(kHasGdpaKargs && !kDefaultCall)
-                    kargs.seqlen_q = mapped_seqlen_q;
-                else if(kBroadcastQBlock && kargs.broadcast_q) {}
-                else if(kargs.seqlen_q_ptr != nullptr)
-                {
-                    kargs.seqlen_q = kargs.seqlen_q_ptr[i_batch];
-                }
-                else if(kargs.cu_seqlen_q_ptr != nullptr)
-                {
-                    kargs.seqlen_q =
-                        kargs.cu_seqlen_q_ptr[i_batch + 1] - kargs.cu_seqlen_q_ptr[i_batch];
-                }
-                else
-                {
-                    kargs.seqlen_q =
-                        kargs.seqstart_q_ptr[i_batch + 1] - kargs.seqstart_q_ptr[i_batch];
-                }
-                // (GDPA's default call: a batch's queries past max_seqlen_q are left out, as
-                // the mapped batches' are above)
-                if constexpr(kHasGdpaKargs && kDefaultCall)
-                {
-                    if(kargs.max_seqlen_q > 0)
-                        kargs.seqlen_q = ck_tile::min(kargs.seqlen_q, kargs.max_seqlen_q);
-                }
-
+                kargs.seqlen_q = mapped_seqlen_q;
                 if constexpr(kSkipMinSeqlenQ)
                 {
                     if(kargs.seqlen_q <= kargs.min_seqlen_q)
                         return;
                 }
-
-                // # of required blocks is different in each groups, terminate unnecessary blocks
-                // earlier
-                const index_t min_tile_m0 = [&]() {
-                    if constexpr(kAllowPersistentDoubleQ)
-                        return use_double_q ? i_m0_alt : i_m0_first;
-                    else
-                        return i_m0_first;
-                }();
                 if(kargs.seqlen_q <= min_tile_m0)
-                {
                     return;
-                }
-
-                if constexpr(kHasGdpaKargs && !kDefaultCall)
-                    kargs.seqlen_k = mapped_seqlen_k;
-                else if(kargs.seqlen_k_ptr != nullptr)
-                {
-                    kargs.seqlen_k = kargs.seqlen_k_ptr[i_batch];
-                }
-                else if(kargs.cu_seqlen_k_ptr != nullptr)
-                {
-                    kargs.seqlen_k =
-                        kargs.cu_seqlen_k_ptr[i_batch + 1] - kargs.cu_seqlen_k_ptr[i_batch];
-                }
-                else
-                {
-                    kargs.seqlen_k =
-                        kargs.seqstart_k_ptr[i_batch + 1] - kargs.seqstart_k_ptr[i_batch];
-                }
+                kargs.seqlen_k = mapped_seqlen_k;
             }
             else
             {
-                batch_offset_q = static_cast<long_index_t>(i_batch) * kargs.batch_stride_q;
-                batch_offset_k = static_cast<long_index_t>(i_batch) * kargs.batch_stride_k;
-                batch_offset_v = static_cast<long_index_t>(i_batch) * kargs.batch_stride_v;
-                if constexpr(kStoreLSE)
+                if(!DecodeSequenceBatchOffsets_(kargs, i_batch, min_tile_m0, i_m0_first, batch_off))
+                    return;
+                if constexpr(kIsGroupMode)
                 {
-                    batch_offset_lse = static_cast<long_index_t>(i_batch) * kargs.batch_stride_lse;
+                    // (group mode's LSE offset: the batch's first row)
+                    row_base   = batch_off.lse;
+                    q_row_base = batch_off.lse;
                 }
-                batch_offset_o = static_cast<long_index_t>(i_batch) * kargs.batch_stride_o;
-
-                if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS)
+                // (GDPA's default call: a batch's queries past max_seqlen_q are left out, as the
+                // mapped batches' are above)
+                if constexpr(kIsGroupMode && kHasGdpaKargs)
                 {
-                    batch_offset_bias =
-                        static_cast<long_index_t>(i_batch) * kargs.batch_stride_bias;
-                }
-                if constexpr(kHasDropout && kTakesQuantScaleArgs)
-                    batch_offset_randval =
-                        static_cast<long_index_t>(i_batch) * kargs.batch_stride_randval;
-
-                // If cumulative seqlen pointers are provided, override per-batch effective lengths
-                if(kargs.cu_seqlen_q_ptr != nullptr)
-                {
-                    kargs.seqlen_q =
-                        kargs.cu_seqlen_q_ptr[i_batch + 1] - kargs.cu_seqlen_q_ptr[i_batch];
-
-                    // the grid covers the padded seqlen_q; return early for the blocks
-                    // past this batch's effective length, as group mode does
-                    if(kargs.seqlen_q <= i_m0_first)
+                    if(kargs.max_seqlen_q > 0)
                     {
-                        return;
+                        kargs.seqlen_q = ck_tile::min(kargs.seqlen_q, kargs.max_seqlen_q);
+                        if(kargs.seqlen_q <= min_tile_m0)
+                            return;
                     }
                 }
-                if(kargs.cu_seqlen_k_ptr != nullptr)
-                {
-                    kargs.seqlen_k =
-                        kargs.cu_seqlen_k_ptr[i_batch + 1] - kargs.cu_seqlen_k_ptr[i_batch];
-                }
+            }
+            const long_index_t batch_offset_q    = batch_off.q;
+            const long_index_t batch_offset_k    = batch_off.k; // unused for paged-kvcache
+            const long_index_t batch_offset_v    = batch_off.v; // unused for paged-kvcache
+            const long_index_t batch_offset_bias = batch_off.bias;
+            const long_index_t batch_offset_lse  = batch_off.lse;
+            const long_index_t batch_offset_o    = batch_off.o;
+            // (the randval window of a kTakesQuantScaleArgs pipeline)
+            [[maybe_unused]] long_index_t batch_offset_randval = 0;
+            if constexpr(kHasDropout && kTakesQuantScaleArgs)
+            {
+                if constexpr(kIsGroupMode)
+                    batch_offset_randval = q_row_base * kargs.stride_randval;
+                else
+                    batch_offset_randval =
+                        static_cast<long_index_t>(i_batch) * kargs.batch_stride_randval;
             }
 
             // for simplicity, batch stride we just modify the pointer
