@@ -113,9 +113,10 @@ def test_lse_log2(dropout_p, kv_shared, d):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("nheads", [2, 8])
-@pytest.mark.parametrize("lq, lk", [(512, 700), (1000, 1000), (2048, 2048), (4096, 5000)])
-def test_lse_log2_prefill(lq, lk, nheads, dtype):
+@pytest.mark.parametrize(
+    "nheads, lq, lk", [(2, 512, 700), (8, 1000, 1000), (8, 4096, 5000), (32, 2000, 4500)]
+)
+def test_lse_log2_prefill(nheads, lq, lk, dtype):
     """The base-2 LSE of d128 prefill, K and V two tensors: a workgroup of the kernels for long
     sequences takes one query tile or two, and each tile's rows are in base 2 once."""
     torch.random.manual_seed(3)
