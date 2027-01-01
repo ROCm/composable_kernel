@@ -40,8 +40,8 @@ CK Tile is a composable GPU programming API that expresses kernels as a composit
 
 ## Technical Highlights
 
-- **Tile Distribution**: See [`include/ck_tile/tile_program/tile_distribution/`](../../include/ck_tile/tile_program/tile_distribution/) for mapping tiles to thread blocks.
-- **Block Tile Pipelines**: See [`include/ck_tile/tile_program/block_tile_pipeline/`](../../include/ck_tile/tile_program/block_tile_pipeline/) for memory/computation pipelines.
+- **Tile Distribution**: See [`include/ck_tile/core/tensor/tile_distribution.hpp`](../../include/ck_tile/core/tensor/tile_distribution.hpp) for mapping tiles to thread blocks.
+- **Block Tile Pipelines**: See [`include/ck_tile/ops/`](../../include/ck_tile/ops/) for memory/computation pipelines.
 - **Policies and Utilities**: Many examples use custom policies for tile/block size and memory access.
 
 ---
@@ -68,8 +68,8 @@ Each example produces its own executable in `build/bin/`.
 ## References
 
 - [CK Tile Programming API Documentation](https://github.com/ROCm/composable_kernel/tree/develop/include/ck_tile)
-- [Block Tile Pipeline Source](https://github.com/ROCm/composable_kernel/tree/develop/include/ck_tile/tile_program/block_tile_pipeline)
-- [Tile Distribution Source](https://github.com/ROCm/composable_kernel/tree/develop/include/ck_tile/tile_program/tile_distribution)
+- [Block Tile Pipeline Source](https://github.com/ROCm/composable_kernel/tree/develop/include/ck_tile/ops)
+- [Tile Distribution Source](https://github.com/ROCm/composable_kernel/blob/develop/include/ck_tile/core/tensor/tile_distribution.hpp)
 
 ---
 
