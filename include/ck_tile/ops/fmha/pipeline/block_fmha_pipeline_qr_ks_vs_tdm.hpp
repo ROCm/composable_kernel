@@ -98,8 +98,8 @@ struct BlockFmhaPipelineQRKSVSTdm
     // in O, and LSE undoes it.
     static constexpr index_t kPShift     = kQuantized ? 8 : 0;
     static constexpr float kPScaleFactor = kQuantized ? 256.0f : 1.0f;
-    // fp8 (or bf8) K/V run run_double_kv_lds_buffer_fp8; fp16/bf16 keep develop's two paths.
-    static constexpr bool kIsFp8 = is_any_of<KDataType, fp8_t, bf8_t>::value;
+    // fp8 K/V run run_double_kv_lds_buffer_fp8; fp16/bf16 keep develop's two paths.
+    static constexpr bool kIsFp8 = std::is_same_v<KDataType, fp8_t>;
     // TDM ops per K or V tile: MX follows each with its scale tile (MxScaleTiles).
     static constexpr index_t kTdmPerKvTile = kMx ? 2 : 1;
     // fp8 O goes to global through LDS and one TDM store per wave (the kernel's tdm_store_2d),
@@ -279,7 +279,7 @@ struct BlockFmhaPipelineQRKSVSTdm
     // Only BLOCKSCALE and MX give the scaled MMA a real operand (V side); P's is e8m0_one().
     // PERTENSOR / PERHEAD descale o_acc instead (kVScaleOnOacc).
     static constexpr bool kHwGemm1Scale = (kBlockScale || kMx) &&
-                                          is_any_of<VDataType, fp8_t, bf8_t>::value &&
+                                          std::is_same_v<VDataType, fp8_t> &&
                                           BlockFmhaShape::Gemm1WarpTile::at(number<2>{}) == 128;
     // k_descale > 0 commutes with the row max, so softmax folds it into the per-group max and
     // the exp2 argument. Bias needs descaled S, and kNWarp > 1 breaks kv_scale_group: no fold.
@@ -966,7 +966,7 @@ struct BlockFmhaPipelineQRKSVSTdm
     CK_TILE_DEVICE static auto CastPToFp8(const Tile& in)
     {
 #if defined(__gfx1250__) && !defined(__gfx1250_strict__) && CK_TILE_USE_OCP_FP8
-        if constexpr((std::is_same_v<PDataType, fp8_t> || std::is_same_v<PDataType, bf8_t>) &&
+        if constexpr(std::is_same_v<PDataType, fp8_t> &&
                      std::is_same_v<typename Tile::DataType, float> &&
                      Tile::get_thread_buffer_size() % 8 == 0)
         {
@@ -1035,7 +1035,7 @@ struct BlockFmhaPipelineQRKSVSTdm
         return p_tile;
     }
 
-    using PPack = std::conditional_t<std::is_same_v<PDataType, fp8_t>, fp8x8_t, bf8x8_t>;
+    using PPack = fp8x8_t;
 
     // Unscaled fp8x8 as fp32. The float-scale overloads branch on the lane half; a literal e8m0
     // scale (every byte 0x7f is 1.0) is uniform, so one convert serves every lane.
@@ -1043,17 +1043,9 @@ struct BlockFmhaPipelineQRKSVSTdm
     {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx125__)
         constexpr uint32_t kUnitScale = 0x7f7f7f7fu;
-        if constexpr(std::is_same_v<PDataType, fp8_t>)
-            return __builtin_amdgcn_cvt_scale_pk8_f32_fp8(
-                bit_cast<uint32x2_t>(p_pack), kUnitScale, 0);
-        else
-            return __builtin_amdgcn_cvt_scale_pk8_f32_bf8(
-                bit_cast<uint32x2_t>(p_pack), kUnitScale, 0);
+        return __builtin_amdgcn_cvt_scale_pk8_f32_fp8(bit_cast<uint32x2_t>(p_pack), kUnitScale, 0);
 #else
-        if constexpr(std::is_same_v<PDataType, fp8_t>)
-            return fp8x8_to_fp32x8(p_pack, 1.0f);
-        else
-            return bf8x8_to_fp32x8(p_pack, 1.0f);
+        return fp8x8_to_fp32x8(p_pack, 1.0f);
 #endif
     }
 
@@ -3171,7 +3163,7 @@ struct BlockFmhaPipelineQRKSVSTdm
         return o_acc;
     }
 
-    // fp8 / bf8 double K/V LDS buffer path: every generated fp8 qr_tdm kernel.
+    // fp8 double K/V LDS buffer path: every generated fp8 qr_tdm kernel.
     template <typename QDramBlockWindowTmp,
               typename KDramBlockWindowTmp,
               typename VDramBlockWindowTmp,

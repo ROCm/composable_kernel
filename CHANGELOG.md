@@ -26,6 +26,8 @@ Documentation for Composable Kernel available at [https://rocm.docs.amd.com/proj
 ### Removed
 
 * Removed the `CK_ENABLE_EXPERT_SCHEDULING` CMake option. Targets whose kernels need the AMDGPU expert scheduling mode set `-mllvm -amdgpu-expert-scheduling-mode` themselves.
+* Removed the CK Tile FMHA `bf8` data type from the FMHA example, the dispatcher FMHA code generator, and the Tile Engine FMHA benchmark; use `fp8` or `fp8bf16` instead.
+* Removed the deprecated CK Tile FMHA pipeline `BlockFmhaPipelineQRKSVSFp8` (`block_fmha_pipeline_qr_ks_vs_fp8.hpp`).
 
 ### Optimized
 

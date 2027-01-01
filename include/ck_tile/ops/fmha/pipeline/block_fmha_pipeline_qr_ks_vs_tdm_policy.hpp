@@ -171,7 +171,7 @@ CK_TILE_HOST_DEVICE constexpr auto make_qr_tdm_row_major_lds_descriptor()
         constexpr index_t NumIntervals        = LogicalBytes / IntervalBytes;
 
         // fp16/bf16 keep develop's general descriptor below.
-        constexpr bool kIsFp8 = is_any_of<DataType, fp8_t, bf8_t>::value;
+        constexpr bool kIsFp8 = std::is_same_v<DataType, fp8_t>;
         if constexpr(kIsFp8 && ElementsPerInterval == Cols)
         {
             // One row per interval, so the round trip below is just a padded row stride:

@@ -34,8 +34,8 @@ template <index_t ScaleGranularity,
 CK_TILE_DEVICE auto cast_tile_mx_wmma(DstTensor& dst_tensor, SrcTensor& src_tensor)
 {
     using DstDataType = remove_cv_t<typename DstTensor::DataType>;
-    static_assert(is_any_of<DstDataType, fp8_t, bf8_t>::value,
-                  "the packed WMMA scale operand is only defined for fp8/bf8 here");
+    static_assert(std::is_same_v<DstDataType, fp8_t>,
+                  "the packed WMMA scale operand is only defined for fp8 here");
 
     using layout = mx_wmma_scale_layout<MLane, KLane>;
 
@@ -76,8 +76,7 @@ CK_TILE_DEVICE auto cast_tile_mx_wmma(DstTensor& dst_tensor, SrcTensor& src_tens
 
             // Use literal because type_convert<float>(numeric<DstDataType>::max()) is not constexpr
             // causing the result of div to be stored in a VGPR
-            constexpr float rcp_dst_max =
-                1.0f / (std::is_same_v<DstDataType, fp8_t> ? 448.0f : 57344.0f);
+            constexpr float rcp_dst_max = 1.0f / 448.0f;
             // For e8m0 scales round up to the next power of 2, equivalent of exp2(ceil(log2(x)))
             float scale = bit_cast<float>(
                 (bit_cast<uint32_t>(max_abs * rcp_dst_max) + numeric_traits<float>::mant_mask) &
@@ -94,33 +93,15 @@ CK_TILE_DEVICE auto cast_tile_mx_wmma(DstTensor& dst_tensor, SrcTensor& src_tens
                     [&](auto e) { v[e()] = src_thread_buffer[number<src_offset + e>{}]; });
 
                 constexpr index_t dst_offset = src_offset / values_per_vec;
-                if constexpr(std::is_same_v<DstDataType, fp8_t>)
+                const auto converted         = fp32x8_to_fp8x8(v, scale);
+                dst_tensor.get_thread_buffer().template set_as<fp8x8_t>(number<dst_offset>{},
+                                                                        converted);
+                if constexpr(UpdateSrcWithQuantizedValues)
                 {
-                    const auto converted = fp32x8_to_fp8x8(v, scale);
-                    dst_tensor.get_thread_buffer().template set_as<fp8x8_t>(number<dst_offset>{},
-                                                                            converted);
-                    if constexpr(UpdateSrcWithQuantizedValues)
-                    {
-                        const auto dequantized = fp8x8_to_fp32x8(converted, scale);
-                        static_for<0, values_per_vec, 1>{}([&](auto e) {
-                            src_tensor.get_thread_buffer()(number<src_offset + e>{}) =
-                                dequantized[e()];
-                        });
-                    }
-                }
-                else
-                {
-                    const auto converted = fp32x8_to_bf8x8(v, scale);
-                    dst_tensor.get_thread_buffer().template set_as<bf8x8_t>(number<dst_offset>{},
-                                                                            converted);
-                    if constexpr(UpdateSrcWithQuantizedValues)
-                    {
-                        const auto dequantized = bf8x8_to_fp32x8(converted, scale);
-                        static_for<0, values_per_vec, 1>{}([&](auto e) {
-                            src_tensor.get_thread_buffer()(number<src_offset + e>{}) =
-                                dequantized[e()];
-                        });
-                    }
+                    const auto dequantized = fp8x8_to_fp32x8(converted, scale);
+                    static_for<0, values_per_vec, 1>{}([&](auto e) {
+                        src_tensor.get_thread_buffer()(number<src_offset + e>{}) = dequantized[e()];
+                    });
                 }
             });
 
@@ -279,13 +260,14 @@ cast_tile_mx(DstTensor& dst_tensor, DstScaleTensor& dst_scale_tensor, const SrcT
     }
     else
     {
+        static_assert(std::is_same_v<DstDataType, fp8_t>);
         constexpr index_t values_per_lane = ScaleGranularity / 2;
 
         const index_t lane = __lane_id();
         float scale_result = 0;
         static_for<0, size / values_per_lane, 1>{}([&](auto i) {
             // Maximum of consecutive ScaleGranularity values
-            // (2 lanes, 16 per lane for fp8/bf8)
+            // (2 lanes, 16 per lane for fp8)
             float max_abs = 0;
             static_for<0, values_per_lane, 1>{}([&](auto j) {
                 max_abs = max(max_abs, abs(src_thread_buffer[number<i * values_per_lane + j>{}]));
@@ -296,8 +278,7 @@ cast_tile_mx(DstTensor& dst_tensor, DstScaleTensor& dst_scale_tensor, const SrcT
             static_assert(std::is_same_v<DstScaleDataType, e8m0_t>);
             // Use literal because type_convert<float>(numeric<DstDataType>::max()) is not constexpr
             // causing the result of div to be stored in a VGPR
-            constexpr float rcp_dst_max =
-                1.0f / (std::is_same_v<DstDataType, ck_tile::fp8_t> ? 448.0f : 57344.0f);
+            constexpr float rcp_dst_max = 1.0f / 448.0f;
             // For e8m0 scales round up to the next power of 2, equivalent of exp2(ceil(log2(x)))
             float scale = bit_cast<float>(
                 (bit_cast<uint32_t>(max_abs * rcp_dst_max) + numeric_traits<float>::mant_mask) &
@@ -318,36 +299,18 @@ cast_tile_mx(DstTensor& dst_tensor, DstScaleTensor& dst_scale_tensor, const SrcT
 #pragma clang diagnostic ignored "-Wuninitialized"
 #endif
                 vec_t x;
-                if constexpr(std::is_same_v<DstDataType, fp8_t>)
-                {
-                    x = __builtin_amdgcn_cvt_scalef32_pk_fp8_f32(
-                        x,
-                        src_thread_buffer[number<src_offset + 0>{}],
-                        src_thread_buffer[number<src_offset + 1>{}],
-                        scale,
-                        false); // false -> WORD0
-                    x = __builtin_amdgcn_cvt_scalef32_pk_fp8_f32(
-                        x,
-                        src_thread_buffer[number<src_offset + 2>{}],
-                        src_thread_buffer[number<src_offset + 3>{}],
-                        scale,
-                        true); // true -> WORD1
-                }
-                else
-                {
-                    x = __builtin_amdgcn_cvt_scalef32_pk_bf8_f32(
-                        x,
-                        src_thread_buffer[number<src_offset + 0>{}],
-                        src_thread_buffer[number<src_offset + 1>{}],
-                        scale,
-                        false); // false -> WORD0
-                    x = __builtin_amdgcn_cvt_scalef32_pk_bf8_f32(
-                        x,
-                        src_thread_buffer[number<src_offset + 2>{}],
-                        src_thread_buffer[number<src_offset + 3>{}],
-                        scale,
-                        true); // true -> WORD1
-                }
+                x = __builtin_amdgcn_cvt_scalef32_pk_fp8_f32(
+                    x,
+                    src_thread_buffer[number<src_offset + 0>{}],
+                    src_thread_buffer[number<src_offset + 1>{}],
+                    scale,
+                    false); // false -> WORD0
+                x = __builtin_amdgcn_cvt_scalef32_pk_fp8_f32(
+                    x,
+                    src_thread_buffer[number<src_offset + 2>{}],
+                    src_thread_buffer[number<src_offset + 3>{}],
+                    scale,
+                    true); // true -> WORD1
                 dst_tensor.get_thread_buffer().template set_as<vec_t>(
                     number<i*(values_per_lane / values_per_vec) + j>{}, x);
 #ifdef __clang__

@@ -358,7 +358,7 @@ BOOLS = ["t", "f"]
 
 # Dtype groups matching CK's _DT_* classification in fmha_fwd.py factory classes.
 DT_FP16_BF16 = {"fp16", "bf16"}
-DT_FP8 = {"fp8bf16", "fp8", "bf8"}
+DT_FP8 = {"fp8bf16", "fp8"}
 DT_FP32 = {"fp32"}
 
 # (tile, wave[:6], warp[:6]) of every batch_prefill_gfx11 shape that is built and
@@ -451,17 +451,14 @@ def _build_bwd_tiles() -> Tuple[
     return main, extra, ww
 
 
-def _build_splitkv_hdims() -> Tuple[List[int], List[int]]:
-    """Build SplitKV combine hdim lists from JSON."""
-    skv = _load_fmha_specs()["splitkv_combine"]
-    return skv["hdims_fp16"], skv["hdims_fp8"]
+def _build_splitkv_hdims() -> List[int]:
+    """Build the SplitKV combine hdim list from JSON."""
+    return _load_fmha_specs()["splitkv_combine"]["hdims_fp16"]
 
 
 _bwd_main, _bwd_extra, _bwd_ww = _build_bwd_tiles()
-_skv_fp16, _skv_fp8 = _build_splitkv_hdims()
 
-SPLITKV_COMBINE_HDIMS_FP16: List[int] = _skv_fp16
-SPLITKV_COMBINE_HDIMS_FP8: List[int] = _skv_fp8
+SPLITKV_COMBINE_HDIMS_FP16: List[int] = _build_splitkv_hdims()
 BWD_DQ_DK_DV_TILES_FP16: Dict[Tuple[int, int], Tuple[int, ...]] = _bwd_main
 BWD_DQ_DK_DV_EXTRA_TILES: Dict[
     Tuple[int, int], List[Tuple[Tuple[int, ...], str, bool]]
