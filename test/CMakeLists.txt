@@ -73,6 +73,8 @@ set(REGRESSION_TESTS
     test_ck_tile_fmha_fwd_mxfp8
     test_ck_tile_fmha_fwd_mxfp8bf16
     test_ck_tile_fmha_fwd_mxfp4
+    test_ck_tile_mla_decode
+    test_ck_tile_mla_decode_fp8
     test_ck_tile_streamk_extended
     test_ck_tile_streamk_gfx1250_wmma
     test_ck_tile_streamk_gfx1250_wmma_legacy

@@ -40,6 +40,7 @@
 #include "ck_tile/host/reference/reference_grouped_conv_fwd.hpp"
 #include "ck_tile/host/reference/reference_im2col.hpp"
 #include "ck_tile/host/reference/reference_layernorm2d_fwd.hpp"
+#include "ck_tile/host/reference/reference_mla_decode.hpp"
 #include "ck_tile/host/reference/reference_moe_gemm.hpp"
 #include "ck_tile/host/reference/reference_moe_sorting.hpp"
 #include "ck_tile/host/reference/reference_mx_gemm_tdm_scheduled.hpp"

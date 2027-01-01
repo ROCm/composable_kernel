@@ -146,6 +146,30 @@ else
     ' tests_to_run.json > "${tmp_json}" && mv "${tmp_json}" tests_to_run.json
 fi
 
+# Step 3d: Force-include the check of the MLA decode assembly if its kernels changed
+# The dependency map only knows executables, and this test reads what an object library leaves.
+# The smoke test links the same kernels: it is selected for every header they include.
+echo ""
+echo "Step 3d: Checking the ck_tile MLA kernels for changes..."
+MLA_KERNEL_PATTERN='projects/composablekernel/(include/ck_tile/(ops/mla/|core/arch/|ops/fmha/block/block_fmha_splitkv_cluster_combine)|(example/ck_tile/58_mla|test/ck_tile/mla)/)'
+
+if ! echo "${CHANGED_FILES}" | grep -qE "${MLA_KERNEL_PATTERN}" \
+    && ! jq -e '.executables[] | select(endswith("test_ck_tile_mla_decode_smoke"))' \
+        tests_to_run.json >/dev/null; then
+    echo "No ck_tile MLA kernel changes detected"
+elif ! ninja -t query tile_mla_decode_assembly >/dev/null 2>&1; then
+    echo "ck_tile MLA kernels changed, but they are not configured - nothing to force"
+else
+    echo "ck_tile MLA kernel changes detected - forcing the check of their assembly"
+    tmp_json=$(mktemp)
+    jq --arg t "tile_mla_decode_assembly" --arg r "^test_ck_tile_mla_expert_mode_waits" '
+        .executables = (.executables + [$t] | unique)
+        | .tests_to_run = (.tests_to_run + [$t] | unique)
+        | .regex_chunks = (.regex_chunks + [$r] | unique)
+        | .regex = (if (.regex | length) > 0 then .regex + "|" + $r else $r end)
+    ' tests_to_run.json > "${tmp_json}" && mv "${tmp_json}" tests_to_run.json
+fi
+
 # Step 4: Check if any tests were selected
 num_tests=$(jq -r '.tests_to_run | length' tests_to_run.json 2>/dev/null || echo "0")
 echo "✓ Selected ${num_tests} tests"

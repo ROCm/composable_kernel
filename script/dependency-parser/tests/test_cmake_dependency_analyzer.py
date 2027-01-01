@@ -165,6 +165,38 @@ class TestDependencyExtractor(unittest.TestCase):
         # Should preserve source file
         self.assertIn("/src/test.cpp", dep_cmd)
 
+    def test_convert_drops_save_temps(self):
+        """Should drop -save-temps, which makes -MM fail for offload compilations."""
+        from cmake_dependency_analyzer import DependencyExtractor
+
+        for flag in ("-save-temps", "-save-temps=obj", "--save-temps"):
+            dep_cmd = DependencyExtractor().convert_to_dependency_command(
+                f"clang++ {flag} -O3 -c /src/test.cpp -o /build/test.o", "/tmp/deps.d"
+            )
+            self.assertEqual(
+                dep_cmd,
+                ["clang++", "-MM", "-MF", "/tmp/deps.d", "-O3", "/src/test.cpp"],
+            )
+
+    def test_batch_merges_commands_of_one_source(self):
+        """Should keep what one command of a source found when another one fails."""
+        from cmake_dependency_analyzer import DependencyExtractor
+
+        results = {"first": ["/a.hpp", "/b.hpp"], "failed": [], "other": ["/c.hpp"]}
+        for order in (("first", "failed", "other"), ("failed", "other", "first")):
+            extractor = DependencyExtractor()
+            commands = [
+                {"directory": "/", "command": c, "file": "/src/test.cpp"} for c in order
+            ]
+            with patch.object(
+                extractor, "extract", side_effect=lambda d, c, f: results[c]
+            ):
+                deps = extractor.extract_batch(commands)
+            self.assertEqual(list(deps), ["/src/test.cpp"])
+            self.assertEqual(
+                sorted(deps["/src/test.cpp"]), ["/a.hpp", "/b.hpp", "/c.hpp"]
+            )
+
     def test_parse_makefile_deps_simple(self):
         """Should parse simple makefile-style dependency output."""
         from cmake_dependency_analyzer import DependencyExtractor

@@ -97,7 +97,7 @@ class DependencyExtractor:
     ) -> List[str]:
         """Convert a compile command to a dependency extraction command.
 
-        Replaces -c with -MM and removes -o output specification.
+        Replaces -c with -MM and removes -o output specification and -save-temps.
 
         Args:
             compile_command: Original compile command string
@@ -123,6 +123,10 @@ class DependencyExtractor:
             # Skip -o and its argument (output file)
             if part == "-o":
                 skip_next = True
+                continue
+
+            # Skip -save-temps: with it and -MM, offload compilations fail
+            if part.startswith(("-save-temps", "--save-temps")):
                 continue
 
             # Skip standalone .o files that might appear
@@ -239,6 +243,9 @@ class DependencyExtractor:
     ) -> Dict[str, List[str]]:
         """Extract dependencies for multiple source files.
 
+        A source that several targets compile has a command for each: it gets the
+        dependencies of all of them, whichever finishes first or fails.
+
         Args:
             commands: List of compile command dictionaries
             progress_callback: Optional callback(current, total) for progress reporting
@@ -246,14 +253,15 @@ class DependencyExtractor:
         Returns:
             Dictionary mapping source files to their dependencies
         """
-        source_to_deps = {}
+        # dicts as ordered sets
+        found = {cmd["file"]: {} for cmd in commands}
         total = len(commands)
 
         if self.parallel_workers <= 1:
             # Serial execution
             for i, cmd in enumerate(commands):
                 deps = self.extract(cmd["directory"], cmd["command"], cmd["file"])
-                source_to_deps[cmd["file"]] = deps
+                found[cmd["file"]].update(dict.fromkeys(deps))
                 if progress_callback:
                     progress_callback(i + 1, total)
         else:
@@ -271,15 +279,15 @@ class DependencyExtractor:
                     source_file = futures[future]
                     try:
                         deps = future.result()
-                        source_to_deps[source_file] = deps
                     except Exception:
-                        source_to_deps[source_file] = []
+                        deps = []
+                    found[source_file].update(dict.fromkeys(deps))
 
                     completed += 1
                     if progress_callback:
                         progress_callback(completed, total)
 
-        return source_to_deps
+        return {source: list(deps) for source, deps in found.items()}
 
 
 class NinjaTargetParser:

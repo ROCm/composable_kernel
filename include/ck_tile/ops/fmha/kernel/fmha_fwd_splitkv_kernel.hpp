@@ -172,6 +172,8 @@ struct FmhaFwdSplitKVKernel
                                                            FmhaPipeline::kM0,
                                                            kBlockSize>;
     static_assert(kMaxClusterSplits == ClusterCombiner<int>::kMaxShares);
+    // the combine holds the partials of a share's rows in registers
+    static_assert(!kClusterCombine || FmhaPipeline::kM0 <= kMaxClusterSplits);
     // The combine takes whole rows of one kN1 tile (see GetTileIndex), the partials share the
     // workspace the kernel addresses in ODataType, and the stores of the rows drop those past
     // the head group through the row padding.
