@@ -521,21 +521,38 @@ if(SUPPORTED_GPU_TARGETS MATCHES "gfx125")
 
     # Built like the generated qr_pagedkv_tdm_sched blobs (expert scheduling mode, denormal
     # flush), which the default gfx125x build does not compile.
-    foreach(dtype IN ITEMS bf16 fp16)
-        set(target test_ck_tile_fmha_qr_tdm_sched_paged_${dtype})
-        add_qr_tdm_sched_gtest(${target} test_qr_tdm_sched_paged.cpp)
-        if(TARGET ${target})
-            # Same edge as test_ck_tile_fmha_tdm_page_tracker above.
-            add_dependencies(${TEST_NAME} ${target})
-            target_compile_options(${target} PRIVATE -Wno-float-equal
-                "SHELL:-mllvm -amdgpu-expert-scheduling-mode"
-                "SHELL:-mllvm -structurizecfg-skip-uniform-regions"
-                -fgpu-flush-denormals-to-zero)
-            if(dtype STREQUAL "fp16")
-                target_compile_definitions(${target} PRIVATE
-                    CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_FP16=1)
-            endif()
+    foreach(geometry IN ITEMS d64_m64 d64_m64_n256 d64_m128 d128_m128)
+        string(REGEX MATCH "^d([0-9]+)_m([0-9]+)(_n([0-9]+))?$" _ ${geometry})
+        set(head_dim ${CMAKE_MATCH_1})
+        set(tile_m ${CMAKE_MATCH_2})
+        set(tile_n 128)
+        if(CMAKE_MATCH_4)
+            set(tile_n ${CMAKE_MATCH_4})
         endif()
+        foreach(dtype IN ITEMS bf16 fp16)
+            set(target test_ck_tile_fmha_qr_tdm_sched_paged_${geometry}_${dtype})
+            add_qr_tdm_sched_gtest(${target} test_qr_tdm_sched_paged.cpp)
+            if(TARGET ${target})
+                # Same edge as test_ck_tile_fmha_tdm_page_tracker above.
+                add_dependencies(${TEST_NAME} ${target})
+                target_compile_definitions(${target} PRIVATE
+                    CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_HEAD_DIM=${head_dim}
+                    CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_TILE_M=${tile_m}
+                    CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_TILE_N=${tile_n})
+                target_compile_options(${target} PRIVATE -Wno-float-equal
+                    "SHELL:-mllvm -amdgpu-expert-scheduling-mode"
+                    -fgpu-flush-denormals-to-zero)
+                if(dtype STREQUAL "fp16")
+                    target_compile_definitions(${target} PRIVATE
+                        CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_FP16=1)
+                endif()
+                list(APPEND FMHA_QR_TDM_SCHED_RESOURCE_TARGETS ${target})
+                list(APPEND FMHA_QR_TDM_SCHED_RESOURCE_MIN_NON_ASM_KERNELS 1)
+                list(APPEND FMHA_QR_TDM_SCHED_RESOURCE_MIN_D128_512_KERNELS 0)
+                list(APPEND FMHA_QR_TDM_SCHED_RESOURCE_MIN_M128N256_ASM_KERNELS 0)
+                list(APPEND FMHA_QR_TDM_SCHED_RESOURCE_MIN_M128N128_ASM_KERNELS 0)
+            endif()
+        endforeach()
     endforeach()
 
     add_qr_tdm_sched_gtest(test_ck_tile_fmha_qr_tdm_sched_softmax
@@ -555,16 +572,17 @@ if(SUPPORTED_GPU_TARGETS MATCHES "gfx125")
         -fgpu-flush-denormals-to-zero)
     add_dependencies(${TEST_NAME} test_ck_tile_fmha_fwd_dynq_quant)
 
-    foreach(geometry IN ITEMS d128_n128 d192_n64 d192_n128)
-        if(geometry MATCHES "d128")
-            set(head_dim 128)
+    # Geometries are d<head dim>[_m<tile M>]_n<tile N>; tile M defaults to 128.
+    foreach(geometry IN ITEMS d64_n64 d64_n128 d64_m64_n128 d64_m64_n256
+            d128_n128 d128_m64_n128 d128_m64_n256
+            d192_n64 d192_n96 d192_n128 d192_m64_n64 d192_m64_n128 d256_m64_n64)
+        string(REGEX MATCH "^d([0-9]+)(_m([0-9]+))?_n([0-9]+)$" _ ${geometry})
+        set(head_dim ${CMAKE_MATCH_1})
+        set(tile_n ${CMAKE_MATCH_4})
+        if(CMAKE_MATCH_3)
+            set(tile_m ${CMAKE_MATCH_3})
         else()
-            set(head_dim 192)
-        endif()
-        if(geometry MATCHES "n64$")
-            set(tile_n 64)
-        else()
-            set(tile_n 128)
+            set(tile_m 128)
         endif()
         foreach(dtype IN ITEMS bf16 fp16)
             set(target test_ck_tile_fmha_qr_tdm_sched_sink_${geometry}_${dtype})
@@ -572,14 +590,19 @@ if(SUPPORTED_GPU_TARGETS MATCHES "gfx125")
             if(TARGET ${target})
                 target_compile_definitions(${target} PRIVATE
                     CK_TILE_FMHA_SINK_TEST_HEAD_DIM=${head_dim}
+                    CK_TILE_FMHA_SINK_TEST_TILE_M=${tile_m}
                     CK_TILE_FMHA_SINK_TEST_TILE_N=${tile_n})
                 if(dtype STREQUAL "fp16")
                     target_compile_definitions(${target} PRIVATE CK_TILE_FMHA_SINK_TEST_FP16=1)
                 endif()
                 target_compile_options(${target} PRIVATE -Wno-float-equal
                     "SHELL:-mllvm -amdgpu-expert-scheduling-mode"
-                    "SHELL:-mllvm -structurizecfg-skip-uniform-regions"
                     -fgpu-flush-denormals-to-zero)
+                # As the generated sources (fmha_fwd_source_flags.cmake).
+                if(geometry STREQUAL "d128_n128")
+                    target_compile_options(${target} PRIVATE
+                        "SHELL:-mllvm -structurizecfg-skip-uniform-regions")
+                endif()
                 list(APPEND FMHA_QR_TDM_SCHED_RESOURCE_TARGETS ${target})
                 list(APPEND FMHA_QR_TDM_SCHED_RESOURCE_MIN_NON_ASM_KERNELS 1)
                 if(geometry STREQUAL "d128_n128")

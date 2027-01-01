@@ -8,15 +8,15 @@ function(ck_tile_fmha_fwd_get_source_compile_options fwd_blob_name out_var)
   # keep the default: built in this mode, which leaves the ALU dependency checks
   # to the compiler, they produce intermittently wrong O and LSE values.
   # Clang before 24 omits a required wait after the MX async scale loads in this mode.
-  if(fwd_blob_name MATCHES "^fmha_fwd_d(64|128|192)_(fp16|bf16)_.*_qr_tdm_(sched|asm|pingpong_.*_nlse)(_.*)?_gfx125\\.cpp$"
+  if(fwd_blob_name MATCHES "^fmha_fwd_d(64|128|192|256)_(fp16|bf16)_.*_qr_tdm_(sched|asm|pingpong_.*_nlse)(_.*)?_gfx125\\.cpp$"
      OR (fwd_blob_name MATCHES "^fmha_fwd_d[0-9]+_[a-z0-9]+_.*_qr_tdm_fp8_sched_.*_gfx125\\.cpp$"
          AND NOT (fwd_blob_name MATCHES "_mx_" AND DEFINED CMAKE_HIP_COMPILER_VERSION
                   AND CMAKE_HIP_COMPILER_VERSION VERSION_LESS 24)))
     list(APPEND compile_options -mllvm -amdgpu-expert-scheduling-mode)
   endif()
   # Same scheduling mode for the paged-KV counterpart (qr_pagedkv_tdm_sched),
-  # which currently only ships the hdim=128 geometry.
-  if(fwd_blob_name MATCHES "^fmha_fwd_pagedkv_d128_(fp16|bf16)_.*_qr_pagedkv_tdm_sched_.*_gfx125\\.cpp$")
+  # which ships the hdim=64 and hdim=128 geometries.
+  if(fwd_blob_name MATCHES "^fmha_fwd_pagedkv_d(64|128)_(fp16|bf16)_.*_qr_pagedkv_tdm_sched_.*_gfx125\\.cpp$")
     list(APPEND compile_options -mllvm -amdgpu-expert-scheduling-mode)
   endif()
   # Break large PHIs so blockscale and non-MX D64 keep the loop-carried K group in dwords.

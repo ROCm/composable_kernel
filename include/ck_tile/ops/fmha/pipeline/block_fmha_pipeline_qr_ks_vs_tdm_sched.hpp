@@ -80,7 +80,7 @@ struct FmhaTdmSchedProblemView<Problem, true>
 
 } // namespace detail
 
-// Hand-scheduled gfx125 TDM pipeline for native 16-bit D64/V64 and D128/D192 x V128.
+// Hand-scheduled gfx125 TDM pipeline for native 16-bit D64/V64, D128/D192 x V128 and D256/V256.
 // Separate template instantiations keep finite virtual-sink normalization out of
 // the generated no-sink kernel's register allocation; 3-slot M256 specializations
 // default EnableVirtualSink_ to false so default-argument callers visibly reject sink_ptr.
@@ -406,7 +406,7 @@ struct BlockFmhaPipelineQRKSVSTdmSched
     static constexpr bool kUsesTdmAffineDramPath       = true;
     static constexpr bool kUsesFixedSegmentedLdsArena  = true;
     static constexpr bool kUsesBatchLocalCausalOrder =
-        Geometry::kHeadDimQK == 64 || Geometry::kHeadDimQK == 128;
+        Geometry::kHeadDimQK == 64 || Geometry::kHeadDimQK == 128 || Geometry::kHeadDimQK == 256;
     static constexpr index_t kBlockPerCu = Policy::kBlockPerCu;
     // Q is staged in the K1 slot so Q, K0 and V0 load together when selected by Policy.
     static constexpr bool kOverlapQKVPrologue = Policy::template OverlapQKVPrologue<Problem>();
@@ -675,10 +675,16 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                              {bias_origin.at(number<0>{}), kv_load_start},
                              gemm_0.MakeCBlockTile().get_tile_distribution());
 
-        // The page each window is on; a contiguous tracker has one page and no index state.
-        auto i_page_block_k = k_tracker.get_block_index({kv_load_start, 0});
+        // The K/V loads of the main loop follow a barrier, with every wave waiting. Finding the
+        // page of a tile takes many scalar instructions, so with paged KV both windows move after
+        // the K load, where the instructions overlap the PV stage. A contiguous move is cheap, and
+        // comes before the load for the sink jumps.
+        constexpr bool kMoveAfterLoad = kIsPagedKV;
+
+        // The page each window is on; a contiguous tracker has one page and no state.
+        auto k_position = k_tracker.template make_position<kN0>({kv_load_start, 0});
         auto k_dram_window =
-            k_tracker.make_page_window(i_page_block_k,
+            k_tracker.make_page_window(k_position.block,
                                        k_dram_block_window_tmp.get_window_lengths(),
                                        {kv_load_start, 0},
                                        Policy::template MakeKDramTileDistribution<Problem, true>());
@@ -697,9 +703,9 @@ struct BlockFmhaPipelineQRKSVSTdmSched
             {0, 0});
 
         // V tile in LDS (sink-aware start)
-        auto i_page_block_v = v_tracker.get_block_index({kv_load_start, 0});
+        auto v_position = v_tracker.template make_position<kN0>({kv_load_start, 0});
         auto v_dram_window =
-            v_tracker.make_page_window(i_page_block_v,
+            v_tracker.make_page_window(v_position.block,
                                        v_dram_block_window_tmp.get_window_lengths(),
                                        {kv_load_start, 0},
                                        Policy::template MakeVDramTileDistribution<Problem>());
@@ -787,17 +793,21 @@ struct BlockFmhaPipelineQRKSVSTdmSched
             load_tile_tdm(tdm_config_k, k_lds_write_window, k_dram_window);
             load_tile_tdm(tdm_config_v, v_lds_write_window, v_dram_window);
         }
-        i_page_block_k = k_tracker.move_tile_window(i_page_block_k, k_dram_window, {kN0, 0});
+        k_tracker.template move_to_next_tile<kN0>(k_position, k_dram_window);
         // K1 is consumed at iteration 1. A one-tile prefix must jump before K1 loads.
         if constexpr(kHasSink)
         {
             if(num_sink_loop == 1 && num_total_loop > 1)
-                i_page_block_k = k_tracker.move_tile_window(
-                    i_page_block_k, k_dram_window, {physical_seqlen_k_start - sink_seq_end, 0});
+                k_tracker.skip_rows(k_dram_window, {physical_seqlen_k_start - sink_seq_end, 0});
         }
         k_lds_write_window.set_bottom_tensor_view_data_ptr(
             static_cast<KDataType* __restrict__>(smem_ptrk1));
         load_tile_tdm(tdm_config_k, k_lds_write_window, k_dram_window);
+        if constexpr(kMoveAfterLoad)
+        {
+            k_tracker.template move_to_next_tile<kN0>(k_position, k_dram_window);
+            v_tracker.template move_to_next_tile<kN0>(v_position, v_dram_window);
+        }
 
         auto initial_k_lds_su_read_window =
             make_tile_window(k_lds_read_view,
@@ -905,13 +915,11 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                 if constexpr(kHasSink)
                 {
                     if(i_total_loops == num_sink_loop - 1 && i_total_loops + 1 < num_total_loop)
-                        i_page_block_v =
-                            v_tracker.move_tile_window(i_page_block_v,
-                                                       v_dram_window,
-                                                       {physical_seqlen_k_start - sink_seq_end, 0});
+                        v_tracker.skip_rows(v_dram_window,
+                                            {physical_seqlen_k_start - sink_seq_end, 0});
                 }
-                i_page_block_v =
-                    v_tracker.move_tile_window(i_page_block_v, v_dram_window, {kN0, 0});
+                if constexpr(!kMoveAfterLoad)
+                    v_tracker.template move_to_next_tile<kN0>(v_position, v_dram_window);
                 v_lds_write_window.set_bottom_tensor_view_data_ptr(v_lds_write_ptr);
                 if constexpr(kRematerializeVStride)
                 {
@@ -954,7 +962,7 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                         // V's window already points one prefetched tile ahead.
                         return make_tuple(
                             v_tracker
-                                    .to_global_window_origin(i_page_block_v,
+                                    .to_global_window_origin(v_position.block,
                                                              v_dram_window.get_window_origin())
                                     .at(I0) -
                                 kN0,
@@ -1168,15 +1176,18 @@ struct BlockFmhaPipelineQRKSVSTdmSched
                         {
                             if(i_total_loops == num_sink_loop - 2 &&
                                i_total_loops + 2 < num_total_loop)
-                                i_page_block_k = k_tracker.move_tile_window(
-                                    i_page_block_k,
-                                    k_dram_window,
-                                    {physical_seqlen_k_start - sink_seq_end, 0});
+                                k_tracker.skip_rows(k_dram_window,
+                                                    {physical_seqlen_k_start - sink_seq_end, 0});
                         }
-                        i_page_block_k =
-                            k_tracker.move_tile_window(i_page_block_k, k_dram_window, {kN0, 0});
+                        if constexpr(!kMoveAfterLoad)
+                            k_tracker.template move_to_next_tile<kN0>(k_position, k_dram_window);
                         k_lds_write_window.set_bottom_tensor_view_data_ptr(k_lds_write_ptr);
                         load_tile_tdm(tdm_config_k, k_lds_write_window, k_dram_window);
+                        if constexpr(kMoveAfterLoad)
+                        {
+                            k_tracker.template move_to_next_tile<kN0>(k_position, k_dram_window);
+                            v_tracker.template move_to_next_tile<kN0>(v_position, v_dram_window);
+                        }
                     });
             };
 

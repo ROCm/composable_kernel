@@ -19,6 +19,16 @@
 #include <stdexcept>
 #include <vector>
 
+#ifndef CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_HEAD_DIM
+#define CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_HEAD_DIM 128
+#endif
+#ifndef CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_TILE_M
+#define CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_TILE_M 128
+#endif
+#ifndef CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_TILE_N
+#define CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_TILE_N 128
+#endif
+
 namespace {
 
 using namespace ck_tile;
@@ -33,8 +43,13 @@ using Data = ck_tile::fp16_t;
 #else
 using Data = ck_tile::bf16_t;
 #endif
-constexpr int kHeadDim  = 128;
-constexpr int kHeadDimV = 128;
+constexpr int kHeadDim  = CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_HEAD_DIM;
+constexpr int kHeadDimV = kHeadDim;
+constexpr int kTileM    = CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_TILE_M;
+constexpr int kTileN    = CK_TILE_FMHA_QR_TDM_SCHED_PAGED_TEST_TILE_N;
+// A page holds whole kTileN key tiles.
+constexpr int kPageSizes[]     = {kTileN, 2 * kTileN};
+constexpr int kPageSizesWide[] = {kTileN, 2 * kTileN, 4 * kTileN};
 
 // Plain (batch, head, seq, dim) contiguous layout: heads do not interleave
 // within a row. Used for both the dense tensors and the logical (pre-paging)
@@ -146,9 +161,8 @@ struct OLayout
 
 // Guards against a comparison test passing vacuously because both kernels
 // wrote nothing (e.g. an unlaunched kernel, an all-zero-initialized output
-// buffer never actually written to): every ASSERT_EQ(dense.out[i],
-// paged.out[i]) in this file would pass on all-zero buffers just as readily
-// as on a genuine match.
+// buffer never actually written to): every comparison in this file would pass
+// on all-zero buffers just as readily as on a genuine match.
 void AssertNotAllZero(const std::vector<float>& values, const char* what)
 {
     const bool any_nonzero =
@@ -163,6 +177,34 @@ void AssertAllFinite(const std::vector<float>& values, const char* what)
     ASSERT_TRUE(all_finite) << what << " contains a non-finite value";
 }
 
+// Position of a value in the ordered sequence of Data values.
+int UlpIndex(float value)
+{
+    const int bits = ck_tile::bit_cast<std::uint16_t>(ck_tile::type_convert<Data>(value));
+    return (bits & 0x8000) ? -(bits & 0x7fff) : bits;
+}
+
+// Dense and paged kernels do the same arithmetic on the same values. On the 64-row tiles the
+// compiler fuses the last multiply with the conversion to Data in one of them only. Rounding
+// once instead of twice moves a rare element to the neighbouring value.
+constexpr int kMaxUlps                 = kTileM == 64 ? 1 : 0;
+constexpr std::size_t kElemsPerRounded = 5000; // at most one rounded element per this many
+
+void ExpectSameOutput(const FwdResult& dense, const FwdResult& paged, const std::string& what)
+{
+    AssertNotAllZero(dense.out, "dense.out");
+    AssertAllFinite(paged.out, "paged.out");
+    ASSERT_EQ(dense.out.size(), paged.out.size()) << what;
+    std::size_t num_different = 0;
+    for(std::size_t i = 0; i < dense.out.size(); ++i)
+    {
+        ASSERT_LE(std::abs(UlpIndex(dense.out[i]) - UlpIndex(paged.out[i])), kMaxUlps)
+            << what << " elem=" << i << " dense=" << dense.out[i] << " paged=" << paged.out[i];
+        num_different += dense.out[i] != paged.out[i];
+    }
+    EXPECT_LE(num_different, dense.out.size() / kElemsPerRounded + 1) << what;
+}
+
 using Epilogue =
     ck_tile::Default2DEpilogue<ck_tile::Default2DEpilogueProblem<float, Data, true, true>>;
 // The epilogue of the generated qr_pagedkv_tdm_sched instances: no head-dim padding.
@@ -170,8 +212,8 @@ using PagedEpilogue =
     ck_tile::Default2DEpilogue<ck_tile::Default2DEpilogueProblem<float, Data, true, false>>;
 
 template <bool Group, bool Mask>
-using BaseModelFor =
-    typename ck_tile::test::Model<kHeadDim, Group, Mask, false, Data, kHeadDim, kHeadDimV>::Problem;
+using BaseModelFor = typename ck_tile::test::
+    Model<kHeadDim, Group, Mask, false, Data, kTileN, kHeadDimV, kTileM>::Problem;
 
 // ck_tile::test::Model has no key-padding parameter and always builds its Traits with
 // kPadSeqLenK=true; take every other field from BaseModelFor.
@@ -209,7 +251,7 @@ using DensePipelineFor = ck_tile::BlockFmhaPipelineQRKSVSTdmSched<ProblemFor<Gro
                                                                   PolicyFor<Group, Mask, KPad>>;
 
 // The problem and traits types the pagedkv_prefill codegen instantiates. The head dims are not
-// padded, as in the generated instances (hdim == hdim_v == 128 only).
+// padded, as in the generated instances.
 template <bool Group, bool Mask, bool KPad = true>
 using PagedTraitsFor = ck_tile::TileFmhaFwdPagedKVTraits<ProblemFor<Group, Mask, KPad>::kPadSeqLenQ,
                                                          ProblemFor<Group, Mask, KPad>::kPadSeqLenK,
@@ -246,19 +288,19 @@ using PagedProblemFor = ck_tile::BlockFmhaFwdPagedKVPipelineProblem<
 template <bool Group, bool Mask, bool KPad = true>
 using PagedPolicyFor = ck_tile::test::Policy<PagedProblemFor<Group, Mask, KPad>>;
 
-// Built without sink support, as the generated qr_pagedkv_tdm_sched instances are.
-template <bool Group, bool Mask, bool KPad = true>
+// Like the generated qr_pagedkv_tdm_sched instances, only the Sink ones accept a sink_ptr.
+template <bool Group, bool Mask, bool KPad = true, bool Sink = false>
 using PagedPipelineFor =
     ck_tile::BlockFmhaPipelineQRKSVSTdmSched<PagedProblemFor<Group, Mask, KPad>,
                                              PagedPolicyFor<Group, Mask, KPad>,
-                                             false>;
+                                             Sink>;
 
 template <bool Group, bool Mask, bool KPad = true>
 using DenseKernelFor = ck_tile::FmhaFwdKernel<DensePipelineFor<Group, Mask, KPad>, Epilogue>;
 
-template <bool Group, bool Mask, bool KPad = true>
+template <bool Group, bool Mask, bool KPad = true, bool Sink = false>
 using PagedKernelFor =
-    ck_tile::FmhaFwdPagedKVKernel<PagedPipelineFor<Group, Mask, KPad>, PagedEpilogue>;
+    ck_tile::FmhaFwdPagedKVKernel<PagedPipelineFor<Group, Mask, KPad, Sink>, PagedEpilogue>;
 
 template <typename Kernel>
 void LaunchDirect(const typename Kernel::Kargs& kargs,
@@ -275,8 +317,9 @@ void LaunchDirect(const typename Kernel::Kargs& kargs,
 // Optional parts of a LaunchBatch run.
 struct BatchOptions
 {
-    bool key_length_ptr = false; // key length through seqlen_k_ptr, with a spare NaN page
-    int nhead_k         = 0;     // K/V heads when fewer than the query heads (0: the same)
+    bool key_length_ptr = false;         // key length through seqlen_k_ptr, with a spare NaN page
+    int nhead_k         = 0;             // K/V heads when fewer than the query heads (0: the same)
+    std::vector<float> sink_logits = {}; // one per query head (empty: no sink)
 };
 
 // Batch-mode (fixed seqlen across the batch) dense/paged launcher.
@@ -296,7 +339,7 @@ FwdResult LaunchBatch(int batch,
     const bool key_length_ptr = option.key_length_ptr;
     const int nhead_k         = option.nhead_k > 0 ? option.nhead_k : nhead;
     if(hdim != kHeadDim)
-        throw std::invalid_argument("harness only supports hdim=128 (fixed tile geometry)");
+        throw std::invalid_argument("harness only supports the head dim it is built for");
     constexpr int hdim_v = kHeadDimV;
 
     const auto q          = make_input(batch, nhead, seqlen_q, kHeadDim, 0);
@@ -341,6 +384,12 @@ FwdResult LaunchBatch(int batch,
     qb.ToDevice(q.data());
     ck_tile::DeviceMem ob(o.size() * sizeof(Data));
     ob.ToDevice(o.data());
+
+    ck_tile::DeviceMem sink_buf(std::max<std::size_t>(option.sink_logits.size(), 1) *
+                                sizeof(float));
+    if(!option.sink_logits.empty())
+        sink_buf.ToDevice(option.sink_logits.data());
+    const void* const sink_ptr = option.sink_logits.empty() ? nullptr : sink_buf.GetDeviceBuffer();
 
     const ck_tile::stream_config stream{nullptr, false, 0, 0, 1};
 
@@ -425,7 +474,7 @@ FwdResult LaunchBatch(int batch,
         args.seqstart_q_ptr = nullptr;
         args.seqstart_k_ptr = nullptr;
         args.seqlen_k_ptr   = key_length_ptr ? key_length_buf.GetDeviceBuffer() : nullptr;
-        args.sink_ptr       = nullptr;
+        args.sink_ptr       = sink_ptr;
 
         args.seqlen_q     = seqlen_q;
         args.seqlen_k     = key_length_ptr ? pages_per_batch * page_block_size : seqlen_k;
@@ -467,9 +516,15 @@ FwdResult LaunchBatch(int batch,
         args.mask_type         = mask_type;
         args.min_seqlen_q      = 0;
 
-        using Kernel        = PagedKernelFor<false, Mask, KPad>;
-        auto [kargs, grids] = fmha_fwd_pagedkv_create_kargs_and_grids<Kernel>(args);
-        LaunchDirect<Kernel>(kargs, stream, grids);
+        auto launch = [&](auto kernel) {
+            using Kernel        = decltype(kernel);
+            auto [kargs, grids] = fmha_fwd_pagedkv_create_kargs_and_grids<Kernel>(args);
+            LaunchDirect<Kernel>(kargs, stream, grids);
+        };
+        if(sink_ptr != nullptr)
+            launch(PagedKernelFor<false, Mask, KPad, true>{});
+        else
+            launch(PagedKernelFor<false, Mask, KPad>{});
     }
     else
     {
@@ -485,7 +540,7 @@ FwdResult LaunchBatch(int batch,
         args.bias_ptr = nullptr;
         args.lse_ptr  = nullptr;
         args.o_ptr    = ob.GetDeviceBuffer();
-        args.sink_ptr = nullptr;
+        args.sink_ptr = sink_ptr;
 
         args.seqlen_q     = seqlen_q;
         args.seqlen_k     = seqlen_k;
@@ -562,12 +617,13 @@ FwdResult LaunchGroup(const std::vector<int>& seqlens_q,
                       int hdim,
                       int page_block_size,
                       bool shuffle,
-                      MaskKind mask_kind  = MaskKind::None,
-                      int window          = 0,
-                      bool key_length_ptr = false)
+                      MaskKind mask_kind      = MaskKind::None,
+                      int window              = 0,
+                      bool key_length_ptr     = false,
+                      const float* sink_logit = nullptr)
 {
     if(hdim != kHeadDim)
-        throw std::invalid_argument("harness only supports hdim=128 (fixed tile geometry)");
+        throw std::invalid_argument("harness only supports the head dim it is built for");
     if(seqlens_q.size() != seqlens_k.size())
         throw std::invalid_argument("seqlens_q/seqlens_k size mismatch");
 
@@ -623,6 +679,11 @@ FwdResult LaunchGroup(const std::vector<int>& seqlens_q,
     const ck_tile::index_t mask_type =
         static_cast<ck_tile::index_t>(ck_tile::GenericAttentionMaskEnum::MASK_FROM_TOP_LEFT);
     const ck_tile::stream_config stream{nullptr, false, 0, 0, 1};
+
+    ck_tile::DeviceMem sink_buf(sizeof(float));
+    if(sink_logit != nullptr)
+        sink_buf.ToDevice(sink_logit);
+    const void* const sink_ptr = sink_logit != nullptr ? sink_buf.GetDeviceBuffer() : nullptr;
 
     if constexpr(IsPaged)
     {
@@ -722,7 +783,7 @@ FwdResult LaunchGroup(const std::vector<int>& seqlens_q,
         args.seqstart_k_ptr = key_length_ptr ? capacity_start_buf.GetDeviceBuffer()
                                              : seqstart_k_buf.GetDeviceBuffer();
         args.seqlen_k_ptr   = key_length_ptr ? key_length_buf.GetDeviceBuffer() : nullptr;
-        args.sink_ptr       = nullptr;
+        args.sink_ptr       = sink_ptr;
 
         args.seqlen_q     = max_seqlen_q;
         args.seqlen_k     = key_length_ptr ? capacity_start[batch] : total_k;
@@ -764,9 +825,15 @@ FwdResult LaunchGroup(const std::vector<int>& seqlens_q,
         args.mask_type         = mask_type;
         args.min_seqlen_q      = 0;
 
-        using Kernel        = PagedKernelFor<true, Mask>;
-        auto [kargs, grids] = fmha_fwd_pagedkv_create_kargs_and_grids<Kernel>(args);
-        LaunchDirect<Kernel>(kargs, stream, grids);
+        auto launch = [&](auto kernel) {
+            using Kernel        = decltype(kernel);
+            auto [kargs, grids] = fmha_fwd_pagedkv_create_kargs_and_grids<Kernel>(args);
+            LaunchDirect<Kernel>(kargs, stream, grids);
+        };
+        if(sink_ptr != nullptr)
+            launch(PagedKernelFor<true, Mask, true, true>{});
+        else
+            launch(PagedKernelFor<true, Mask>{});
     }
     else
     {
@@ -782,7 +849,7 @@ FwdResult LaunchGroup(const std::vector<int>& seqlens_q,
         args.bias_ptr = nullptr;
         args.lse_ptr  = nullptr;
         args.o_ptr    = ob.GetDeviceBuffer();
-        args.sink_ptr = nullptr;
+        args.sink_ptr = sink_ptr;
 
         args.seqstart_q_ptr = seqstart_q_buf.GetDeviceBuffer();
         args.seqstart_k_ptr = seqstart_k_buf.GetDeviceBuffer();
@@ -886,18 +953,14 @@ TEST(QrTdmSchedPaged, MatchesDenseForIdenticalLogicalContent)
     constexpr int nhead    = 4;
     constexpr int seqlen_q = 256;
     constexpr int seqlen_k = 1024;
-    constexpr int hdim     = 128;
+    constexpr int hdim     = kHeadDim;
 
-    for(const int page_block_size : {128, 256, 512})
+    for(const int page_block_size : kPageSizesWide)
     {
-        SCOPED_TRACE(page_block_size);
         const auto dense = run_dense_tdm_sched(batch, nhead, seqlen_q, seqlen_k, hdim);
         const auto paged = run_paged_tdm_sched(
             batch, nhead, seqlen_q, seqlen_k, hdim, page_block_size, /*shuffle=*/true);
-        AssertNotAllZero(dense.out, "dense.out");
-        ASSERT_EQ(dense.out.size(), paged.out.size());
-        for(std::size_t i = 0; i < dense.out.size(); ++i)
-            ASSERT_EQ(dense.out[i], paged.out[i]) << "mismatch at element " << i;
+        ExpectSameOutput(dense, paged, "page=" + std::to_string(page_block_size));
     }
 }
 
@@ -905,9 +968,9 @@ TEST(QrTdmSchedPaged, MatchesDenseForIdenticalLogicalContent)
 TEST(QrTdmSchedPaged, CausalMaskMatchesDense)
 {
     // seqlen_q == seqlen_k: see MaskKind.
-    constexpr int batch = 2, nhead = 4, seqlen_q = 1024, seqlen_k = 1024, hdim = 128;
+    constexpr int batch = 2, nhead = 4, seqlen_q = 1024, seqlen_k = 1024, hdim = kHeadDim;
 
-    for(int page_block_size : {128, 256})
+    for(int page_block_size : kPageSizes)
     {
         auto dense = run_dense_tdm_sched(batch, nhead, seqlen_q, seqlen_k, hdim, MaskKind::Causal);
         auto paged = run_paged_tdm_sched(batch,
@@ -919,24 +982,20 @@ TEST(QrTdmSchedPaged, CausalMaskMatchesDense)
                                          /*shuffle=*/true,
                                          MaskKind::Causal);
 
-        AssertNotAllZero(dense.out, "dense.out");
-        ASSERT_EQ(dense.out.size(), paged.out.size());
-        for(size_t i = 0; i < dense.out.size(); ++i)
-            ASSERT_EQ(dense.out[i], paged.out[i])
-                << "page_block_size=" << page_block_size << " elem=" << i;
+        ExpectSameOutput(dense, paged, "page=" + std::to_string(page_block_size));
     }
 }
 
 TEST(QrTdmSchedPaged, SlidingWindowMaskMatchesDense)
 {
     // seqlen_q == seqlen_k: see MaskKind.
-    constexpr int batch = 2, nhead = 4, seqlen_q = 2048, seqlen_k = 2048, hdim = 128;
+    constexpr int batch = 2, nhead = 4, seqlen_q = 2048, seqlen_k = 2048, hdim = kHeadDim;
 
     // A window shorter than a page exercises the case where kv_load_start lands
     // mid-page and the first tracker seek is not page-aligned.
     for(int window : {128, 384})
     {
-        for(int page_block_size : {128, 256})
+        for(int page_block_size : kPageSizes)
         {
             auto dense = run_dense_tdm_sched(
                 batch, nhead, seqlen_q, seqlen_k, hdim, MaskKind::SlidingWindow, window);
@@ -950,32 +1009,21 @@ TEST(QrTdmSchedPaged, SlidingWindowMaskMatchesDense)
                                              MaskKind::SlidingWindow,
                                              window);
 
-            AssertNotAllZero(dense.out, "dense.out");
-            ASSERT_EQ(dense.out.size(), paged.out.size());
-            for(size_t i = 0; i < dense.out.size(); ++i)
-                ASSERT_EQ(dense.out[i], paged.out[i])
-                    << "window=" << window << " page_block_size=" << page_block_size
-                    << " elem=" << i;
+            ExpectSameOutput(dense,
+                             paged,
+                             "window=" + std::to_string(window) +
+                                 " page=" + std::to_string(page_block_size));
         }
     }
-}
-
-void ExpectSameOutput(const FwdResult& dense, const FwdResult& paged, const std::string& what)
-{
-    AssertNotAllZero(dense.out, "dense.out");
-    AssertAllFinite(paged.out, "paged.out");
-    ASSERT_EQ(dense.out.size(), paged.out.size()) << what;
-    for(std::size_t i = 0; i < dense.out.size(); ++i)
-        ASSERT_EQ(dense.out[i], paged.out[i]) << what << " elem=" << i;
 }
 
 // seqlen_k is a multiple of neither the page nor kN0, so the last page is partial (a shorter
 // last view) and so is the last tile. The rows after the keys are NaN in the pool.
 TEST(QrTdmSchedPaged, PartialLastPageMatchesDense)
 {
-    constexpr int batch = 2, nhead = 2, hdim = 128;
+    constexpr int batch = 2, nhead = 2, hdim = kHeadDim;
     for(int seqlen : {1000, 37, 129})
-        for(int page_block_size : {128, 256})
+        for(int page_block_size : kPageSizes)
         {
             const std::string what =
                 "seqlen=" + std::to_string(seqlen) + " page=" + std::to_string(page_block_size);
@@ -996,9 +1044,9 @@ TEST(QrTdmSchedPaged, GroupModeMatchesDense)
 {
     const std::vector<int> seqlens_q = {64, 300, 128, 1, 512};
     const std::vector<int> seqlens_k = {256, 1000, 130, 37, 768};
-    for(int page_block_size : {128, 256})
-        ExpectSameOutput(LaunchGroup<false>(seqlens_q, seqlens_k, 128, 0, false),
-                         LaunchGroup<true>(seqlens_q, seqlens_k, 128, page_block_size, true),
+    for(int page_block_size : kPageSizes)
+        ExpectSameOutput(LaunchGroup<false>(seqlens_q, seqlens_k, kHeadDim, 0, false),
+                         LaunchGroup<true>(seqlens_q, seqlens_k, kHeadDim, page_block_size, true),
                          "page=" + std::to_string(page_block_size));
 }
 
@@ -1006,9 +1054,9 @@ TEST(QrTdmSchedPaged, GroupModeMatchesDense)
 // capacity of each batch's pages (one spare page, NaN-filled).
 TEST(QrTdmSchedPaged, KeyLengthPointerMatchesDense)
 {
-    constexpr int batch = 3, nhead = 2, hdim = 128;
+    constexpr int batch = 3, nhead = 2, hdim = kHeadDim;
     for(int seqlen : {1024, 1000})
-        for(int page_block_size : {128, 256})
+        for(int page_block_size : kPageSizes)
         {
             const std::string what =
                 "seqlen=" + std::to_string(seqlen) + " page=" + std::to_string(page_block_size);
@@ -1046,9 +1094,9 @@ TEST(QrTdmSchedPaged, KeyLengthPointerMatchesDense)
 // Fewer K/V heads than query heads: the page pool is indexed by the K/V head.
 TEST(QrTdmSchedPaged, GroupedQueryHeadsMatchDense)
 {
-    constexpr int batch = 2, nhead = 8, nhead_k = 2, seqlen = 1000, hdim = 128;
+    constexpr int batch = 2, nhead = 8, nhead_k = 2, seqlen = 1000, hdim = kHeadDim;
     const BatchOptions option{.nhead_k = nhead_k};
-    for(int page_block_size : {128, 256})
+    for(int page_block_size : kPageSizes)
     {
         const std::string what = "page=" + std::to_string(page_block_size);
         ExpectSameOutput(
@@ -1092,14 +1140,72 @@ TEST(QrTdmSchedPaged, GroupedQueryHeadsMatchDense)
     }
 }
 
+TEST(QrTdmSchedPaged, SinkLogitsMatchDense)
+{
+    constexpr int batch = 2, nhead = 4, seqlen = 1000, hdim = kHeadDim, window = 100;
+    const BatchOptions option{.nhead_k = 2, .sink_logits = {-0.7f, 0.3f, 3.2f, 5.1f}};
+    const BatchOptions no_sink{.nhead_k = 2};
+    for(const MaskKind kind : {MaskKind::Causal, MaskKind::SlidingWindow})
+    {
+        auto dense = [&](const BatchOptions& opt) {
+            return LaunchBatch<false, true>(
+                batch, nhead, seqlen, seqlen, hdim, 0, false, kind, window, OLayout{}, opt);
+        };
+        const auto expected = dense(option);
+        ASSERT_NE(expected.out, dense(no_sink).out) << "the sink logits have no effect";
+        for(int page_block_size : kPageSizes)
+            ExpectSameOutput(expected,
+                             LaunchBatch<true, true>(batch,
+                                                     nhead,
+                                                     seqlen,
+                                                     seqlen,
+                                                     hdim,
+                                                     page_block_size,
+                                                     true,
+                                                     kind,
+                                                     window,
+                                                     OLayout{},
+                                                     option),
+                             "page=" + std::to_string(page_block_size) +
+                                 (kind == MaskKind::Causal ? " causal" : " sliding window"));
+    }
+}
+
+template <bool Mask>
+void GroupSinkMatchesDense(MaskKind kind)
+{
+    const std::vector<int> seqlens_q = {300, 128, 1, 512};
+    const std::vector<int> seqlens_k = {1000, 130, 37, 768};
+    const float sink                 = 3.2f;
+    auto dense                       = [&](const float* logit) {
+        return LaunchGroup<false, Mask>(
+            seqlens_q, seqlens_k, kHeadDim, 0, false, kind, 0, false, logit);
+    };
+    const auto expected = dense(&sink);
+    ASSERT_NE(expected.out, dense(nullptr).out) << "the sink logit has no effect";
+    for(int page_block_size : kPageSizes)
+        ExpectSameOutput(
+            expected,
+            LaunchGroup<true, Mask>(
+                seqlens_q, seqlens_k, kHeadDim, page_block_size, true, kind, 0, false, &sink),
+            "page=" + std::to_string(page_block_size));
+}
+
+TEST(QrTdmSchedPaged, GroupModeSinkLogitMatchesDense)
+{
+    GroupSinkMatchesDense<false>(MaskKind::None);
+    GroupSinkMatchesDense<true>(MaskKind::Causal);
+}
+
 TEST(QrTdmSchedPaged, GroupModeSlidingWindowMatchesDense)
 {
     const std::vector<int> seqlens = {300, 1000, 130, 512};
-    for(int page_block_size : {128, 256})
+    for(int page_block_size : kPageSizes)
         ExpectSameOutput(
-            LaunchGroup<false, true>(seqlens, seqlens, 128, 0, false, MaskKind::SlidingWindow, 100),
+            LaunchGroup<false, true>(
+                seqlens, seqlens, kHeadDim, 0, false, MaskKind::SlidingWindow, 100),
             LaunchGroup<true, true>(
-                seqlens, seqlens, 128, page_block_size, true, MaskKind::SlidingWindow, 100),
+                seqlens, seqlens, kHeadDim, page_block_size, true, MaskKind::SlidingWindow, 100),
             "page=" + std::to_string(page_block_size));
 }
 
@@ -1107,13 +1213,13 @@ TEST(QrTdmSchedPaged, GroupModeKeyLengthPointerMatchesDense)
 {
     const std::vector<int> seqlens_q = {64, 300, 128, 200};
     const std::vector<int> seqlens_k = {256, 1000, 130, 512};
-    for(int page_block_size : {128, 256})
+    for(int page_block_size : kPageSizes)
     {
         const std::string what = "page=" + std::to_string(page_block_size);
-        ExpectSameOutput(LaunchGroup<false>(seqlens_q, seqlens_k, 128, 0, false),
+        ExpectSameOutput(LaunchGroup<false>(seqlens_q, seqlens_k, kHeadDim, 0, false),
                          LaunchGroup<true>(seqlens_q,
                                            seqlens_k,
-                                           128,
+                                           kHeadDim,
                                            page_block_size,
                                            true,
                                            MaskKind::None,
@@ -1121,10 +1227,10 @@ TEST(QrTdmSchedPaged, GroupModeKeyLengthPointerMatchesDense)
                                            /*key_length_ptr=*/true),
                          what);
         ExpectSameOutput(
-            LaunchGroup<false, true>(seqlens_q, seqlens_k, 128, 0, false, MaskKind::Causal),
+            LaunchGroup<false, true>(seqlens_q, seqlens_k, kHeadDim, 0, false, MaskKind::Causal),
             LaunchGroup<true, true>(seqlens_q,
                                     seqlens_k,
-                                    128,
+                                    kHeadDim,
                                     page_block_size,
                                     true,
                                     MaskKind::Causal,
@@ -1139,7 +1245,7 @@ TEST(QrTdmSchedPaged, GroupModeKeyLengthPointerMatchesDense)
 // LDS-to-global O store, which is taken for this aligned layout.
 TEST(QrTdmSchedPaged, OutputStoreStaysInsideLogicalRows)
 {
-    constexpr int batch = 2, nhead = 3, seqlen_k = 512, hdim = 128, page_block_size = 128;
+    constexpr int batch = 2, nhead = 3, seqlen_k = 512, hdim = kHeadDim, page_block_size = kTileN;
 
     for(const int seqlen_q : {100, 200, 256})
     {
@@ -1176,8 +1282,8 @@ TEST(QrTdmSchedPaged, OutputStoreStaysInsideLogicalRows)
 // must fall back to the epilogue and still produce the same values without touching the pad.
 TEST(QrTdmSchedPaged, UnalignedOutputStrideMatchesAlignedLayout)
 {
-    constexpr int batch = 2, nhead = 2, seqlen_q = 200, seqlen_k = 512, hdim = 128;
-    constexpr int page_block_size = 128;
+    constexpr int batch = 2, nhead = 2, seqlen_q = 200, seqlen_k = 512, hdim = kHeadDim;
+    constexpr int page_block_size = kTileN;
 
     const auto aligned   = LaunchBatch<true, false>(batch,
                                                   nhead,
@@ -1206,7 +1312,7 @@ TEST(QrTdmSchedPaged, UnalignedOutputStrideMatchesAlignedLayout)
         ASSERT_EQ(aligned.out[i], unaligned.out[i]) << "elem " << i;
 }
 
-// The dense baseline against the independent CPU reference, so that a bitwise
+// The dense baseline against the independent CPU reference, so that a
 // dense == paged match cannot hide both sides being equally wrong.
 TEST(QrTdmSchedPaged, DenseMatchesCpuReference)
 {
@@ -1214,7 +1320,7 @@ TEST(QrTdmSchedPaged, DenseMatchesCpuReference)
     constexpr int nhead    = 1;
     constexpr int seqlen_q = 128;
     constexpr int seqlen_k = 128;
-    constexpr int hdim     = 128;
+    constexpr int hdim     = kHeadDim;
 
     const auto q = make_input(batch, nhead, seqlen_q, hdim, 0);
     const auto k = make_input(batch, nhead, seqlen_k, hdim, 1);
@@ -1256,7 +1362,7 @@ TEST(QrTdmSchedPaged, DenseMatchesCpuReference)
     std::vector<reference::Output> outputs{output};
 
     const auto expected = reference::Compute(sequences);
-    const reference::AccuracyContract contract{7, 128};
+    const reference::AccuracyContract contract{7, kTileN};
     const auto metrics = reference::Compare(sequences, expected, outputs, {}, contract);
     EXPECT_TRUE(metrics.passed) << "max_abs_error=" << metrics.max_abs_error
                                 << " min_row_cosine=" << metrics.min_row_cosine;
@@ -1267,8 +1373,8 @@ TEST(QrTdmSchedPaged, DenseMatchesCpuReference)
 // which a paged == dense comparison alone would not catch if both skipped the mask.
 TEST(QrTdmSchedPaged, CausalMaskWithoutKeyPaddingMatchesCpuReference)
 {
-    constexpr int batch = 1, nhead = 1, seqlen_q = 512, seqlen_k = 512, hdim = 128;
-    constexpr int page_block_size = 128;
+    constexpr int batch = 1, nhead = 1, seqlen_q = 512, seqlen_k = 512, hdim = kHeadDim;
+    constexpr int page_block_size = kTileN;
 
     const auto dense = LaunchBatch<false, true, false>(
         batch, nhead, seqlen_q, seqlen_k, hdim, 0, false, MaskKind::Causal, 0);
@@ -1300,7 +1406,7 @@ TEST(QrTdmSchedPaged, CausalMaskWithoutKeyPaddingMatchesCpuReference)
 
     const std::vector<reference::Sequence> sequences{sequence};
     const auto expected = reference::Compute(sequences);
-    const reference::AccuracyContract contract{7, 128};
+    const reference::AccuracyContract contract{7, kTileN};
     for(const auto* result : {&dense, &paged})
     {
         std::vector<reference::Output> outputs(1);
@@ -1310,9 +1416,7 @@ TEST(QrTdmSchedPaged, CausalMaskWithoutKeyPaddingMatchesCpuReference)
             << (result == &paged ? "paged" : "dense") << " max_abs_error=" << metrics.max_abs_error
             << " min_row_cosine=" << metrics.min_row_cosine;
     }
-    ASSERT_EQ(dense.out.size(), paged.out.size());
-    for(std::size_t i = 0; i < dense.out.size(); ++i)
-        ASSERT_EQ(dense.out[i], paged.out[i]) << "elem " << i;
+    ExpectSameOutput(dense, paged, "causal without key padding");
 }
 
 } // namespace

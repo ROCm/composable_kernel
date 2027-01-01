@@ -21,7 +21,8 @@ struct FmhaTdmPreparedVRead
         using DataType        = typename Base::DataType;
         using VectorType      = typename Traits::vector_t;
         using TransposePolicy = DefaultTranspose<DataType>;
-        static_assert(TileWindow::NumAccessPerCoord == 8 || TileWindow::NumAccessPerCoord == 16);
+        static_assert(TileWindow::NumAccessPerCoord == 8 || TileWindow::NumAccessPerCoord == 16 ||
+                      TileWindow::NumAccessPerCoord == 32);
         static_assert(IAccess >= 0 && IAccess < TileWindow::NumAccessPerCoord);
         static_assert(Traits::PackedSize == 1 && sizeof(DataType) == 2);
         static_assert(sizeof(VectorType) == 16);

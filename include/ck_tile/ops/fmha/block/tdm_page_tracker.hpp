@@ -9,15 +9,17 @@
 namespace ck_tile {
 
 // Pages K or V along dimension 0 (seqlen rows) for the TDM pipelines. The caller keeps the page
-// index of each window: make_page_window() returns a window with a page-local origin over that
-// page's view (last_view for the last page), move_tile_window() returns the page the window
-// moved to, and to_global_window_origin() recovers the sequence row. The page math is that of
-// PageBlockNavigator; two differences matter to a TDM pipeline:
+// position of each window: make_page_window() returns a window with a page-local origin over
+// that page's view (last_view for the last page), move_to_next_tile() moves the window and its
+// position by one tile, and to_global_window_origin() recovers the sequence row. The page math
+// is that of PageBlockNavigator; three differences matter to a TDM pipeline:
 // - A window past the last page stays on the last page with its origin past last_view, so a
 //   look-ahead TDM load there reads zero rows; PageBlockNavigator would give it a null page.
 // - The block table is read through the constant address space, i.e. with scalar loads. A
 //   generic read inside a loop with TDM or barrier intrinsics becomes a VMEM load with an
 //   immediate wait.
+// - The table entry of the next tile is read one move ahead, so that the TDM load after a move
+//   does not wait for it.
 template <typename DataType_, typename TensorView_>
 struct TdmPageTracker
 {
@@ -46,6 +48,40 @@ struct TdmPageTracker
     {
     }
 
+    // Page of a window, and the table entry of the page of the tile after it.
+    struct Position
+    {
+        index_t block;
+        int32_t next_physical_block;
+    };
+
+    // Position of a window at origin that moves by TileRows. page_block_size must be a multiple
+    // of TileRows and the window must start on a tile boundary.
+    template <index_t TileRows>
+    CK_TILE_HOST_DEVICE Position make_position(const WindowOrigin& origin) const
+    {
+        const index_t block = get_block_index(origin);
+        return {block,
+                load_block_index(next_tile_block<TileRows>(
+                    block, to_local_window_origin(block, origin).at(number<0>{})))};
+    }
+
+    // Moves the window, and its position, by one tile of TileRows rows.
+    template <index_t TileRows, typename TileWindow>
+    CK_TILE_HOST_DEVICE void move_to_next_tile(Position& position, TileWindow& tile_window) const
+    {
+        const auto old_local    = tile_window.get_window_origin();
+        const index_t old_row   = old_local.at(number<0>{});
+        const index_t new_block = next_tile_block<TileRows>(position.block, old_row);
+        const index_t new_row   = new_block == position.block ? old_row + TileRows : 0;
+
+        tile_window.bottom_tensor_view_.desc_ = view_of(new_block).get_tensor_descriptor();
+        tile_window.set_window_origin(make_multi_index(new_row, old_local.at(number<1>{})));
+        tile_window.set_bottom_tensor_view_data_ptr(
+            get_physical_block_ptr(position.next_physical_block));
+        position = {new_block, load_block_index(next_tile_block<TileRows>(new_block, new_row))};
+    }
+
     // The window at sequence row origin.at(0), for block == get_block_index(origin).
     template <typename WindowLengths, typename... TileDistribution>
     CK_TILE_HOST_DEVICE auto make_page_window(index_t block,
@@ -59,25 +95,6 @@ struct TdmPageTracker
                                                 tile_distribution...);
         window.set_bottom_tensor_view_data_ptr(get_block_ptr(block));
         return window;
-    }
-
-    // Moves the window by step rows and returns its new page index.
-    template <typename TileWindow>
-    CK_TILE_HOST_DEVICE index_t
-    move_tile_window(index_t block_index,
-                     TileWindow& tile_window,
-                     const typename remove_cvref_t<TileWindow>::BottomTensorIndex& step) const
-    {
-        ck_tile::move_tile_window(tile_window, step);
-
-        const WindowOrigin origin =
-            to_global_window_origin(block_index, tile_window.get_window_origin());
-        const index_t new_block = get_block_index(origin);
-
-        tile_window.bottom_tensor_view_.desc_ = view_of(new_block).get_tensor_descriptor();
-        tile_window.set_window_origin(to_local_window_origin(new_block, origin));
-        tile_window.set_bottom_tensor_view_data_ptr(get_block_ptr(new_block));
-        return new_block;
     }
 
     CK_TILE_HOST_DEVICE WindowOrigin to_global_window_origin(index_t block_index,
@@ -108,10 +125,24 @@ struct TdmPageTracker
 
     CK_TILE_HOST_DEVICE DataType* get_block_ptr(index_t block_index) const
     {
-        return physical_blocks_ + load_block_index(block_index) * block_stride_ + fixed_offset_;
+        return get_physical_block_ptr(load_block_index(block_index));
+    }
+
+    // Page of the tile after the one at page-local row local_row; stays on the last page.
+    template <index_t TileRows>
+    CK_TILE_HOST_DEVICE index_t next_tile_block(index_t block_index, index_t local_row) const
+    {
+        return local_row + TileRows >= page_block_size_ && block_index < last_block_
+                   ? block_index + 1
+                   : block_index;
     }
 
     private:
+    CK_TILE_HOST_DEVICE DataType* get_physical_block_ptr(int32_t physical_block) const
+    {
+        return physical_blocks_ + physical_block * block_stride_ + fixed_offset_;
+    }
+
     CK_TILE_HOST_DEVICE int32_t load_block_index(index_t block_index) const
     {
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -159,9 +190,13 @@ struct TdmContiguousTracker
 {
     using TileWindow   = remove_cvref_t<TileWindow_>;
     using WindowOrigin = multi_index<2>;
-    // There is one page, so the page index carries no state.
+    // There is one page, so the page index and the position carry no state.
     struct BlockIndex
     {
+    };
+    struct Position
+    {
+        BlockIndex block;
     };
 
     // Keeps a reference: tile_window must outlive the tracker.
@@ -170,7 +205,11 @@ struct TdmContiguousTracker
     {
     }
 
-    CK_TILE_HOST_DEVICE BlockIndex get_block_index(const WindowOrigin&) const { return {}; }
+    template <index_t TileRows>
+    CK_TILE_HOST_DEVICE Position make_position(const WindowOrigin&) const
+    {
+        return {};
+    }
 
     template <typename WindowLengths, typename... TileDistribution>
     CK_TILE_HOST_DEVICE auto make_page_window(BlockIndex,
@@ -181,14 +220,20 @@ struct TdmContiguousTracker
         return ck_tile::make_tile_window(tile_window_, origin, tile_distribution...);
     }
 
+    // Moves the window by step rows, for the jump over the keys between the sink tokens and the
+    // mask window. Paged KV has no such jump.
     template <typename MovedWindow>
-    CK_TILE_HOST_DEVICE BlockIndex
-    move_tile_window(BlockIndex,
-                     MovedWindow& tile_window,
-                     const typename remove_cvref_t<MovedWindow>::BottomTensorIndex& step) const
+    CK_TILE_HOST_DEVICE void
+    skip_rows(MovedWindow& tile_window,
+              const typename remove_cvref_t<MovedWindow>::BottomTensorIndex& step) const
     {
         ck_tile::move_tile_window(tile_window, step);
-        return {};
+    }
+
+    template <index_t TileRows, typename MovedWindow>
+    CK_TILE_HOST_DEVICE void move_to_next_tile(Position&, MovedWindow& tile_window) const
+    {
+        ck_tile::move_tile_window(tile_window, {TileRows, 0});
     }
 
     CK_TILE_HOST_DEVICE WindowOrigin to_global_window_origin(BlockIndex,

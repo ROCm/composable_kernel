@@ -259,12 +259,14 @@ struct FmhaTdmSchedSupportedGeometry
                         ((Geometry::kN == 128 || Geometry::kN == 256) &&
                          Geometry::kHeadDimQK == 128 && Geometry::kDv == 128) ||
                         (Geometry::kHeadDimQK == 192 && Geometry::kDv == 128 &&
-                         (Geometry::kN == 64 || Geometry::kN == 128)))) ||
+                         (Geometry::kN == 64 || Geometry::kN == 128)) ||
+                        (Geometry::kHeadDimQK == 256 && Geometry::kDv == 256 &&
+                         Geometry::kN == 64))) ||
                       (Geometry::kM == 256 && Geometry::kHeadDimQK == 128 && Geometry::kDv == 128 &&
                        Geometry::kN == 128),
                   "qr_tdm_sched supports M128 D64/V64 N64/N128, D128/V128 N128, D192/V128 "
-                  "N64/N96/N128, M64 D64/V64 N128/N256, D128/V128 N128/N256, D192/V128 N64/N128, "
-                  "or M256 D128/V128 N128");
+                  "N64/N96/N128, M64 D64/V64 N128/N256, D128/V128 N128/N256, "
+                  "D192/V128 N64/N128, D256/V256 N64, or M256 D128/V128 N128");
     static_assert(Geometry::kWaveSize == 32 && ((Geometry::kM <= 128 && Geometry::kWaves == 4) ||
                                                 (Geometry::kM == 256 && Geometry::kWaves == 8)),
                   "qr_tdm_sched requires four wave32 waves (or eight wave32 waves on M256)");
@@ -285,8 +287,8 @@ struct FmhaTdmSchedLayout
     static constexpr index_t kKPhysicalStride = Geometry::kHeadDimQK + 8;
     static constexpr index_t kVPhysicalStride = Geometry::kDv + 16;
     // TDM fields encode interval_bytes = 4 * 2^(interval + 1) and
-    // pad_bytes = 4 * (amount + 1). Native 16-bit V64/V128 rows have 128/256
-    // bytes, so intervals 4/5 insert 32 bytes at each row boundary (16 elements).
+    // pad_bytes = 4 * (amount + 1). Native 16-bit V64/V128/V256 rows have 128/256/512
+    // bytes, so intervals 4/5/6 insert 32 bytes at each row boundary (16 elements).
     static constexpr index_t kVPadAmount   = 7;
     static constexpr index_t kVPadInterval = integer_log2_floor(Geometry::kDv / 2) - 1;
 };

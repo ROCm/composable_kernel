@@ -859,13 +859,15 @@ TEST_P(QrTdmNewHeadDim, DataTypeConfig)
 // bm0 stays 64 at every seqlen_q (the crossover QrTdmNewHeadDim checks does not
 // apply -- there is no second tile to cross to), V stays single-buffered
 // (_nkvlp_), progressive K reload stays on (_plk_), and the mask variant matches
-// what the trait combination is supposed to select. The LDS layout behind those
-// flags is already pinned at compile time by test_qr_tdm_lds_padding.cpp and
-// test_qr_tdm_progressive_k_lds.cpp; what is new here is that the instance the
-// runtime dispatcher actually hands out still has them. At 512 a regression to
-// double-buffered V would not even link (the policy static_assert fires first),
-// so there _nkvlp_ is belt-and-braces; at 256 it is load-bearing, since a double
-// buffer still fits 128 KiB and would silently cost the bank-conflict padding.
+// what the trait combination is supposed to select. At 256 the calls without a
+// bias run on qr_tdm_sched, whose names carry neither of the two flags. The LDS
+// layout behind those flags is already pinned at compile time by
+// test_qr_tdm_lds_padding.cpp and test_qr_tdm_progressive_k_lds.cpp; what is new
+// here is that the instance the runtime dispatcher actually hands out still has
+// them. At 512 a regression to double-buffered V would not even link (the policy
+// static_assert fires first), so there _nkvlp_ is belt-and-braces; at 256 it is
+// load-bearing, since a double buffer still fits 128 KiB and would silently cost
+// the bank-conflict padding.
 class QrTdmLargeHeadDim
     : public TestWithParam<
           std::tuple<mode_enum, std::tuple<int, int, int, const char*, const char*, bool, bool>>>
@@ -960,17 +962,23 @@ TEST_P(QrTdmLargeHeadDim, DataTypeConfig)
         // Single tile: bm0 is 64 regardless of seqlen_q and of batch vs group,
         // unlike the head dims QrTdmNewHeadDim covers.
         EXPECT_NE(selected_kernel.find("_b64x"), std::string::npos) << selected_kernel;
-        EXPECT_NE(selected_kernel.find("_nkvlp_"), std::string::npos) << selected_kernel;
-        EXPECT_NE(selected_kernel.find("_plk_"), std::string::npos) << selected_kernel;
+        const bool is_sched = adjusted_hdim == 256 && bias_str == std::string("n");
+        EXPECT_EQ(selected_kernel.find("_qr_tdm_sched_") != std::string::npos, is_sched)
+            << selected_kernel;
+        if(!is_sched)
+        {
+            EXPECT_NE(selected_kernel.find("_nkvlp_"), std::string::npos) << selected_kernel;
+            EXPECT_NE(selected_kernel.find("_plk_"), std::string::npos) << selected_kernel;
+        }
 
         // Mask variant: no mask stays _nmask_; causal takes the _mc specialisation
         // only when nothing else forces the generic path (see the INSTANTIATE
-        // comment); windows and causal+bias/+lse fall back to generic _mask.
-        const bool is_causal      = mask_str == std::string("1") || mask_str == std::string("2");
-        const char* expected_mask = mask_str == std::string("0") ? "_nmask_"
-                                    : (is_causal && bias_str == std::string("n") && !lse)
-                                        ? "_mc_"
-                                        : "_mask_";
+        // comment); windows, causal+bias/+lse and qr_tdm_sched have _mask.
+        const bool is_causal = mask_str == std::string("1") || mask_str == std::string("2");
+        const char* expected_mask =
+            mask_str == std::string("0")                                       ? "_nmask_"
+            : (is_causal && bias_str == std::string("n") && !lse && !is_sched) ? "_mc_"
+                                                                               : "_mask_";
         EXPECT_NE(selected_kernel.find(expected_mask), std::string::npos)
             << "expected " << expected_mask << " in " << selected_kernel;
         EXPECT_NE(selected_kernel.find(lse ? "_lse_" : "_nlse_"), std::string::npos)
@@ -7040,12 +7048,14 @@ TEST(TestCkTileFmhaFwd, QrTdmSchedM128N128HeadCluster)
             << "gfx1250 runtime must report cluster size >= 4 for M128xN128 hc4";
 
         const std::vector<M256Hc4TestCase> cases = {
+            // Batch-mode grids have more M128 blocks than CUs (256), so that they select b128x128
+            // instead of the M64 tiles of qr_tdm_sched, and not the 512 of the paired causal order.
             // Short Dense (1K/2K, BSHD & BHSD, R=4 & R=8, unaligned K, with/without LSE) ->
             // b128x128 _o2_hc4.
             {"Batch1KDenseR8BshdNoLse",
              false,
-             8,
-             1,
+             40,
+             5,
              {1024},
              {1024},
              mask_enum::no_mask,
@@ -7057,8 +7067,8 @@ TEST(TestCkTileFmhaFwd, QrTdmSchedM128N128HeadCluster)
              "b128x128"},
             {"Batch2KDenseR4BhsdOddKLse",
              false,
-             4,
-             1,
+             20,
+             5,
              {2048},
              {2053},
              mask_enum::no_mask,
@@ -7071,8 +7081,8 @@ TEST(TestCkTileFmhaFwd, QrTdmSchedM128N128HeadCluster)
             // Short Causal (1K/2K/4K, top-left & bottom-right, unaligned Q & K, LSE=0/1).
             {"Batch1KCausalTopLeftR8BshdNoLse",
              false,
-             8,
-             1,
+             40,
+             5,
              {1024},
              {1024},
              mask_enum::mask_top_left,
@@ -7084,8 +7094,8 @@ TEST(TestCkTileFmhaFwd, QrTdmSchedM128N128HeadCluster)
              "b128x128"},
             {"Batch2KCausalBottomRightR4OddQKLse",
              false,
-             4,
-             1,
+             20,
+             5,
              {2114},
              {2115},
              mask_enum::mask_bottom_right,
@@ -7097,8 +7107,8 @@ TEST(TestCkTileFmhaFwd, QrTdmSchedM128N128HeadCluster)
              "b128x128"},
             {"Batch4KCausalBottomRightR8BhsdLse",
              false,
-             8,
-             1,
+             24,
+             3,
              {4096},
              {4096},
              mask_enum::mask_bottom_right,
@@ -7111,8 +7121,8 @@ TEST(TestCkTileFmhaFwd, QrTdmSchedM128N128HeadCluster)
             // SWA 2048 (aligned and unaligned window / K, BSHD & BHSD, LSE=0/1).
             {"Batch2KSwa2048R8BshdNoLse",
              false,
-             8,
-             1,
+             40,
+             5,
              {2048},
              {2048},
              mask_enum::mask_bottom_right,
@@ -7166,11 +7176,11 @@ TEST(TestCkTileFmhaFwd, QrTdmSchedM128N128HeadCluster)
              false,
              "b128x128"},
             // Unclustered batch-mode MHA (R=1) unaligned Q dense without LSE -> b128x128 _o2 hc1
-            // (BH=15 stays below pingpong 2*num_cus on both 96-CU and 256-CU).
+            // (BH=96 stays below pingpong 2*num_cus on both 96-CU and 256-CU).
             {"BatchDenseMhaR1UnalignedQNoLse",
              false,
-             5,
-             5,
+             32,
+             32,
              {300, 300, 300},
              {300, 300, 300},
              mask_enum::no_mask,
@@ -7214,8 +7224,8 @@ TEST(TestCkTileFmhaFwd, QrTdmSchedM128N128HeadCluster)
             // aligned R=1 Dense upgrades to cluster launch (_o2_hc4).
             {"FallbackMhaR1Swa2048",
              false,
-             4,
-             4,
+             12,
+             12,
              {4096},
              {4097},
              mask_enum::mask_bottom_right,
@@ -7227,8 +7237,8 @@ TEST(TestCkTileFmhaFwd, QrTdmSchedM128N128HeadCluster)
              "b128x128"},
             {"GqaR2Causal2KHc1Fallback",
              false,
-             4,
-             2,
+             20,
+             10,
              {2048},
              {2049},
              mask_enum::mask_bottom_right,
@@ -7240,8 +7250,8 @@ TEST(TestCkTileFmhaFwd, QrTdmSchedM128N128HeadCluster)
              "b128x128"},
             {"FallbackGqaR2Causal4K",
              false,
-             4,
-             2,
+             12,
+             6,
              {4096},
              {4097},
              mask_enum::mask_bottom_right,
@@ -7253,8 +7263,8 @@ TEST(TestCkTileFmhaFwd, QrTdmSchedM128N128HeadCluster)
              "b128x128"},
             {"MhaR1Dense1KMultiAxis",
              false,
-             4,
-             4,
+             40,
+             40,
              {1024},
              {1024},
              mask_enum::no_mask,

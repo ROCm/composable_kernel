@@ -41,6 +41,18 @@ set(REGRESSION_TESTS
     test_ck_tile_fmha_qr_tdm_sched_generic_fwd_fp16
     test_ck_tile_fmha_qr_tdm_sched_generic_m64_fwd_bf16
     test_ck_tile_fmha_qr_tdm_sched_generic_m64_fwd_fp16
+    test_ck_tile_fmha_qr_tdm_sched_paged_d64_m64_fp16
+    test_ck_tile_fmha_qr_tdm_sched_paged_d64_m64_n256_fp16
+    test_ck_tile_fmha_qr_tdm_sched_paged_d64_m128_fp16
+    test_ck_tile_fmha_qr_tdm_sched_sink_d64_n64_fp16
+    test_ck_tile_fmha_qr_tdm_sched_sink_d64_m64_n128_fp16
+    test_ck_tile_fmha_qr_tdm_sched_sink_d64_m64_n256_fp16
+    test_ck_tile_fmha_qr_tdm_sched_sink_d128_m64_n128_fp16
+    test_ck_tile_fmha_qr_tdm_sched_sink_d128_m64_n256_fp16
+    test_ck_tile_fmha_qr_tdm_sched_sink_d192_n96_fp16
+    test_ck_tile_fmha_qr_tdm_sched_sink_d192_m64_n64_fp16
+    test_ck_tile_fmha_qr_tdm_sched_sink_d192_m64_n128_fp16
+    test_ck_tile_fmha_qr_tdm_sched_sink_d256_m64_n64_fp16
     test_batchnorm_fwd_rank_4
     test_batchnorm_bwd_rank_4
     test_grouped_convnd_bwd_data_xdl

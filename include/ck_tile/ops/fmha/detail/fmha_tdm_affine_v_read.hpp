@@ -12,7 +12,7 @@ struct FmhaTdmAffineVRead
     template <index_t IAccess, index_t VPhysicalStride = 144, index_t NumAccess = 16>
     CK_TILE_HOST_DEVICE static constexpr index_t ByteDelta()
     {
-        static_assert(NumAccess == 8 || NumAccess == 16);
+        static_assert(NumAccess == 8 || NumAccess == 16 || NumAccess == 32);
         static_assert(IAccess >= 0 && IAccess < NumAccess);
         return (IAccess % 2) * 16 * VPhysicalStride * 2 + (IAccess / 2) * 32;
     }
@@ -25,7 +25,8 @@ struct FmhaTdmAffineVRead
         using Distribution = typename Base::TileDstr;
         using View = remove_cvref_t<decltype(std::declval<TileWindow>().get_bottom_tensor_view())>;
         using Descriptor = typename View::TensorDesc;
-        static_assert(TileWindow::NumAccessPerCoord == 8 || TileWindow::NumAccessPerCoord == 16);
+        static_assert(TileWindow::NumAccessPerCoord == 8 || TileWindow::NumAccessPerCoord == 16 ||
+                      TileWindow::NumAccessPerCoord == 32);
         static_assert(Distribution::NDimP == 2 && Distribution::NDimX == 2);
         static_assert(Descriptor::is_static());
         constexpr auto distribution = Distribution{};

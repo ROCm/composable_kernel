@@ -79,17 +79,18 @@ struct BlockFmhaPipelineQRKSVSTdmSchedPolicy : BlockFmhaPipelineQRKSVSTdmDefault
     // adjacent LDS reads makes the allocator give the reads other VGPRs, so the reused registers
     // belong to WMMAs that have long completed.
     // Depths as measured on gfx1250 (clang 24): 0 for D64 M128xN64 (keeping FP16 batch within
-    // 256 VGPRs), 2 for D64 M64xN128, 4 for D128 M64xN256, and 3 for D64 M128xN128 / M64xN256,
-    // D128 M256xN128 / M128xN128 / M64xN128, and all D192 tiles (M64xN64, M64xN128, M128xN64,
-    // M128xN96, and M128xN128). D192 M128xN128 (176,128 B LDS) and D128 M64xN256 (286,720 B LDS)
-    // are already
-    // LDS-bound to 1 wave/SIMD on the 320 KiB arena (1,024-VGPR budget, 0 scratch spills); D192
-    // M128xN96 (132,096 B LDS) stays within 510/512 VGPRs at 2 waves/SIMD.
+    // 256 VGPRs), 2 for D64 M64xN128, 4 for D128 M64xN256 and D256 M64xN64 (where 3 spills), and
+    // 3 for D64 M128xN128 / M64xN256, D128 M256xN128 / M128xN128 / M64xN128, and all D192 tiles
+    // (M64xN64, M64xN128, M128xN64, M128xN96, and M128xN128). D192 M128xN128 (176,128 B LDS) and
+    // D128 M64xN256 (286,720 B LDS) are already LDS-bound to 1 wave/SIMD on the 320 KiB arena
+    // (1,024-VGPR budget, 0 scratch spills); D192 M128xN96 (132,096 B LDS) stays within 510/512
+    // VGPRs at 2 waves/SIMD.
     private:
     static constexpr index_t kDefaultWmmaSourceKeepDepth =
         (Geometry::kHeadDimQK == 64 && Geometry::kN == 64)                               ? 0
         : (Geometry::kHeadDimQK == 64 && Geometry::kQkMIter == 1 && Geometry::kN == 128) ? 2
         : (Geometry::kHeadDimQK == 128 && Geometry::kM == 64 && Geometry::kN == 256)     ? 4
+        : (Geometry::kHeadDimQK == 256)                                                  ? 4
                                                                                          : 3;
 
     public:
@@ -1039,7 +1040,7 @@ struct BlockFmhaPipelineQRKSVSTdmSchedPolicy : BlockFmhaPipelineQRKSVSTdmDefault
     CK_TILE_HOST_DEVICE static constexpr bool DeferTensorReady()
     {
         // Defer the V tensor wait only for the supported geometry and problem cases.
-        return (Geometry::kHeadDimQK == 128 ||
+        return (Geometry::kHeadDimQK == 128 || Geometry::kHeadDimQK == 256 ||
                 (std::is_same_v<Geometry, FmhaTdmSchedBf16D192N64Geometry> &&
                  !Problem::FmhaMask::IsMasking)) &&
                !Problem::kHasSink && Problem::BiasEnum == BlockAttentionBiasEnum::NO_BIAS &&
@@ -1056,7 +1057,8 @@ struct BlockFmhaPipelineQRKSVSTdmSchedPolicy : BlockFmhaPipelineQRKSVSTdmDefault
     template <typename Problem>
     CK_TILE_HOST_DEVICE static constexpr bool OverlapQKVPrologue()
     {
-        return (((Geometry::kHeadDimQK == 128 ||
+        return (Geometry::kHeadDimQK == 256 ||
+                ((Geometry::kHeadDimQK == 128 ||
                   (Geometry::kHeadDimQK == 64 && Geometry::kM == 64)) &&
                  (Geometry::kN == 128 || Geometry::kN == 256)) ||
                 (Geometry::kHeadDimQK == 192 && Geometry::kM == 64 &&
@@ -1661,8 +1663,9 @@ template <typename Geometry>
 struct FmhaTdmSchedTuningSelector
 {
     static constexpr index_t kBlockPerCu =
-        Geometry::kHeadDimQK == 64
-            ? (Geometry::kN == 256 ? 2 : 3)
+        Geometry::kHeadDimQK == 64 ? (Geometry::kN == 256 ? 2 : 3)
+        : Geometry::kHeadDimQK == 256
+            ? 2
             : (Geometry::kHeadDimQK == 192 && (Geometry::kN == 64 || Geometry::kN == 96) ? 2 : 1);
     using type = FmhaTdmSchedDerivedTuning<Geometry, kBlockPerCu>;
 };

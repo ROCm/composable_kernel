@@ -2280,7 +2280,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
                 // the total Q length, which incorrectly selected large tiles for short sequences.
                 if(mode == mode_enum::group &&
                    (ck_tile::is_gfx11_supported() || ck_tile::is_gfx117_supported() ||
-                    ck_tile::is_gfx120_supported()))
+                    ck_tile::is_gfx120_supported() || ck_tile::is_gfx125_supported()))
                     args.max_seqlen_q = max_seqlen_q;
 
                 if(qscale.type == quant_scale_enum::pertensor)
@@ -2502,6 +2502,9 @@ fwd_result fmha_fwd_run(mode_enum mode,
                 args.batch_stride_block_table = batch_stride_block_table;
                 args.page_block_size          = page_block_size;
                 args.is_gappy = false; // use 'false' for flash-attention integration
+                // The grid needs the longest sequence, as for fmha_fwd_args.
+                if(mode == mode_enum::group && ck_tile::is_gfx125_supported())
+                    args.max_seqlen_q = max_seqlen_q;
 
                 args.cache_batch_idx =
                     (use_cache_batch_idx ? cache_batch_idx_buf.GetDeviceBuffer() : nullptr);

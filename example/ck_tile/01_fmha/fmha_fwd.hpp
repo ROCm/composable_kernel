@@ -1903,7 +1903,8 @@ ck_tile::index_t fmha_fwd_block_scale_size_kv(const std::string& data_type,
 // must not straddle two pages: the rows past the page would be zero-filled instead
 // of read from the next page. It takes no kv_l2p_offset either, so gappy group mode
 // (is_gappy; pass false in batch mode, where the flag has no meaning) is declined.
-// Anything declined falls back to the generic paged pipeline.
+// Anything declined goes to the generic paged pipeline where the head dim has one;
+// otherwise fmha_fwd_pagedkv() returns -1 and the caller has to use split-KV.
 inline bool fmha_fwd_pagedkv_tdm_sched_applicable(ck_tile::index_t page_block_size,
                                                   bool is_gappy,
                                                   ck_tile::index_t kN0)

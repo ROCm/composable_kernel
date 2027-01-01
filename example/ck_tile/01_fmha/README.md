@@ -69,12 +69,15 @@ FP8 and the split-KV/paged-KV APIs retain their separate inventories.
 
 `qr_tdm_sched` shares the gfx125 TDM architecture requirements with `qr_tdm`.
 Its generated configurations use FP16 or BF16 Q/K/V with D64/V64, D128/V128,
-or D192/V128, and row-major V. They use no bias, dropout, logits
-soft cap, quantization, or sink tokens; LSE output is optional. Other configurations retain
+D192/V128, or D256/V256, and row-major V. They use no bias, dropout, logits
+soft cap, quantization, or sink tokens; an LSE output or a per-head sink logit
+(`sink_ptr`) is optional, not both. Other configurations retain
 the existing pipeline candidates.
-Generated `qr_tdm_sched` requires a null runtime `sink_ptr`; a finite virtual-sink
-logit uses the existing `qr_tdm` fallback. This runtime pointer is independent
-of the compile-time sink-token flag. In `-m generic` builds, the non-local
+A call takes the instances with a sink logit when `traits.has_sink` is set, `sink_ptr` is
+not null and `sink_size` is 0. The 256-by-128 D128 tile has none, so those calls fall to
+the 128-by-128 tile. D128 calls with a sink logit stay on `qr_tdm_pingpong` within
+`GFX125_QR_TDM_PINGPONG_RANGE` in batch mode, and within
+`GFX125_QR_TDM_PINGPONG_GROUP_SINK_RANGE` in group mode. In `-m generic` builds, the non-local
 `CausalMask` specialization (`GenericAttentionMask<true, false>`) rejects finite
 lower-left attention windows (`window_size_left >= 0`) across all `fmha_fwd`
 pipelines (`FmhaFwdKernel`) in `IsSupportedArgument` (returning `-1` from
@@ -94,7 +97,8 @@ without K length pointers (`GFX125_D64_SCHED_M64_N256_CONSTRAINT` and
 `GFX125_D64_SCHED_M64_CONSTRAINT` in `codegen/ops/fmha_fwd.py`); every D64
 `bn0 in (128, 256)` scheduled trait also inherits `GFX125_D64_N128_CONSTRAINT`
 (plus `GFX125_D64_N128_GENERIC_CAUSAL_CONSTRAINT` for `-m generic` causal).
-Otherwise (and in batch mode, which emits no 64-row scheduled tile), D64/V64
+Batch mode has its own rules for the 64-row tiles of D64, D128 and D192, mostly that
+their grid fits within `num_cus` (`_gfx125_sched_m64_batch_constraints()`). Otherwise D64/V64
 tries a 128-by-128 tile (`occupancy 3`) under `GFX125_D64_N128_CONSTRAINT` and
 then a 128-by-64 tile (`occupancy 3`) matching the existing `qr_tdm` M128
 geometry. The launch API retains the historical `MinBlockPerCu` name; this hint
@@ -105,7 +109,7 @@ each 16-row WMMA group before a single cross-half `PermuteLaneX16`
 (`MergedRowMax`), batches four score pairs before `v_exp_f32`, and defers
 cross-lane row-sum reduction to mainloop exit; D64's 128-by-64 tile places each
 next-stage LDS read before the current WMMA, preserving read counts and
-stage-tail waits. Generated D64/D128/D192 scheduled sources enable expert
+stage-tail waits. Generated scheduled sources enable expert
 scheduling mode. D128/V128 (`occupancy 1`) tries a group-mode 64-by-256 tile
 when the M64 grid fits within one block per CU on dense or unrestricted causal
 launches without K length pointers and average K length is at least
@@ -145,15 +149,21 @@ two CU waves in batch mode or single-sequence group mode), then in group mode a
 128-by-96 tile (`occupancy 2`) on multi-wave (`get_num_blocks(128) > num_cus`)
 dense or unrestricted causal launches without K length pointers from 128 query
 rows with average `seqlen_k - seqlen_q >= 4096`, and otherwise a 128-by-64 tile
-(`occupancy 2`). All generated D128 and D192/V128 scheduled tiles (M64 and M128, plus direct C++ M256)
+(`occupancy 2`). D256/V256 has a 64-by-64 tile (`occupancy 2`) from 64 query rows.
+All D128, D192/V128 and D256/V256 scheduled tiles (and direct C++ M256)
 stage output tiles through dead `K0 + K1` LDS slots (with `lds_flush`) for async global stores when
-output alignment and `(bm0 - 1) * stride_o * 2 + 256 <= 2^32` permit, falling
-back to `qr_tdm` on unaligned output strides. When `max_seqlen_q` is below 128,
-the existing fallback candidates are used.
+output alignment and `(bm0 - 1) * stride_o * 2 + 2 * hdim_v <= 2^32` permit, falling
+back to `qr_tdm` on unaligned output strides. When `max_seqlen_q` is below 128 (64 for
+D256), the existing fallback candidates are used.
+
+`qr_pagedkv_tdm_sched` serves paged K/V with D64/V64 and D128/V128, with or without a sink
+logit. gfx125x builds generate the paged API only with
+`FMHA_FWD_GFX125_PAGEDKV_PREFILL=ON`. D64 tries 64-by-256, 64-by-128 and 128-by-128
+tiles; a page has to hold whole key tiles.
 
 WG indexing follows the existing shared kernel rules. For batch BHSD square
 causal attention with one V tile and no dropout, including top-left/bottom-right
-finite left windows with right window 0, `qr_tdm` and sched D64/D128 visit the
+finite left windows with right window 0, `qr_tdm` and sched D64/D128/D256 visit the
 longest Q tile across heads within each batch first (`BatchCausal`) when `BH <=
 512`, `nQ == 1`, or `Path::BhsdXcd` is unavailable (varlen or `num_xcds == 0`),
 falling through to `Path::BhsdXcd` on larger uniform multi-Q-tile multi-XCD

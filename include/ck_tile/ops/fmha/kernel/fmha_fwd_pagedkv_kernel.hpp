@@ -64,11 +64,15 @@ struct FmhaFwdPagedKVKernel
         detail::uses_tdm_affine_dram_path_v<FmhaPipeline>;
     static constexpr bool kUsesFixedSegmentedLdsArena =
         detail::uses_fixed_segmented_lds_arena_v<FmhaPipeline>;
-    // O is staged in the K0 LDS slot and copied out with async LDS-to-global stores when the
-    // O layout allows it (see operator()); other layouts use EpiloguePipeline.
-    static constexpr bool kUseAsyncLdsOStore =
-        kUsesTdmAffineDramPath && kUsesFixedSegmentedLdsArena && sizeof(ODataType) == 2;
     static constexpr index_t kAsyncOStoreBytes = 16;
+    // O is staged in the K0 LDS slot and copied out with async LDS-to-global stores when the
+    // O layout allows it (see operator()); other layouts use EpiloguePipeline. The stores go
+    // out in bursts of 8 per lane, which the M64 / V64 tile does not fill.
+    static constexpr bool kUseAsyncLdsOStore =
+        kUsesTdmAffineDramPath && kUsesFixedSegmentedLdsArena && sizeof(ODataType) == 2 &&
+        FmhaPipeline::kM0 * FmhaPipeline::kN1 * sizeof(ODataType) %
+                (FmhaPipeline::kBlockSize * kAsyncOStoreBytes * 8) ==
+            0;
 
     using AttentionVariant = ck_tile::remove_cvref_t<typename FmhaPipeline::AttentionVariant>;
     using FmhaMask         = ck_tile::remove_cvref_t<typename FmhaPipeline::FmhaMask>;
@@ -1419,9 +1423,11 @@ struct FmhaFwdPagedKVKernel
                 static_assert(kIsPagedKV,
                               "qr_pagedkv_tdm_sched is only reachable with paged kv kargs");
                 // The async O store, the expert-scheduling flag rule and kUseDoubleKVLdsBuffer of
-                // the paged problem are set up for this geometry only.
-                static_assert(FmhaPipeline::kQKHeaddim == 128 && FmhaPipeline::kN1 == 128,
-                              "qr_pagedkv_tdm_sched is set up for the D128 / V128 geometry");
+                // the paged problem are set up for these geometries only.
+                static_assert((FmhaPipeline::kQKHeaddim == 128 && FmhaPipeline::kN1 == 128) ||
+                                  (FmhaPipeline::kQKHeaddim == 64 && FmhaPipeline::kN1 == 64),
+                              "qr_pagedkv_tdm_sched is set up for the D64 / V64 and D128 / V128 "
+                              "geometries");
 
                 // K/V go through TdmPageTrackers over unpadded per-page views (the TDM box
                 // clamp zero-fills past a view). The pipeline takes no kv_l2p_offset; the
@@ -1614,6 +1620,13 @@ struct FmhaFwdPagedKVKernel
         }
 
         EpiloguePipeline{}(o_dram_window, o_acc_tile, nullptr);
+
+        // The next workgroup takes this LDS (see lds_flush); the async store above flushes itself.
+        if constexpr(kUsesTdmAffineDramPath)
+        {
+            s_wait_tensorcnt<0>();
+            lds_flush(smem_ptr);
+        }
     }
 };
 

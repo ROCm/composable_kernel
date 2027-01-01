@@ -24,7 +24,7 @@ struct FmhaTdmPreparedKRead
         using SFCYs    = typename Traits::SFC_Ys;
         using DataType = typename Base::DataType;
         static_assert(TileWindow::NumAccessPerCoord == 8 || TileWindow::NumAccessPerCoord == 16 ||
-                      TileWindow::NumAccessPerCoord == 24);
+                      TileWindow::NumAccessPerCoord == 24 || TileWindow::NumAccessPerCoord == 32);
         static_assert(IAccess >= 0 && IAccess < TileWindow::NumAccessPerCoord);
         static_assert(Traits::PackedSize == 1 && sizeof(DataType) == 2);
 

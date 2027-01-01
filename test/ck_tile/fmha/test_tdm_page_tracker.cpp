@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 // Host test of TdmPageTracker's address math: page of a row, page-local origin, page pointer,
-// view choice and saturation past the last page. The window plumbing is device-only and is
-// covered by test_qr_tdm_sched_paged.
+// view choice, saturation past the last page and the walk over the tiles. The TDM loads through
+// the windows are covered by test_qr_tdm_sched_paged.
 
 #include <gtest/gtest.h>
 #include <cstdint>
@@ -104,6 +104,70 @@ TEST(TdmPageTracker, SaturatesPastLastPage)
         const auto local = t.to_local_window_origin(block, {row, 0});
         EXPECT_GE(local[ck_tile::number<0>{}], f.last_len) << row;
         EXPECT_EQ(t.to_global_window_origin(block, local)[ck_tile::number<0>{}], row) << row;
+    }
+}
+
+// The page of the next tile, found from the page-local row, is the page of its sequence row, also
+// past the last page.
+TEST(TdmPageTracker, NextTileBlockMatchesTheRowOfTheNextTile)
+{
+    constexpr index_t kTile = 2;
+    static_assert(kPage % kTile == 0);
+    const Fixture f;
+    for(const index_t num_blocks : {1, 2, 3})
+    {
+        const auto t = f.tracker(num_blocks);
+        for(index_t row = 0; row < (num_blocks + 2) * kPage; row += kTile)
+        {
+            const index_t block = t.get_block_index({row, 0});
+            const index_t local = t.to_local_window_origin(block, {row, 0})[ck_tile::number<0>{}];
+            const index_t next  = t.get_block_index({row + kTile, 0});
+            EXPECT_EQ(t.next_tile_block<kTile>(block, local), next) << row;
+
+            const auto position = t.make_position<kTile>({row, 0});
+            EXPECT_EQ(position.block, block) << row;
+            EXPECT_EQ(position.next_physical_block, f.table[next]) << row;
+        }
+    }
+}
+
+// The part of a tile window that move_to_next_tile() uses.
+template <typename View>
+struct WindowStub
+{
+    View bottom_tensor_view_;
+    ck_tile::multi_index<2> origin;
+    const Elem* ptr = nullptr;
+
+    auto get_window_origin() const { return origin; }
+    void set_window_origin(const ck_tile::multi_index<2>& o) { origin = o; }
+    void set_bottom_tensor_view_data_ptr(const Elem* p) { ptr = p; }
+};
+
+// A walk over the tiles visits the page, view and row of each sequence row, also past the end.
+TEST(TdmPageTracker, MoveToNextTileFollowsTheRows)
+{
+    constexpr index_t kTile = 2;
+    const Fixture f;
+    for(const index_t num_blocks : {1, 2, 3})
+    {
+        const auto t  = f.tracker(num_blocks);
+        auto position = t.make_position<kTile>({0, 0});
+        WindowStub<ck_tile::remove_cvref_t<decltype(t.view_of(0))>> window{t.view_of(0), {0, 0}};
+        for(index_t row = kTile; row < (num_blocks + 2) * kPage; row += kTile)
+        {
+            t.move_to_next_tile<kTile>(position, window);
+            const index_t block = t.get_block_index({row, 0});
+            EXPECT_EQ(position.block, block) << row;
+            EXPECT_EQ(window.ptr, f.page_ptr(block)) << row;
+            EXPECT_EQ(rows(window.bottom_tensor_view_), rows(t.view_of(block))) << row;
+            // A window past the last page needs only an origin past its rows.
+            const index_t local = window.origin[ck_tile::number<0>{}];
+            if(row < num_blocks * kPage)
+                EXPECT_EQ(local, row - block * kPage) << row;
+            else
+                EXPECT_GE(local, f.last_len) << row;
+        }
     }
 }
 
